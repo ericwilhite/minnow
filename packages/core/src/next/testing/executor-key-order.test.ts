@@ -1,17 +1,15 @@
-/** SQL order and pinned index cursor lifetime: indexRange R17.5 / access/key-index.ts. */
+/** SQL order and pinned index cursor lifetime: indexRange / access/key-index.ts. */
 import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { IndexReader, IndexCursor } from "../access/key-index.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
-import { currentNullBoundRefusal } from "./divergences.js";
 import { createExecutor } from "../exec/create.js";
 import { WINDOW_SIZING_LABEL } from "../exec/key-order.js";
 
@@ -38,6 +36,9 @@ const input: Array<Record<string, number | string | null>> = Array.from(
     );
   },
 );
+const PROJECTED = "p0";
+/** Columns the query names twice, which a stored read must be asked for once. */
+const REPEATED = "p1 AS a, id AS b, p1 AS c, p2 AS d, p2 AS e";
 const bounds = [0, 1, 7, 100, 2048, null, -1, 9223372036854775808n] as const;
 
 it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
@@ -49,12 +50,12 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
       : input;
     const definition = textKey ? schema.replace("id INTEGER", "id TEXT") : schema;
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("key order", [
       textKey ? "text-key" : "integer-key",
       "wide-payload",
       "projected-payload",
+      "repeated-column",
       "memory",
       "stored",
       "mixed",
@@ -75,7 +76,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
       "closed",
       "explicit-IR",
       "lowered-sort",
-      "null-refusal-registered",
     ]);
     const stats = {
       opens: 0,
@@ -200,9 +200,7 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
         const sql = `CREATE TABLE ${table}(${definition})`;
         await core.execute(sql);
         await pg.exec(sql);
-        await current.run({ kind: "sql", sql });
         if (table === "e") continue;
-        await current.run({ kind: "insertBatch", table, rows: fixtureRows });
         for (let at = 0; at < fixtureRows.length; at += 64) {
           const part = fixtureRows.slice(at, at + 64);
           await pg.query(
@@ -268,7 +266,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
         grant.close();
       }
       await pg.exec("DELETE FROM d WHERE CAST(id AS INTEGER) % 13 = 0");
-      await current.run({ kind: "sql", sql: "DELETE FROM d WHERE CAST(id AS INTEGER) % 13 = 0" });
       await fc.assert(
         fc.asyncProperty(
           fc.integer({ min: 0, max: 4 }),
@@ -277,9 +274,9 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
           fc.boolean(),
           fc.boolean(),
           fc.boolean(),
-          fc.boolean(),
+          fc.constantFrom("*", PROJECTED, REPEATED),
           async (state, li, oi, descending, parameter, useIR, projection) => {
-            const small = projection && !useIR;
+            const selected = useIR ? "*" : projection;
             explicit = useIR;
             reach.beginHistory();
             Object.assign(stats, {
@@ -297,7 +294,7 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
               offset = bounds[oi];
             if (!table || limit === undefined || offset === undefined) throw new Error("dimension");
             const bound = parameter || li >= 6 || oi >= 6 || limit === null || offset === null;
-            const sql = `SELECT ${small ? "p0" : "*"} FROM ${table} ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${bound ? "$1" : String(limit)} OFFSET ${bound ? "$2" : String(offset)}`;
+            const sql = `SELECT ${selected} FROM ${table} ORDER BY id ${descending ? "DESC" : "ASC"} LIMIT ${bound ? "$1" : String(limit)} OFFSET ${bound ? "$2" : String(offset)}`;
             const args = bound ? [limit, offset] : [];
             let code: unknown, expected: unknown;
             try {
@@ -317,49 +314,21 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
               if (!useIR && stats.admitted > 0) reach.reach("admitted SQL cursor");
               expect(actual).toEqual(expected);
               if (actual.length > 0) {
-                reach.reach(small ? "projected-payload" : "wide-payload");
+                reach.reach(
+                  selected === "*"
+                    ? "wide-payload"
+                    : selected === REPEATED
+                      ? "repeated-column"
+                      : "projected-payload",
+                );
                 reach.reach(textKey ? "text-key" : "integer-key");
-              }
-              let legacyError: unknown;
-              try {
-                const legacy = await current.run({
-                  kind: "sql",
-                  sql,
-                  params: args.map((v) => (typeof v === "bigint" ? String(v) : v)),
-                });
-                expect(legacy.rows).toEqual(expected);
-              } catch (error) {
-                legacyError = error;
-              }
-              if (legacyError !== undefined) {
-                const normalized = args.map(
-                  (value, i) => value ?? (i === 0 ? fixtureRows.length : 0),
-                );
-                const retry = await current.run({
-                  kind: "sql",
-                  sql,
-                  params: normalized.map((value) =>
-                    typeof value === "bigint" ? String(value) : value,
-                  ),
-                });
-                expect(retry.rows).toEqual(expected);
-                const plan = core.prepare(sql).plan;
-                expect(currentNullBoundRefusal(plan, args, legacyError, true)).toBe(
-                  "current-null-bound-refusal",
-                );
-                expect(currentNullBoundRefusal(plan, normalized, legacyError, true)).toBeNull();
-                expect(currentNullBoundRefusal(plan, args, legacyError, false)).toBeNull();
-                expect(
-                  currentNullBoundRefusal(plan, args, new TypeError("other failure"), true),
-                ).toBeNull();
-                reach.reach("null-refusal-registered");
               }
               if (limit === 0) {
                 expect(stats.opens).toBe(0);
                 reach.reach("zero");
               } else {
-                // Lead design decision under the governor law (size before admission, release,
-                // then admit): a lowered window of 1..2048 rows is sized first by its own cursor.
+                // Governor rule (size before admission, release, then admit): a lowered window of
+                // 1..2048 rows is sized first by its own cursor.
                 const sized = !explicit && typeof limit === "number" && limit >= 1 && limit <= 2048;
                 expect(stats.executionOpens).toBe(1);
                 expect(stats.sizingOpens).toBe(sized ? 1 : 0);
@@ -391,17 +360,19 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
           seed,
           numRuns: 20,
           examples: [
-            [0, 3, 2, false, false, false, false],
-            [1, 3, 2, true, true, true, false],
-            [2, 2, 0, false, true, false, false],
-            [3, 2, 0, false, false, true, false],
-            [0, 0, 0, false, false, false, false],
-            [0, 5, 5, false, true, true, false],
-            [0, 0, 6, true, true, false, false],
-            [0, 0, 7, true, true, true, false],
-            [4, 3, 1, true, true, true, false],
-            [0, 3, 2, false, true, false, true],
-            [0, 1, 2, false, true, false, false],
+            [0, 3, 2, false, false, false, "*"],
+            [1, 3, 2, true, true, true, "*"],
+            [2, 2, 0, false, true, false, "*"],
+            [3, 2, 0, false, false, true, "*"],
+            [0, 0, 0, false, false, false, "*"],
+            [0, 5, 5, false, true, true, "*"],
+            [0, 0, 6, true, true, false, "*"],
+            [0, 0, 7, true, true, true, "*"],
+            [4, 3, 1, true, true, true, "*"],
+            [0, 3, 2, false, true, false, PROJECTED],
+            [0, 1, 2, false, true, false, "*"],
+            [0, 3, 2, false, false, false, REPEATED],
+            [2, 3, 1, true, true, false, REPEATED],
           ],
         },
       );
@@ -409,7 +380,6 @@ it.each(seedsFor("next-executor-key-order", [0xe101, 0xe102]))(
     } finally {
       await core.close();
       await pg.close();
-      await current.close();
     }
   },
   120000,

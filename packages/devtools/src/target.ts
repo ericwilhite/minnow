@@ -15,6 +15,7 @@ import type {
   UpdateBatchResult,
 } from "./types.js";
 import type { LiveSet } from "./live.js";
+import { sqlTypeToLogical } from "./explorer/catalog.js";
 
 /** Diagnostic lowered plan returned by 1.0 `explain()`. */
 export interface DevtoolsExplainDescription {
@@ -97,6 +98,8 @@ export interface DevtoolsCorruptIndexReport extends DevtoolsInvalidIndexReport {
 export interface DevtoolsIntegrityReport {
   readonly ok: boolean;
   readonly storageOk: boolean;
+  /** False when full storage left no room for the storage audit; absent in earlier builds. */
+  readonly storageChecked?: boolean;
   readonly storageError: string | null;
   readonly invalidIndexes: readonly DevtoolsInvalidIndexReport[];
   readonly corruptIndexes: readonly DevtoolsCorruptIndexReport[];
@@ -184,7 +187,7 @@ export interface DevtoolsCatalogDescription {
 }
 
 /** Structural slice of 1.0 `Result`. */
-export interface DevtoolsNativeResult {
+export interface DevtoolsResult {
   readonly command: string;
   readonly columns: ReadonlyArray<{
     readonly name: string;
@@ -197,46 +200,45 @@ export interface DevtoolsNativeResult {
   tuples?(): unknown[][];
 }
 
-/** Structural slice of 1.0 `NativeLiveStore`. */
-export interface DevtoolsNativeLiveStore {
+/** Structural slice of 1.0 `LiveStore`. */
+export interface DevtoolsLiveStore {
   subscribe(listener: () => void): () => void;
   getSnapshot(): {
     readonly status: "loading" | "ready" | "error";
     readonly rows: ReadonlyArray<Record<string, unknown>>;
     readonly error?: unknown;
-    readonly result?: DevtoolsNativeResult;
+    readonly result?: DevtoolsResult;
   };
   close(): Promise<void> | void;
 }
 
 /**
- * The slice of the database the devtools drive. 0.x `MinnowDatabase` and `MinnowDatabaseClient`
- * satisfy it as-is, and optional 1.0 diagnostic methods (`describeCatalog`, `memoryStats`,
- * `storageStats`, `checkIntegrity`, `reindex`) are probed structurally so both 0.x and 1.0
- * targets work seamlessly.
+ * What the panel drives. A `MinnowDatabase` or `MinnowDatabaseClient` (`DevtoolsClient`) is adapted
+ * to it, and any object with these methods is taken as it is. The optional diagnostic methods are
+ * probed, and the panel shows only what the target has.
  */
 export interface DevtoolsTarget {
   listTables(): Promise<TableDefinition[]>;
-  /** Rich catalog metadata when the target exposes the 0.x introspection API. */
+  /** The full catalog as schema objects, when the target has it. */
   introspect?(): Promise<Catalog>;
-  /** Detached catalog metadata when the target exposes the 1.0 catalog API. */
+  /** The catalog as a client describes it, when the target has it. */
   describeCatalog?(options?: {
     readonly signal?: AbortSignal;
   }): Promise<DevtoolsCatalogDescription>;
   query(sql: string, options?: QueryOptions): Promise<QueryResult>;
   explain(sql: string): Promise<string>;
-  /** Structured logical plan when the target exposes the 1.0 explain API. */
+  /** The plan as a structured description, when the target has it. */
   explainNative?(sql: string): Promise<DevtoolsExplainDescription>;
   execute(sql: string): Promise<ExecuteResult>;
-  /** Governor and write-path memory accounting snapshot (1.0). */
+  /** Governor and write-path memory accounting snapshot. */
   memoryStats?(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsMemoryStats>;
-  /** Storage and write-path accounting snapshot (0.x or 1.0). */
+  /** Storage and write-path accounting snapshot. */
   storageStats?(options?: { readonly signal?: AbortSignal }): Promise<object>;
-  /** Background maintenance status (0.x). */
+  /** Background maintenance status. */
   maintenanceStatus?(): Promise<object> | object;
-  /** On-demand storage and index integrity audit (1.0). */
+  /** On-demand storage and index integrity audit. */
   checkIntegrityNative?(options?: DevtoolsCheckIntegrityOptions): Promise<DevtoolsIntegrityReport>;
-  /** Rebuild invalid or named standalone secondary indexes (1.0). */
+  /** Rebuild invalid or named standalone secondary indexes. */
   reindex?(
     tableName?: string,
     indexName?: string,
@@ -244,11 +246,6 @@ export interface DevtoolsTarget {
   ): Promise<DevtoolsReindexReport>;
 }
 
-/**
- * Structural shape of a 1.0 `MinnowDatabase` / `MinnowDatabaseClient`. Accepted directly by
- * `createDevtools`, `mountMinnowDevtools`, and `<minnow-devtools>` and adapted internally into a
- * `DevtoolsTarget` so the panel can drive 1.0 engines without breaking 0.x callers.
- */
 type NativeParam = null | boolean | number | bigint | string | Uint8Array;
 
 function toNativeParam(value: unknown): NativeParam {
@@ -257,18 +254,22 @@ function toNativeParam(value: unknown): NativeParam {
   return value as NativeParam;
 }
 
-export interface NativeDevtoolsAttachable {
+/**
+ * What the devtools use of a 1.0 `MinnowDatabase` or `MinnowDatabaseClient`. `createDevtools`,
+ * `mountMinnowDevtools`, and `<minnow-devtools>` accept it.
+ */
+export interface DevtoolsClient {
   describeCatalog(options?: { readonly signal?: AbortSignal }): Promise<DevtoolsCatalogDescription>;
   query(
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   execute(
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   explain(
     sql: string,
     options?: { readonly signal?: AbortSignal },
@@ -277,25 +278,25 @@ export interface NativeDevtoolsAttachable {
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): AsyncIterable<DevtoolsNativeResult>;
+  ): AsyncIterable<DevtoolsResult>;
   queryCursor?(
     sql: string,
     params?: readonly NativeParam[],
     options?: { readonly signal?: AbortSignal },
-  ): AsyncIterable<DevtoolsNativeResult>;
-  liveQuery?(sql: string, params?: readonly NativeParam[]): DevtoolsNativeLiveStore;
+  ): AsyncIterable<DevtoolsResult>;
+  liveQuery?(sql: string, params?: readonly NativeParam[]): DevtoolsLiveStore;
   insert?(
     table: string,
     rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   update?(
     table: string,
     rows: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   delete?(
     table: string,
     keys: ReadonlyArray<Readonly<Record<string, NativeParam>>>,
-  ): Promise<DevtoolsNativeResult>;
+  ): Promise<DevtoolsResult>;
   exportSnapshot?(options?: {
     onProgress?: (progress: SnapshotExportProgress) => void;
     readonly signal?: AbortSignal;
@@ -378,7 +379,7 @@ export function isEditableTarget(target: DevtoolsTarget): target is EditableTarg
   );
 }
 
-/** Whether a value is a 1.0 `ExplainDescription` object rather than a 0.x string. */
+/** Whether a value is an `ExplainDescription` object rather than a plan's text. */
 export function isExplainDescription(value: unknown): value is DevtoolsExplainDescription {
   return (
     typeof value === "object" &&
@@ -387,12 +388,11 @@ export function isExplainDescription(value: unknown): value is DevtoolsExplainDe
   );
 }
 
-/** What the devtools accept: a 0.x or 1.0 database/worker client, or a typed facade over either. */
-export type DevtoolsAttachable =
-  DevtoolsTarget | NativeDevtoolsAttachable | { readonly driver: unknown };
+/** What the devtools accept: a database, a worker client, or a typed facade over either. */
+export type DevtoolsAttachable = DevtoolsTarget | DevtoolsClient | { readonly driver: unknown };
 
-const requiredLegacyMethods = ["listTables", "query", "explain", "execute"] as const;
-const requiredNativeMethods = ["describeCatalog", "query", "explain", "execute"] as const;
+const requiredTargetMethods = ["listTables", "query", "explain", "execute"] as const;
+const requiredClientMethods = ["describeCatalog", "query", "explain", "execute"] as const;
 
 function missingMethods(value: object, methods: readonly string[]): string[] {
   return methods.filter(
@@ -431,29 +431,13 @@ function sqlTypeToDomain(sqlType: string): SqlDomain | null {
   return null;
 }
 
-function sqlTypeToColumnType(sqlType: string): TableDefinition["columns"][number]["type"] {
-  const normalized = sqlType.trim().toLowerCase();
-  if (normalized.endsWith("[]")) return "string";
-  if (normalized === "boolean" || normalized === "bool") return "boolean";
-  // Keep BIGINT, NUMERIC/DECIMAL, and temporal text (TIMESTAMP/TIMESTAMPTZ/DATE/TIME) as exact
-  // strings so editing and keyset paging preserve microseconds and never shift local time zones.
-  if (
-    /^(?:smallint|integer|int|int2|int4|real|float4|double precision|float8|serial)\b/.test(
-      normalized,
-    )
-  ) {
-    return "number";
-  }
-  return "string";
-}
-
 function quoteIdentifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
 /**
  * Produces unique object-row keys for duplicate SQL output headers (`id`, `id_2`, …) so positional
- * tuple values from 1.0 `Result.tuples()` never overwrite earlier columns.
+ * tuple values from `Result.tuples()` never overwrite earlier columns.
  */
 function disambiguateColumns(rawNames: readonly string[]): string[] {
   const used = new Set<string>();
@@ -473,7 +457,7 @@ function disambiguateColumns(rawNames: readonly string[]): string[] {
   return result;
 }
 
-function extractResultRows(result: DevtoolsNativeResult): {
+function extractResultRows(result: DevtoolsResult): {
   columns: string[];
   columnDomains: Array<SqlDomain | null>;
   rows: QueryRow[];
@@ -502,11 +486,11 @@ function extractResultRows(result: DevtoolsNativeResult): {
   };
 }
 
-function nativeResultToQueryResult(result: DevtoolsNativeResult): QueryResult {
+function nativeResultToQueryResult(result: DevtoolsResult): QueryResult {
   return extractResultRows(result);
 }
 
-function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResult {
+function nativeResultToExecuteResult(result: DevtoolsResult): ExecuteResult {
   const command = result.command.trim().toUpperCase();
   const hasColumns = result.columns.length > 0;
   if (hasColumns && (command === "SELECT" || command === "SHOW" || command === "VALUES")) {
@@ -533,8 +517,7 @@ function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResul
     };
     return payload;
   }
-  // Carry the command tag through as a synthetic ExecuteResult so the console summarizes DDL and
-  // transaction statements accurately without depending on 0.x-specific fields.
+  // The command tag goes through as it is, so the console can summarize DDL and transactions.
   return {
     kind: "native-command",
     command: result.command,
@@ -543,9 +526,9 @@ function nativeResultToExecuteResult(result: DevtoolsNativeResult): ExecuteResul
   } as unknown as ExecuteResult;
 }
 
-function adaptNativeLiveQueries(native: NativeDevtoolsAttachable): () => LiveSet {
+function adaptNativeLiveQueries(native: DevtoolsClient): () => LiveSet {
   return () => {
-    const stores = new Set<DevtoolsNativeLiveStore>();
+    const stores = new Set<DevtoolsLiveStore>();
     return {
       subscribe: async (sql, options) => {
         const store = native.liveQuery?.(sql);
@@ -610,7 +593,7 @@ function adaptNativeLiveQueries(native: NativeDevtoolsAttachable): () => LiveSet
   };
 }
 
-function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
+function adaptNativeTarget(native: DevtoolsClient): DevtoolsTarget {
   /** Primary key column name per table, remembered from the latest `describeCatalog()` read. */
   const primaryKeys = new Map<string, string>();
 
@@ -646,7 +629,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
           ...(uniqueKey === undefined ? {} : { uniqueKey }),
           columns: table.columns.map((column) => ({
             name: column.name,
-            type: sqlTypeToColumnType(column.sqlType),
+            type: sqlTypeToLogical(column.sqlType),
             nullable: column.nullable,
             ...(column.enumValues === null ? {} : { enumValues: [...column.enumValues] }),
           })),
@@ -662,64 +645,37 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
     execute: async (sql) => nativeResultToExecuteResult(await native.execute(sql)),
   };
 
+  const full = native as Required<DevtoolsClient>;
   if (typeof native.memoryStats === "function") {
-    target.memoryStats = async (options?: { readonly signal?: AbortSignal }) => {
-      if (typeof native.memoryStats !== "function") {
-        throw new TypeError("memoryStats is unavailable");
-      }
-      return native.memoryStats(options);
-    };
+    target.memoryStats = (options?: { readonly signal?: AbortSignal }) => full.memoryStats(options);
   }
   if (typeof native.storageStats === "function") {
-    target.storageStats = async (options?: { readonly signal?: AbortSignal }) => {
-      if (typeof native.storageStats !== "function") {
-        throw new TypeError("storageStats is unavailable");
-      }
-      return native.storageStats(options);
-    };
+    target.storageStats = (options?: { readonly signal?: AbortSignal }) =>
+      full.storageStats(options);
   }
   if (typeof native.checkIntegrity === "function") {
-    target.checkIntegrityNative = async (options?: DevtoolsCheckIntegrityOptions) => {
-      if (typeof native.checkIntegrity !== "function") {
-        throw new TypeError("checkIntegrity is unavailable");
-      }
-      return native.checkIntegrity(options);
-    };
+    target.checkIntegrityNative = (options?: DevtoolsCheckIntegrityOptions) =>
+      full.checkIntegrity(options);
   }
   if (typeof native.reindex === "function") {
-    target.reindex = async (
+    target.reindex = (
       tableName?: string,
       indexName?: string,
       options?: { readonly signal?: AbortSignal },
-    ) => {
-      if (typeof native.reindex !== "function") {
-        throw new TypeError("reindex is unavailable");
-      }
-      return native.reindex(tableName, indexName, options);
-    };
+    ) => full.reindex(tableName, indexName, options);
   }
   if (typeof native.exportSnapshot === "function" && typeof native.importSnapshot === "function") {
-    target.exportSnapshot = async (options?: {
+    target.exportSnapshot = (options?: {
       onProgress?: (progress: SnapshotExportProgress) => void;
       readonly signal?: AbortSignal;
-    }) => {
-      if (typeof native.exportSnapshot !== "function") {
-        throw new TypeError("exportSnapshot is unavailable");
-      }
-      return native.exportSnapshot(options);
-    };
-    target.importSnapshot = async (
+    }) => full.exportSnapshot(options);
+    target.importSnapshot = (
       bytes: Uint8Array,
       options?: {
         onProgress?: (progress: SnapshotLoadProgress) => void;
         readonly signal?: AbortSignal;
       },
-    ) => {
-      if (typeof native.importSnapshot !== "function") {
-        throw new TypeError("importSnapshot is unavailable");
-      }
-      return native.importSnapshot(bytes, options);
-    };
+    ) => full.importSnapshot(bytes, options);
   }
   if (typeof native.queryCursor === "function" || typeof native.cursor === "function") {
     target.queryCursor = async function* (sql: string): AsyncIterable<QueryResult> {
@@ -740,19 +696,17 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
     typeof native.delete === "function"
   ) {
     target.insert = async (tableName: string, row: BatchRow): Promise<InsertBatchResult> => {
-      if (typeof native.insert !== "function") throw new TypeError("insert is unavailable");
       const nativeRow: Record<string, NativeParam> = {};
       for (const [column, value] of Object.entries(row)) {
         nativeRow[column] = toNativeParam(value);
       }
-      const result = await native.insert(tableName, [nativeRow]);
+      const result = await full.insert(tableName, [nativeRow]);
       return { rowCount: result.affectedRows ?? 1, version: 0 };
     };
     target.updateBatch = async (
       tableName: string,
       input: UpdateBatchInput,
     ): Promise<UpdateBatchResult> => {
-      if (typeof native.update !== "function") throw new TypeError("update is unavailable");
       let keyName = primaryKeys.get(tableName);
       if (keyName === undefined) {
         await target.listTables();
@@ -768,7 +722,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         const quotedTable = quoteIdentifier(tableName);
         const quotedKey = quoteIdentifier(keyName);
         const runUpdates = async (
-          exec: (sql: string, params?: readonly NativeParam[]) => Promise<DevtoolsNativeResult>,
+          exec: (sql: string, params?: readonly NativeParam[]) => Promise<DevtoolsResult>,
         ): Promise<number> => {
           let updatedRowCount = 0;
           for (let index = 0; index < input.keys.length; index += 1) {
@@ -787,10 +741,10 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
           }
           return updatedRowCount;
         };
-        const transactional = native as NativeDevtoolsAttachable & {
+        const transactional = native as DevtoolsClient & {
           transaction?: <T>(
             fn: (tx: {
-              execute(sql: string, params?: readonly NativeParam[]): Promise<DevtoolsNativeResult>;
+              execute(sql: string, params?: readonly NativeParam[]): Promise<DevtoolsResult>;
             }) => Promise<T>,
           ) => Promise<T>;
         };
@@ -814,7 +768,7 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
         }
         return row;
       });
-      const result = await native.update(tableName, rows);
+      const result = await full.update(tableName, rows);
       return {
         updatedRowCount: result.affectedRows ?? rows.length,
         version: 0,
@@ -824,15 +778,20 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
       tableName: string,
       input: DeleteBatchInput,
     ): Promise<DeleteBatchResult> => {
-      if (typeof native.delete !== "function") throw new TypeError("delete is unavailable");
-      const keyName = primaryKeys.get(tableName);
+      let keyName = primaryKeys.get(tableName);
+      // Keys are learned by listing tables: a delete before any listing (or of a table created
+      // since) lists them first, as an update does.
+      if (keyName === undefined) {
+        await target.listTables();
+        keyName = primaryKeys.get(tableName);
+      }
       if (keyName === undefined) {
         throw new TypeError(`Cannot delete from ${tableName} without a single-column primary key`);
       }
       const keys = input.keys.map((key) => ({
         [keyName]: toNativeParam(key),
       }));
-      const result = await native.delete(tableName, keys);
+      const result = await full.delete(tableName, keys);
       return {
         deletedRowCount: result.affectedRows ?? keys.length,
         version: 0,
@@ -845,26 +804,23 @@ function adaptNativeTarget(native: NativeDevtoolsAttachable): DevtoolsTarget {
     Boolean((native as unknown as Record<symbol, unknown>)[Symbol.for("minnow.inPageDatabase")]) ||
     (native as { constructor?: { name?: string } }).constructor?.name === "MinnowDatabase";
   if (typeof native.ready === "function" && !isInPageNative) {
-    target.ready = async () => {
-      if (typeof native.ready !== "function") return;
-      return native.ready();
-    };
+    target.ready = () => full.ready();
   }
   return target;
 }
 
 function tryResolveObject(value: object): DevtoolsTarget | undefined {
-  if (missingMethods(value, requiredLegacyMethods).length === 0) return value as DevtoolsTarget;
-  if (missingMethods(value, requiredNativeMethods).length === 0) {
-    return adaptNativeTarget(value as NativeDevtoolsAttachable);
+  if (missingMethods(value, requiredTargetMethods).length === 0) return value as DevtoolsTarget;
+  if (missingMethods(value, requiredClientMethods).length === 0) {
+    return adaptNativeTarget(value as DevtoolsClient);
   }
   return undefined;
 }
 
 /**
- * Resolves whatever the caller passed to a target the panel can drive. Both 0.x (`listTables`)
- * and 1.0 (`describeCatalog`) databases and clients are accepted, and a `Minnow` facade is
- * unwrapped to the driver behind it. Anything still missing a method fails here, naming what is
+ * Resolves whatever the caller passed to a target the panel can drive. A database or client
+ * (`describeCatalog`) is adapted, an object with the target's own methods (`listTables`) is used
+ * as it is, and a `Minnow` facade is unwrapped to the driver behind it. Anything still missing a method fails here, naming what is
  * absent, rather than at the first click inside the panel.
  */
 export function resolveTarget(value: unknown): DevtoolsTarget {
@@ -883,7 +839,7 @@ export function resolveTarget(value: unknown): DevtoolsTarget {
     typeof (value as { describeCatalog?: unknown }).describeCatalog === "function";
   const missing = missingMethods(
     value,
-    looksNative ? requiredNativeMethods : requiredLegacyMethods,
+    looksNative ? requiredClientMethods : requiredTargetMethods,
   );
   throw new TypeError(
     `Minnow devtools cannot use this object; it is missing: ${missing.join(", ")}`,
@@ -892,7 +848,7 @@ export function resolveTarget(value: unknown): DevtoolsTarget {
 
 /**
  * Whether queries run off the main thread. The worker client answers every call over a channel
- * and so carries `ready`; an in-page 0.x `MinnowDatabase` does not. Only the badge depends on
+ * and so carries `ready`; a database in the page does not. Only the badge depends on
  * this — a wrong guess costs a label, never correctness.
  */
 export function runsOffMainThread(target: DevtoolsTarget): boolean {

@@ -1,5 +1,5 @@
 /**
- * Roots whose LSN an index build holds back (found by the R25 delta test, review B3-p2b-3 C2).
+ * Roots whose LSN an index build holds back.
  * A root claims an LSN no later than the first index build no table checkpoint covers, so its
  * catalog is the catalog at that LSN. Three things follow:
  * - a build on a table with no unpublished data has no entries; a root settles it (an empty index
@@ -128,9 +128,9 @@ describe("roots an index build holds back", () => {
   });
 
   it("a freeze refused its state pin waits for the metadata; the flush loop goes on", async () => {
-    // #70 round 8 (P1): the flush loop chose its next flush outside its try. A freeze whose state
-    // pin was refused (MetadataPressure, beside a holder of the metadata) rejected the loop with
-    // no failure set: nothing flushed again, and close() threw the raw ParseBudgetError with the
+    // The flush loop must choose its next flush inside its try. If a freeze whose state
+    // pin is refused (MetadataPressure, beside a holder of the metadata) rejected the loop with
+    // no failure set, nothing would flush again and close() would throw raw ParseBudgetError with
     // memory still held. The freeze is refused once here, as a holder's metadata refuses it.
     const harness = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
     const path = await harness.open();
@@ -264,7 +264,7 @@ function indexSets(path: WritePathImpl, t: number): { root: number[]; catalog: n
   return { root, catalog };
 }
 
-describe("an empty table's index replaced (review B3-p2b-4 D2)", () => {
+describe("an empty table's index replaced", () => {
   let names = 0;
   const fresh = () => `i${String(++names)}`;
   async function setUp() {
@@ -282,7 +282,7 @@ describe("an empty table's index replaced (review B3-p2b-4 D2)", () => {
     return { harness, path, t, publish };
   }
 
-  it("drop and create of the same count keeps the new index (the reviewer's probe, with reopen)", async () => {
+  it("drop and create of the same count keeps the new index (with reopen)", async () => {
     const { harness, path, t, publish } = await setUp();
     await createIndex(path, t, "old");
     await publish(path);

@@ -1,10 +1,8 @@
 /**
  * A one-segment table's whole recipe is charged at least what it keeps once installed, and not
- * much more. #82 round 5 review (P2): twelve whole recipes, about 804 B each at two columns, ran
- * with no charge. Round 6 review (P2, P3): the charge left out the runtime's bookkeeping of an
- * installed recipe (1,988 B kept for 804 B held), a published memtable's replacement group (about
- * 3,107 B more), and priced the catalog's columns where the recipe keeps the memtable's physical
- * ones; and the check measured the pricing helper, not the grant a live recipe holds. Law:
+ * much more: covering the runtime's bookkeeping of an installed recipe (~1,988 B vs 804 B base),
+ * a published memtable's replacement group (~3,107 B more), and the memtable's physical columns
+ * (not just the catalog's), measured on the grant a live recipe holds. Law:
  * memory/governor.ts rule 2 (an owner keeps a charge for as long as it keeps the memory).
  *
  * Generated over its dimensions: the column count, a resident or a published memtable, and the
@@ -40,8 +38,8 @@ async function heap(): Promise<number> {
 
 const RECIPES = 1024;
 /**
- * Rounds a case measures: enough that Node 22's low mode, which took one to three of eight rounds
- * in 32 runs (#82 round 9 review, P2), never takes the highest.
+ * Rounds a case measures: enough that Node 22's low mode (which can take one to three of eight
+ * rounds) never takes the highest.
  */
 const ROUNDS = 8;
 
@@ -147,8 +145,8 @@ for (const columns of [2, 32, 128])
 /**
  * A point recipe (`retainSourceRow`, a memtable of more than one chunk or a table of several
  * segments) keeps a chunk reference per physical column, so it is priced by the memtable's
- * physical columns, not the catalog's. #82 round 7 review (P3): 1,278 of 1,280 columns dropped by
- * a catalog-only ALTER, a point recipe charged 9,248 B kept 13,294-13,432 B.
+ * physical columns, not the catalog's (with 1,278 of 1,280 columns dropped by a catalog-only
+ * ALTER, a point recipe keeps ~13.4 KiB rather than 9,248 B).
  */
 it("a point recipe is charged by the memtable's physical columns after catalog-only drops", async () => {
   const physical = 1280;
@@ -253,9 +251,7 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
 /**
  * One whole recipe in each of many runtimes, as a key read installs it: the runtime's first
  * recipe allocates its bookkeeping's backing stores, which a runtime sharing 1,024 recipes spreads
- * thin (`RECIPE_RUNTIME_BYTES`). #82 round 7 review (an earlier reviewer's probe,
- * `single-runtime-heap`): charged 2,036 B, kept 2,195-2,322 B; published, 4,352 B against 4,369-
- * 4,391 B.
+ * thin (`RECIPE_RUNTIME_BYTES`): ~2,195–2,322 B kept resident, ~4,369–4,391 B published.
  */
 for (const published of [false, true])
   it(`one whole recipe per runtime (${published ? "published" : "resident"}) is charged what it keeps`, async () => {

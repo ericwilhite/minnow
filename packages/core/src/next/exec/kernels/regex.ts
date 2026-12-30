@@ -7,11 +7,16 @@
  * SQLSTATEs (`2201B`, `22023`, `54000`, `0A000`).
  */
 import type { PhysicalType } from "../../types.js";
-import type { Batch, Selection, Vector } from "../../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
 import { ExecutionError, UnsupportedPlanError } from "../errors.js";
+import { DECLINED, IS_NULL, TextColumn, varlenBound, type JsonRowWriter } from "./json-parts.js";
+import { GAVE_UP, RegexBytes, type TableMemory } from "./regex-dfa.js";
+import { copyRun } from "./text-bytes.js";
 import { MAX_TEXT_OUTPUT_BYTES, readText, VarlenTextOut } from "./text.js";
 import {
+  ascendingSelection,
   countIn,
+  ExpressionMemoryError,
   isValidSlot,
   rowsIn,
   setValidity,
@@ -20,10 +25,14 @@ import {
 } from "./vectors.js";
 
 const MAX_NESTING_DEPTH = 64;
+/** A dictionary entry not matched yet. */
+const UNKNOWN = 2;
 const MAX_PATTERN_CHARS = 16_384;
 const MAX_STATES = 65_536;
 const MAX_REPEAT = 255;
 const MAX_WORK_STEPS = 200_000_000;
+/** Values the NFA answers before a pattern gets tables of its own. */
+const FEW_VALUES = 8;
 
 const ALPHA_NON_ASCII = /^\p{L}$/u;
 const LOWER_NON_ASCII = /^[\p{Ll}\p{Lt}]$/u;
@@ -140,7 +149,7 @@ function foldUpper(cp: number): number {
   return upper.length === expectedLen ? first : cp;
 }
 
-type CharPredicate = (cp: number) => boolean;
+export type CharPredicate = (cp: number) => boolean;
 
 const POSIX_PREDICATES: Readonly<Record<string, CharPredicate>> = {
   alnum: isAlnum,
@@ -158,7 +167,7 @@ const POSIX_PREDICATES: Readonly<Record<string, CharPredicate>> = {
   xdigit: isXdigit,
 };
 
-type Node =
+export type Node =
   | { readonly kind: "character"; readonly matches: CharPredicate }
   | {
       readonly kind: "assert";
@@ -175,7 +184,7 @@ type Node =
     }
   | { readonly kind: "repeat"; readonly child: Node; readonly min: number; readonly max: number };
 
-type Instruction =
+export type Instruction =
   | { readonly kind: "character"; readonly matches: CharPredicate; readonly next: number }
   | {
       readonly kind: "assert";
@@ -233,6 +242,56 @@ function nodeHasGroup(node: Node): boolean {
     case "sequence":
     case "alternative":
       return node.children.some(nodeHasGroup);
+  }
+}
+
+/** A part every match of which has the same number of characters: one, or none. */
+const fixedWidth = ({ kind }: Node): boolean => kind === "character" || kind === "assert";
+
+/**
+ * The tree PostgreSQL divides a match by. Its parser (`parsebranch` in regcomp.c) keeps neighbours
+ * without a group as one part of a sequence, and that part takes the longest text it can as a
+ * whole: in `a*(?:ab)?(b)?` the first two take "ab" together, where one by one `a*` would take "a"
+ * and leave "b" to the group. A part repeated `{0}` matches nothing, sets no group, and does not
+ * stand between its neighbours.
+ *
+ * Only neighbours between two parts whose width varies are joined. Beside a part of fixed width
+ * the longest whole and the longest first part are the same division.
+ */
+function joinUngrouped(node: Node): Node {
+  switch (node.kind) {
+    case "character":
+    case "assert":
+      return node;
+    case "group":
+    case "repeat":
+      return { ...node, child: joinUngrouped(node.child) };
+    case "alternative":
+      return { kind: "alternative", children: node.children.map(joinUngrouped) };
+    case "sequence": {
+      const children: Node[] = [];
+      let run: Node[] = [];
+      const endRun = (): void => {
+        const fixed = run.map(fixedWidth),
+          first = fixed.indexOf(false),
+          last = fixed.lastIndexOf(false);
+        const joined: Node = { kind: "sequence", children: run.slice(first, last + 1) };
+        const parts =
+          first === last ? run : run.slice(0, first).concat(joined, run.slice(last + 1));
+        for (const part of parts) children.push(part);
+        run = [];
+      };
+      for (const part of node.children) {
+        if (part.kind === "repeat" && part.max === 0) continue;
+        const joined = joinUngrouped(part);
+        if (nodeHasGroup(joined)) {
+          endRun();
+          children.push(joined);
+        } else run.push(joined);
+      }
+      endRun();
+      return { kind: "sequence", children };
+    }
   }
 }
 
@@ -627,17 +686,20 @@ function literalMatcher(cp: number, insensitive: boolean): CharPredicate {
   return (c) => c === cp || foldLower(c) === low;
 }
 
-export interface RegexMatchResult {
+interface RegexMatchResult {
   readonly index: number;
   readonly groups: ReadonlyArray<string | undefined>;
 }
 
-/** Lockstep Thompson NFA / PikeVM implementing PostgreSQL POSIX ARE regular expressions. */
+/**
+ * Lockstep Thompson NFA / PikeVM implementing PostgreSQL POSIX ARE regular expressions. It defines
+ * what a pattern matches; `bytes` gives the same answers faster, or none.
+ */
 export class PosixRegex {
   readonly #instructions: Instruction[];
   readonly #start: number;
   readonly #slots: number;
-  readonly #global: boolean;
+  readonly global: boolean;
   readonly #anchoredAtZero: boolean;
   readonly #root: Node;
   readonly #subNfaCache = new WeakMap<Node, SubNfa>();
@@ -647,7 +709,7 @@ export class PosixRegex {
     if (pattern.length > MAX_PATTERN_CHARS)
       limitExceeded(`regular expression exceeds ${String(MAX_PATTERN_CHARS)} characters`);
     validateFlags(flags, allowGlobal);
-    this.#global = flags.includes("g");
+    this.global = flags.includes("g");
     const insensitive = flags.lastIndexOf("i") > flags.lastIndexOf("c");
     const quoteLiteral = flags.includes("q");
     const expanded = !quoteLiteral && flags.lastIndexOf("x") > flags.lastIndexOf("t");
@@ -728,6 +790,8 @@ export class PosixRegex {
             return { cp: 0x07 };
           case "b":
             return { cp: 0x08 };
+          case "B":
+            return { cp: 0x5c };
           case "e":
             return { cp: 0x1b };
           case "f":
@@ -1054,6 +1118,7 @@ export class PosixRegex {
     }
 
     this.groupCount = groups;
+    if (groups > 0) root = joinUngrouped(root);
     this.#root = root;
     this.#slots = 2 * (groups + 1);
     const compiled = compileNfa(root, true);
@@ -1061,67 +1126,108 @@ export class PosixRegex {
     this.#start = compiled.start;
   }
 
-  /** Fast O(N * S) lockstep Thompson NFA boolean match (zero per-character heap allocations). */
+  #bytes: RegexBytes | null = null;
+  #values = 0;
+  /** The pattern over the bytes of values, or null when `test`, `exec` and `replace` must answer. */
+  bytes(memory: TableMemory): RegexBytes | null {
+    if (this.#bytes === null) {
+      if (++this.#values <= FEW_VALUES) return null;
+      this.#bytes = new RegexBytes(
+        {
+          root: this.#root,
+          groupCount: this.groupCount,
+          anchored: this.#anchoredAtZero,
+          compile: (node) => compileNfa(node, false),
+          isWord,
+        },
+        memory,
+      );
+    }
+    return this.#bytes.usable ? this.#bytes : null;
+  }
+  release(): void {
+    this.#bytes?.release();
+  }
+
+  /** `test`'s scratch, allocated on first use and reused by every later call. */
+  #testSeen: Int32Array | null = null;
+  #testCurr: Int32Array | null = null;
+  #testNext: Int32Array | null = null;
+  #testStack: Int32Array | null = null;
+  /** `test`'s visit generation: grows across calls, so `#testSeen` never needs clearing. */
+  #testGen = 0;
+
+  /** Fast O(N * S) lockstep Thompson NFA boolean match (no heap allocation per call once warm). */
   test(input: string): boolean {
     if (input.length > MAX_TEXT_OUTPUT_BYTES)
       limitExceeded("regular expression input exceeds scalar size limit");
     const ins = this.#instructions;
     const nStates = ins.length;
-    const seen = new Int32Array(nStates);
-    const curr = new Int32Array(nStates);
-    const next = new Int32Array(nStates);
-    const epsStack = new Int32Array(nStates * 2 + 2);
+    let seen = this.#testSeen;
+    if (seen === null) {
+      seen = this.#testSeen = new Int32Array(nStates);
+      this.#testGen = 0;
+    } else if (this.#testGen > 0x3fff_ffff - input.length - 2) {
+      seen.fill(0);
+      this.#testGen = 0;
+    }
+    const curr = (this.#testCurr ??= new Int32Array(nStates));
+    const next = (this.#testNext ??= new Int32Array(nStates));
+    const epsStack = (this.#testStack ??= new Int32Array(nStates * 2 + 2));
+    const start = this.#start;
+    const anchored = this.#anchoredAtZero;
     let currLen = 0;
-    let gen = 0;
-
-    const addClosure = (startPc: number, inputStr: string, pos: number): boolean => {
-      let top = 0;
-      epsStack[top++] = startPc;
-      while (top > 0) {
-        const pc = epsStack[--top] ?? 0;
-        if (seen[pc] === gen) continue;
-        seen[pc] = gen;
-        const inst = ins[pc];
-        if (inst === undefined) continue;
-        if (inst.kind === "match") return true;
-        if (inst.kind === "split") {
-          epsStack[top++] = inst.second;
-          epsStack[top++] = inst.first;
-        } else if (inst.kind === "save") {
-          epsStack[top++] = inst.next;
-        } else if (inst.kind === "assert") {
-          if (inst.accepts(inputStr, pos)) epsStack[top++] = inst.next;
-        } else {
-          curr[currLen++] = pc;
+    let gen = this.#testGen;
+    try {
+      const len = input.length;
+      for (let pos = 0; ;) {
+        gen += 1;
+        const prevLen = currLen;
+        currLen = 0;
+        // Each closure: depth-first over epsilon edges; true when it reaches the match state.
+        for (let i = -1; i < prevLen; i++) {
+          let pc: number;
+          if (i < 0) {
+            if (pos !== 0 && anchored) continue;
+            pc = start;
+          } else pc = next[i] ?? 0;
+          let top = 0;
+          epsStack[top++] = pc;
+          while (top > 0) {
+            const at = epsStack[--top] ?? 0;
+            if (seen[at] === gen) continue;
+            seen[at] = gen;
+            const inst = ins[at];
+            if (inst === undefined) continue;
+            if (inst.kind === "match") return true;
+            if (inst.kind === "split") {
+              epsStack[top++] = inst.second;
+              epsStack[top++] = inst.first;
+            } else if (inst.kind === "save") {
+              epsStack[top++] = inst.next;
+            } else if (inst.kind === "assert") {
+              if (inst.accepts(input, pos)) epsStack[top++] = inst.next;
+            } else {
+              curr[currLen++] = at;
+            }
+          }
         }
-      }
-      return false;
-    };
-
-    const len = input.length;
-    for (let pos = 0; ;) {
-      gen += 1;
-      const prevLen = currLen;
-      currLen = 0;
-      if (pos === 0 || !this.#anchoredAtZero) {
-        if (addClosure(this.#start, input, pos)) return true;
-      }
-      for (let i = 0; i < prevLen; i++) {
-        if (addClosure(next[i] ?? 0, input, pos)) return true;
-      }
-      if (pos >= len) return false;
-      if (currLen === 0 && this.#anchoredAtZero) return false;
-      const cp = input.codePointAt(pos) ?? 0;
-      const step = cp > 0xffff ? 2 : 1;
-      let nextLen = 0;
-      for (let i = 0; i < currLen; i++) {
-        const inst = ins[curr[i] ?? 0];
-        if (inst?.kind === "character" && inst.matches(cp)) {
-          next[nextLen++] = inst.next;
+        if (pos >= len) return false;
+        if (currLen === 0 && anchored) return false;
+        const cp = input.codePointAt(pos) ?? 0;
+        const step = cp > 0xffff ? 2 : 1;
+        let nextLen = 0;
+        for (let i = 0; i < currLen; i++) {
+          const inst = ins[curr[i] ?? 0];
+          if (inst?.kind === "character" && inst.matches(cp)) {
+            next[nextLen++] = inst.next;
+          }
         }
+        currLen = nextLen;
+        pos += step;
       }
-      currLen = nextLen;
-      pos += step;
+    } finally {
+      this.#testGen = gen;
     }
   }
 
@@ -1467,7 +1573,7 @@ export class PosixRegex {
       append(input.slice(cursor, found.index));
       append(expandReplacement(found.groups));
       cursor = found.index + matched.length;
-      if (!this.#global) break;
+      if (!this.global) break;
       if (matched.length === 0) {
         if (cursor === input.length) break;
         const point = input.codePointAt(cursor);
@@ -1571,6 +1677,159 @@ export function compileSimilarTo(pattern: string, escapeChar: string): PosixRege
   return new PosixRegex(out, "", false);
 }
 
+/** A replacement's pieces: text to copy, or the number of a group. */
+type Replacement = ReadonlyArray<Uint8Array | number>;
+function parseReplacement(text: Uint8Array): Replacement {
+  const pieces: Array<Uint8Array | number> = [];
+  let copied: number[] = [];
+  const flush = (): void => {
+    if (copied.length > 0) pieces.push(Uint8Array.from(copied));
+    copied = [];
+  };
+  for (let k = 0; k < text.length; k++) {
+    const byte = text[k] ?? 0,
+      next = text[k + 1];
+    if (byte !== 92 || next === undefined) copied.push(byte);
+    else {
+      k++;
+      if (next === 38 || (next >= 49 && next <= 57)) {
+        flush();
+        pieces.push(next === 38 ? 0 : next - 48);
+      } else if (next === 92) copied.push(92);
+      // PostgreSQL keeps the backslash of an unknown escape sequence (\0, \x).
+      else copied.push(92, next);
+    }
+  }
+  flush();
+  return pieces;
+}
+
+/** One pass over a batch from the bytes of its values; a row the tables cannot answer is declined. */
+abstract class RegexWriter implements JsonRowWriter {
+  abstract readonly bound: number;
+  readonly #text: TextColumn;
+  constructor(
+    text: Vector,
+    readonly others: ReadonlyArray<Vector | undefined>,
+    readonly regexOf: (row: number) => PosixRegex,
+    readonly memory: TableMemory,
+  ) {
+    this.#text = new TextColumn(text);
+  }
+  write(row: number, out: Uint8Array, at: number): number {
+    const text = this.#text;
+    if (!text.read(row)) return IS_NULL;
+    for (const other of this.others)
+      if (other !== undefined && !isValidSlot(other, row)) return IS_NULL;
+    const regex = this.regexOf(row),
+      matcher = regex.bytes(this.memory);
+    if (matcher === null) return DECLINED;
+    matcher.read(text.bytes, text.start, text.end);
+    return this.put(regex, matcher, text, out, at);
+  }
+  protected abstract put(
+    regex: PosixRegex,
+    matcher: RegexBytes,
+    text: TextColumn,
+    out: Uint8Array,
+    at: number,
+  ): number;
+}
+class SubstringWriter extends RegexWriter {
+  readonly bound: number;
+  constructor(
+    text: Vector,
+    pattern: Vector,
+    regexOf: (row: number) => PosixRegex,
+    memory: TableMemory,
+    rows: Uint16Array,
+    count: number,
+  ) {
+    super(text, [pattern], regexOf, memory);
+    this.bound = varlenBound(text, rows, count, 0);
+  }
+  protected put(
+    regex: PosixRegex,
+    matcher: RegexBytes,
+    text: TextColumn,
+    out: Uint8Array,
+    at: number,
+  ): number {
+    const found = matcher.find(text.start);
+    if (found === 0) return IS_NULL;
+    if (found === GAVE_UP) return DECLINED;
+    let group = 0;
+    if (regex.groupCount > 0) {
+      if (!matcher.groups()) return DECLINED;
+      group = 2;
+    }
+    const from = matcher.at[group] ?? 0;
+    return from < 0 ? IS_NULL : copyRun(text.bytes, from, matcher.at[group + 1] ?? 0, out, at);
+  }
+}
+class ReplaceWriter extends RegexWriter {
+  readonly bound: number;
+  readonly #pieces: Replacement;
+  readonly #groups: boolean;
+  constructor(
+    vectors: readonly [Vector, Vector, Vector, Vector | undefined],
+    global: boolean,
+    regexOf: (row: number) => PosixRegex,
+    memory: TableMemory,
+    rows: Uint16Array,
+    count: number,
+  ) {
+    const [text, pattern, replacement, flags] = vectors;
+    super(text, [pattern, flags], regexOf, memory);
+    const constant = new TextColumn(replacement);
+    constant.read(0);
+    this.#pieces = parseReplacement(constant.bytes.subarray(constant.start, constant.end));
+    let copied = 0,
+      groups = 0;
+    for (const piece of this.#pieces)
+      if (typeof piece === "number") groups++;
+      else copied += piece.length;
+    this.#groups = this.#pieces.some((piece) => typeof piece === "number" && piece > 0);
+    // Matches do not overlap: a group piece copies at most the value, and there is at most one
+    // match for each character and one at the end.
+    const total = varlenBound(text, rows, count, 0);
+    this.bound = total * (1 + groups) + copied * (global ? total + count : count);
+  }
+  protected put(
+    regex: PosixRegex,
+    matcher: RegexBytes,
+    text: TextColumn,
+    out: Uint8Array,
+    at: number,
+  ): number {
+    const { bytes, end } = text,
+      found = matcher.at;
+    let copied = text.start;
+    for (let from = copied; ;) {
+      const answer = matcher.find(from);
+      if (answer === GAVE_UP) return DECLINED;
+      if (answer === 0) break;
+      if (this.#groups && !matcher.groups()) return DECLINED;
+      const start = found[0] ?? 0,
+        stop = found[1] ?? 0;
+      at = copyRun(bytes, copied, start, out, at);
+      for (const piece of this.#pieces) {
+        if (typeof piece !== "number") at = copyRun(piece, 0, piece.length, out, at);
+        else if (piece <= regex.groupCount && (found[2 * piece] ?? 0) >= 0)
+          at = copyRun(bytes, found[2 * piece] ?? 0, found[2 * piece + 1] ?? 0, out, at);
+      }
+      copied = from = stop;
+      if (!regex.global) break;
+      if (stop === start) {
+        if (stop === end) break;
+        do from++;
+        while (from < end && ((bytes[from] ?? 0) & 0xc0) === 0x80);
+      }
+    }
+    return copyRun(bytes, copied, end, out, at);
+  }
+}
+
 /** Compiles `regex_match`, `regexp_substr`, and `regexp_replace` scalar kernels. */
 export function compileRegex(
   fn: string,
@@ -1578,6 +1837,20 @@ export function compileRegex(
   args: readonly Compiled[],
   arena: OutputArena,
 ): Compiled {
+  const memory: TableMemory = {
+    take(bytes) {
+      try {
+        arena.take(bytes);
+        return true;
+      } catch (error) {
+        if (error instanceof ExpressionMemoryError) return false;
+        throw error;
+      }
+    },
+    give: (bytes) => {
+      arena.give(bytes);
+    },
+  };
   let cachedPattern: string | undefined;
   let cachedFlags: string | undefined;
   let cachedRegex: PosixRegex | undefined;
@@ -1585,10 +1858,29 @@ export function compileRegex(
     if (cachedRegex !== undefined && cachedPattern === pattern && cachedFlags === flags)
       return cachedRegex;
     const compiled = new PosixRegex(pattern, flags, allowGlobal);
+    cachedRegex?.release();
     cachedPattern = pattern;
     cachedFlags = flags;
     cachedRegex = compiled;
     return compiled;
+  };
+
+  /** The expression of a row, whose pattern and flags are not NULL; read once if constant. */
+  const regexReader = (
+    pattern: Vector,
+    flags: Vector | undefined,
+    allowGlobal: boolean,
+  ): ((row: number) => PosixRegex) => {
+    const read = (row: number): PosixRegex =>
+      getRegex(
+        readText(pattern, row),
+        flags === undefined ? "" : readText(flags, row),
+        allowGlobal,
+      );
+    if (pattern.form !== "constant" || (flags !== undefined && flags.form !== "constant"))
+      return read;
+    let regex: PosixRegex | null = null;
+    return (row) => (regex ??= read(row));
   };
 
   if (fn === "regex_match") {
@@ -1596,6 +1888,21 @@ export function compileRegex(
     if (srcArg === undefined || patArg === undefined || flagArg === undefined)
       throw new TypeError("regex_match expects 3 arguments");
     const out = arena.flat({ kind: "bool" });
+    // Answers by dictionary entry for a constant pattern and flags (UNKNOWN until a row needs
+    // one, so an entry no row reaches is never matched).
+    let dictId = -1;
+    let dictVec: FlatVector | null = null;
+    let dictRegex: PosixRegex | null = null;
+    let dictResults: Uint8Array | null = null;
+    const matches = (regex: PosixRegex, vector: Vector, text: TextColumn, row: number): number => {
+      const matcher = regex.bytes(memory);
+      if (matcher !== null && text.read(row)) {
+        matcher.read(text.bytes, text.start, text.end);
+        const answer = matcher.test();
+        if (answer !== GAVE_UP) return answer;
+      }
+      return regex.test(readText(vector, row)) ? 1 : 0;
+    };
     return {
       type: { kind: "bool" },
       evaluate(batch: Batch, rows: Selection | null): Vector {
@@ -1604,8 +1911,82 @@ export function compileRegex(
         const f = flagArg.evaluate(batch, rows);
         const values = (out.vector.data as { values: Uint8Array }).values;
         let nulls = false;
+        const text = new TextColumn(s);
         const count = countIn(rows, batch.length);
         const idx = rowsIn(rows);
+        if (p.form === "constant" && f.form === "constant") {
+          // One pattern for the batch: decoded and compiled (or cache-checked) once.
+          if (!isValidSlot(p, 0) || !isValidSlot(f, 0)) {
+            for (let k = 0; k < count; k++) setValidity(out.validity, idx[k] ?? 0, false);
+            out.vector.length = batch.length;
+            out.vector.validity = out.validity;
+            return out.vector;
+          }
+          let regex: PosixRegex | null = null;
+          const pattern = (): PosixRegex =>
+            (regex ??= getRegex(readText(p, 0), readText(f, 0), false));
+          if (s.form === "dictionary") {
+            const dict = s.dictionary;
+            const dVal = dict.validity;
+            // The answers this batch reads, made current at its first non-NULL row: the
+            // pattern compiles (and may fail) only when a row needs it, as row by row.
+            let results: Uint8Array | null = null;
+            for (let k = 0; k < count; k++) {
+              const row = idx[k] ?? 0;
+              if (!isValidSlot(s, row)) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              const code = s.codes[row] ?? 0;
+              if (dVal !== null && ((dVal[code >>> 5] ?? 0) & (1 << (code & 31))) === 0) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              if (results === null) {
+                const compiled = pattern();
+                if (
+                  dictId !== s.dictionaryId ||
+                  dictVec !== dict ||
+                  dictRegex !== compiled ||
+                  dictResults === null
+                ) {
+                  dictId = s.dictionaryId;
+                  dictVec = dict;
+                  dictRegex = compiled;
+                  dictResults = new Uint8Array(dict.length).fill(UNKNOWN);
+                } else if (dictResults.length < dict.length) {
+                  const grown = new Uint8Array(dict.length).fill(UNKNOWN);
+                  grown.set(dictResults);
+                  dictResults = grown;
+                }
+                results = dictResults;
+              }
+              let r = results[code] ?? UNKNOWN;
+              if (r === UNKNOWN) {
+                r = matches(pattern(), s, text, row);
+                results[code] = r;
+              }
+              values[row] = r;
+              setValidity(out.validity, row, true);
+            }
+          } else {
+            for (let k = 0; k < count; k++) {
+              const row = idx[k] ?? 0;
+              if (!isValidSlot(s, row)) {
+                setValidity(out.validity, row, false);
+                nulls = true;
+                continue;
+              }
+              values[row] = matches(pattern(), s, text, row);
+              setValidity(out.validity, row, true);
+            }
+          }
+          out.vector.length = batch.length;
+          out.vector.validity = nulls ? out.validity : null;
+          return out.vector;
+        }
         for (let k = 0; k < count; k++) {
           const row = idx[k] ?? 0;
           if (!isValidSlot(s, row) || !isValidSlot(p, row) || !isValidSlot(f, row)) {
@@ -1614,7 +1995,7 @@ export function compileRegex(
             continue;
           }
           const regex = getRegex(readText(p, row), readText(f, row), false);
-          values[row] = regex.test(readText(s, row)) ? 1 : 0;
+          values[row] = matches(regex, s, text, row);
           setValidity(out.validity, row, true);
         }
         out.vector.length = batch.length;
@@ -1634,15 +2015,23 @@ export function compileRegex(
       evaluate(batch: Batch, rows: Selection | null): Vector {
         const s = srcArg.evaluate(batch, rows);
         const p = patArg.evaluate(batch, rows);
-        return out.build(batch.length, rows, "regexp_substr", (row) => {
+        const regexOf = regexReader(p, undefined, false);
+        const compute = (row: number): string | null => {
           if (!isValidSlot(s, row) || !isValidSlot(p, row)) return null;
-          const regex = getRegex(readText(p, row), "", false);
+          const regex = regexOf(row);
           const found = regex.exec(readText(s, row));
           if (found === null) return null;
           // PostgreSQL SUBSTRING(text FROM pattern): returns group 1 if present, else full match.
           const selected = regex.groupCount > 0 ? found.groups[1] : found.groups[0];
           return selected ?? null;
-        });
+        };
+        const ascending = ascendingSelection(rows),
+          count = countIn(ascending, batch.length);
+        const writer = new SubstringWriter(s, p, regexOf, memory, rowsIn(ascending), count);
+        return (
+          out.write(batch.length, ascending, writer, compute) ??
+          out.build(batch.length, rows, "regexp_substr", compute)
+        );
       },
     };
   }
@@ -1659,7 +2048,8 @@ export function compileRegex(
         const p = patArg.evaluate(batch, rows);
         const r = repArg.evaluate(batch, rows);
         const f = flagArg?.evaluate(batch, rows);
-        return out.build(batch.length, rows, "regexp_replace", (row) => {
+        const regexOf = regexReader(p, f, true);
+        const compute = (row: number): string | null => {
           if (
             !isValidSlot(s, row) ||
             !isValidSlot(p, row) ||
@@ -1667,10 +2057,27 @@ export function compileRegex(
             (f !== undefined && !isValidSlot(f, row))
           )
             return null;
-          const flags = f === undefined ? "" : readText(f, row);
-          const regex = getRegex(readText(p, row), flags, true);
-          return regex.replace(readText(s, row), readText(r, row));
-        });
+          return regexOf(row).replace(readText(s, row), readText(r, row));
+        };
+        // Only a constant replacement and constant flags bound the result before it is computed.
+        if (
+          r.form === "constant" &&
+          isValidSlot(r, 0) &&
+          (f === undefined || (f.form === "constant" && isValidSlot(f, 0)))
+        ) {
+          const ascending = ascendingSelection(rows);
+          const writer = new ReplaceWriter(
+            [s, p, r, f],
+            f !== undefined && readText(f, 0).includes("g"),
+            regexOf,
+            memory,
+            rowsIn(ascending),
+            countIn(ascending, batch.length),
+          );
+          const written = out.write(batch.length, ascending, writer, compute);
+          if (written !== null) return written;
+        }
+        return out.build(batch.length, rows, "regexp_replace", compute);
       },
     };
   }

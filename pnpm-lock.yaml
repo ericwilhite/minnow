@@ -182,31 +182,13 @@ importers:
         specifier: ^0.5.1
         version: 0.5.1
       '@minnowdb/core':
-        specifier: '>=1.0.0-beta.3 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:packages/core
-      '@minnowdb/core-layout10':
-        specifier: npm:@minnowdb/core@0.15.0
-        version: '@minnowdb/core@0.15.0'
-      '@minnowdb/core-layout12':
-        specifier: npm:@minnowdb/core@0.16.0
-        version: '@minnowdb/core@0.16.0'
-      '@minnowdb/core-layout6':
-        specifier: npm:@minnowdb/core@0.10.0
-        version: '@minnowdb/core@0.10.0'
-      '@minnowdb/core-layout7':
-        specifier: npm:@minnowdb/core@0.12.1
-        version: '@minnowdb/core@0.12.1'
-      '@minnowdb/core-layout8':
-        specifier: npm:@minnowdb/core@0.13.1
-        version: '@minnowdb/core@0.13.1'
-      '@minnowdb/core-layout9':
-        specifier: npm:@minnowdb/core@0.14.1
-        version: '@minnowdb/core@0.14.1'
       '@minnowdb/kysely':
-        specifier: '>=1.0.0-beta.1 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:packages/kysely
       '@minnowdb/react':
-        specifier: '>=1.0.0-beta.2 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:packages/react
       '@playwright/test':
         specifier: ^1.62.1
@@ -247,6 +229,9 @@ importers:
       kysely:
         specifier: ^0.29.5
         version: 0.29.5
+      minnowdb-0-20-1:
+        specifier: npm:@minnowdb/core@0.20.1
+        version: '@minnowdb/core@0.20.1'
       monaco-editor:
         specifier: ^0.56.0
         version: 0.56.0
@@ -275,13 +260,13 @@ importers:
         specifier: ^6.0.0
         version: 6.0.0
       '@minnowdb/core':
-        specifier: '>=1.0.0-beta.3 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:../../packages/core
       '@minnowdb/devtools':
-        specifier: '>=1.0.0-beta.1 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:../../packages/devtools
       '@minnowdb/kysely':
-        specifier: '>=1.0.0-beta.1 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:../../packages/kysely
       fumadocs-core:
         specifier: ^16.14.4
@@ -370,22 +355,22 @@ importers:
       '@lezer/highlight':
         specifier: ^1.2.3
         version: 1.2.3
+    devDependencies:
       '@minnowdb/core':
         specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
 
   packages/export:
-    dependencies:
+    devDependencies:
       '@minnowdb/core':
         specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
 
   packages/kysely:
-    dependencies:
+    devDependencies:
       '@minnowdb/core':
         specifier: '>=1.0.0-beta.1 <2.0.0'
         version: link:../core
-    devDependencies:
       kysely:
         specifier: ^0.29.5
         version: 0.29.5
@@ -396,7 +381,7 @@ importers:
         specifier: '>=1.0.0-beta.2 <2.0.0'
         version: link:../core
       '@minnowdb/kysely':
-        specifier: '>=1.0.0-beta.1 <2.0.0'
+        specifier: '>=1.0.0 <2.0.0'
         version: link:../kysely
       '@types/react':
         specifier: ^19.2.18
@@ -931,23 +916,8 @@ packages:
   '@mdx-js/mdx@3.1.1':
     resolution: {integrity: sha512-f6ZO2ifpwAQIpzGWaBQT2TXxPv6z3RBzQKpVftEWN78Vl/YweF1uwussDx8ECAXVtr3Rs89fKyG9YlzUs9DyGQ==}
 
-  '@minnowdb/core@0.10.0':
-    resolution: {integrity: sha512-bvqGAa6fbBa/jzhD4y+WoPMMC/M1G9fIBT7j1eeAw0/jvxmNBZTKrvO4QbuKmuCz2H2c7UbcQ52bC2mpX7124g==}
-
-  '@minnowdb/core@0.12.1':
-    resolution: {integrity: sha512-UYhZadtsxMiKDG6RXBqku0i+vb0V4Qx4zV+H9TFg+Z1pO5I1vb72ea4pgz6v44zfNSkFwYkHoVy2mgF3MTGj0w==}
-
-  '@minnowdb/core@0.13.1':
-    resolution: {integrity: sha512-Pdr0VwoS56PrrYbpnfmRKpGg272Grk3ZzVeZlQNBFvIxcPLa1UcDoWdXq82XaWdRSTDvExgp+XqdZicnV0B5+Q==}
-
-  '@minnowdb/core@0.14.1':
-    resolution: {integrity: sha512-kNJdmvVYB4/K20uiXGTaBnRupc9DN7vlSq6Dnu2Ov+Ved86gG9YY4yPYpB0sjegihy3dhlbLIcU+j7FLzfDxrA==}
-
-  '@minnowdb/core@0.15.0':
-    resolution: {integrity: sha512-xIPIVl/B8zdfQURSFjw+Vab35vInUr+PFSTagTkMhZx+Y30lPlfmVb83srtJPsY2K/TuEsHw+lDc0NODvglcTg==}
-
-  '@minnowdb/core@0.16.0':
-    resolution: {integrity: sha512-J7HrSV81yILCHAc3LXwiXVagVhu2fUIGV1bx9qUcIAqWYkXkcIfKMDKg4qf7smfO6xNTSbtYekiE7J11wckJcQ==}
+  '@minnowdb/core@0.20.1':
+    resolution: {integrity: sha512-tvqmk/VXiwMiOn40wU/9IkuAjJ+kBMlWXkmrJhxAm9HhLyIFxBSScaHnLuZIY2iT4ORRPQKPSnReugTXOJXCGQ==}
 
   '@napi-rs/wasm-runtime@1.0.7':
     resolution: {integrity: sha512-SeDnOO0Tk7Okiq6DbXmmBODgOAb9dp9gjlphokTUxmt8U3liIP1ZsozBahH69j/RJv+Rfs6IwUKHTgQYJ/HBAw==}
@@ -3854,17 +3824,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@minnowdb/core@0.10.0': {}
-
-  '@minnowdb/core@0.12.1': {}
-
-  '@minnowdb/core@0.13.1': {}
-
-  '@minnowdb/core@0.14.1': {}
-
-  '@minnowdb/core@0.15.0': {}
-
-  '@minnowdb/core@0.16.0': {}
+  '@minnowdb/core@0.20.1': {}
 
   '@napi-rs/wasm-runtime@1.0.7':
     dependencies:

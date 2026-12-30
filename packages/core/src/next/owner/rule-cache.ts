@@ -1,6 +1,6 @@
 /**
  * Compiled table rules (exec/rules.ts `compileTableRules` over lowering's `lowerTableRules`),
- * cached by the identity of the catalog they were compiled against (B5-p2c reviews 1 and 2).
+ * cached by the identity of the catalog they were compiled against.
  *
  * - **Key: the catalog view object and the table id.** A `CatalogView` is immutable
  *   (access/catalog.ts): a DDL produces a new view. Two transactional histories that reach the
@@ -35,6 +35,9 @@ import {
 /** Entries per cache, as the statement-plan cache's 512. */
 export const DEFAULT_RULE_CACHE_ENTRIES = 512;
 
+// eslint-disable-next-line @typescript-eslint/unbound-method -- Called with its receiver.
+const hasOwn = Object.prototype.hasOwnProperty;
+
 /**
  * An estimate of a value's retained size: `OBJECT_OVERHEAD_BYTES` per object or array (shared ones
  * once), the backing bytes of typed arrays (each buffer once), 8 per number, `bigintBytes` per
@@ -61,10 +64,18 @@ export function retainedBytes(value: unknown, seen = new Set<object>()): number 
       if (seen.has(value)) return 0;
       seen.add(value);
       let bytes = OBJECT_OVERHEAD_BYTES;
-      const items: Iterable<unknown> = Array.isArray(value)
-        ? (value as unknown[])
-        : Object.values(value as Record<string, unknown>);
-      for (const item of items) bytes += retainedBytes(item, seen);
+      // Indexed and keyed loops, not `Object.values` and an iterator: this walk runs over every
+      // node of every lowered statement and rule, and a temporary array per node was a tenth of
+      // a large INSERT's time. The same values: own enumerable string keys, in the same order.
+      if (Array.isArray(value)) {
+        const items = value as readonly unknown[];
+        // eslint-disable-next-line @typescript-eslint/prefer-for-of -- no iterator per node
+        for (let i = 0; i < items.length; i++) bytes += retainedBytes(items[i], seen);
+        return bytes;
+      }
+      const record = value as Record<string, unknown>;
+      for (const key in record)
+        if (hasOwn.call(record, key)) bytes += retainedBytes(record[key], seen);
       return bytes;
     }
     default:

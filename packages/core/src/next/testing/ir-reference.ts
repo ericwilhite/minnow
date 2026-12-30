@@ -1,10 +1,8 @@
 /**
- * A row-at-a-time reference interpreter for the IR lowering emits (milestones M1 and M3), used
- * only by tests: it checks that lowered plans compute what PostgreSQL and the current engine
- * compute (the lowering-pglite and lowering-differential suites) before the real executor
- * exists. It is deliberately simple and slow, and it is not the executor's specification: the
- * IR contract comments are. Init plans run lazily, on the first read of their slot (R24.1);
- * window frames follow PostgreSQL's ROWS / RANGE / GROUPS and EXCLUDE rules.
+ * A row-at-a-time reference interpreter for lowered IR, used only by tests to check that lowered
+ * plans compute what PostgreSQL computes. It is deliberately simple and slow, and it is not the
+ * executor's specification: the IR contract comments are. Init plans run lazily on the first read
+ * of their slot; window frames follow PostgreSQL's ROWS / RANGE / GROUPS and EXCLUDE rules.
  *
  * Values: null; booleans; every integer as an exact `bigint`, range-checked at its type
  * (PostgreSQL's 22003); floats as numbers (NaN sorts above every other value and equals NaN, as
@@ -16,7 +14,15 @@
  * Tables are arrays of rows in catalog order; a locator is the row's index.
  */
 import type { CatalogView, TableDef } from "../access/catalog.js";
-import type { Rel, ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";
+import type {
+  Bound,
+  PhysicalPlan,
+  Rel,
+  ScalarExpr,
+  SortKey,
+  WindowCall,
+  WindowFrameBound,
+} from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import {
   INT16_MAX,
@@ -325,19 +331,36 @@ export interface Environment {
   /** Recursive work tables in scope, by id. */
   readonly workTables?: ReadonlyMap<number, readonly Row[]>;
   /**
-   * Init plans by slot (ir.ts `initPlans`, R24.1): each runs on the first read of its slot and
+   * Init plans by slot (ir.ts `initPlans`): each runs on the first read of its slot and
    * keeps its value, so a query whose rows never reach the read never runs it.
    */
   readonly initPlans?: ReadonlyMap<number, () => Value>;
+  /** CTEs by slot (ir.ts `ctePlans`): each runs when it is first read, and keeps its rows. */
+  readonly ctes?: ReadonlyMap<number, () => readonly Row[]>;
+  /** Join key slots in scope (`JoinRel.keySlots`): the distinct non-NULL build keys. */
+  readonly keySets?: ReadonlyMap<number, readonly Value[]>;
 }
 
-/** `env` with `plan`'s init plans evaluated lazily, once each, on the first read of their slot. */
+/** The keys behind a `param` that reads a join's key slot. */
+function keySetOf(expr: ScalarExpr | undefined, env: Environment): readonly Value[] | undefined {
+  return expr?.op === "param" ? env.keySets?.get(expr.slot) : undefined;
+}
+
+/** `env` with `plan`'s init plans and CTEs run lazily, once each, on the first read of their slot. */
 export function withInitPlans(
-  plan: { readonly initPlans: ReadonlyArray<{ readonly slot: number; readonly plan: Rel }> },
+  plan: {
+    readonly initPlans: PhysicalPlan["initPlans"];
+    readonly ctePlans?: PhysicalPlan["ctePlans"];
+  },
   env: Environment,
 ): Environment {
   const thunks = new Map<number, () => Value>();
-  const lazy: Environment = { ...env, initPlans: thunks };
+  const ctes = new Map<number, () => readonly Row[]>();
+  const lazy: Environment = { ...env, initPlans: thunks, ctes };
+  for (const cte of plan.ctePlans ?? []) {
+    let rows: readonly Row[] | null = null;
+    ctes.set(cte.slot, () => (rows ??= run(cte.plan, lazy)));
+  }
   for (const init of plan.initPlans) {
     let done = false;
     let value: Value = null;
@@ -423,6 +446,7 @@ export function evaluate(expr: ScalarExpr, row: readonly Value[], env: Environme
       return value === null ? null : !value;
     }
     case "isNull": {
+      if (keySetOf(expr.arg, env) !== undefined) return expr.negated;
       const value = evaluate(expr.arg, row, env);
       return expr.negated ? value !== null : value === null;
     }
@@ -453,6 +477,9 @@ export function evaluate(expr: ScalarExpr, row: readonly Value[], env: Environme
       return expr.negated ? !matched : matched;
     }
     case "call": {
+      const keySet = expr.fn === "array_any" ? keySetOf(expr.args[1], env) : undefined;
+      if (keySet !== undefined)
+        return quantify(evaluate(at(expr.args, 0), row, env), keySet, "=", "any");
       if (expr.fn === "coalesce") {
         for (const arg of expr.args) {
           const value = evaluate(arg, row, env);
@@ -536,15 +563,15 @@ function sortRows(rows: Row[], keys: readonly SortKey[], env: Environment): Row[
     .map((entry) => entry.row);
 }
 
-function boundValue(
-  bound:
-    | { readonly kind: "const"; readonly value: number }
-    | { readonly kind: "param"; readonly slot: number }
-    | null,
-  env: Environment,
-): number | null {
+function boundValue(bound: Bound | null, env: Environment): number | null {
   if (bound === null) return null;
   if (bound.kind === "const") return bound.value;
+  if (bound.kind === "end") {
+    const limit = boundValue(bound.limit, env);
+    return limit === null
+      ? null
+      : (limit + (boundValue(bound.offset, env) ?? 0)) * bound.times + bound.plus;
+  }
   const value = env.params[bound.slot];
   return value === null || value === undefined ? null : Number(value);
 }
@@ -572,6 +599,19 @@ function aggregate(fn: string, values: readonly Value[], type: PhysicalType): Va
       return present.reduce<number>((sum, value) => sum + (value as number), 0);
     case "avg":
       if (present.length === 0) return null;
+      if (type.kind === "decimal" && present.every((v): v is bigint => typeof v === "bigint")) {
+        const sum = present.reduce((a, b) => a + b, 0n),
+          count = BigInt(present.length);
+        const magnitude = sum < 0n ? -sum : sum;
+        let a = magnitude,
+          b = count,
+          scale = 16;
+        for (; a >= 10000n; a /= 10000n) scale -= 4;
+        for (; b >= 10000n; b /= 10000n) scale += 4;
+        scale = Math.max(0, scale + (a <= b ? 4 : 0));
+        const rounded = (magnitude * 10n ** BigInt(scale) + count / 2n) / count;
+        return Decimal.finite(sum < 0n ? -rounded : rounded, scale);
+      }
       return present.reduce<number>((sum, value) => sum + Number(value), 0) / present.length;
     case "single_value":
       if (values.length > 1)
@@ -586,6 +626,12 @@ function aggregate(fn: string, values: readonly Value[], type: PhysicalType): Va
       return present.reduce((best, value) =>
         compareValues(value, best) * (fn === "max" ? 1 : -1) > 0 ? value : best,
       );
+    case "bool_and":
+      if (present.length === 0) return null;
+      return present.every((value) => value === true);
+    case "bool_or":
+      if (present.length === 0) return null;
+      return present.some((value) => value === true);
   }
   throw new ReferenceUnsupportedError(`aggregate ${fn}`);
 }
@@ -612,7 +658,11 @@ export function run(rel: Rel, env: Environment): Row[] {
         const keyPositions =
           index?.columnIds.map((id) => table.columns.findIndex((column) => column.id === id)) ?? [];
         let tuples: Value[][];
-        if (rel.arrayKeys !== undefined) {
+        const keySet = keySetOf(rel.arrayKeys, env);
+        if (keySet !== undefined) {
+          const prefix = (rel.keys[0] ?? []).map((key) => evaluate(key, [], env));
+          tuples = keySet.map((key) => [...prefix, key]);
+        } else if (rel.arrayKeys !== undefined) {
           const prefix = (rel.keys[0] ?? []).map((key) => evaluate(key, [], env));
           if (
             rel.arrayKeys.op !== "literal" ||
@@ -759,6 +809,11 @@ export function run(rel: Rel, env: Environment): Row[] {
       return recursiveRows(rel, env);
     case "workTableScan":
       return (env.workTables?.get(rel.workTable) ?? []).map((row) => [...row]);
+    case "cteScan": {
+      const rows = env.ctes?.get(rel.slot);
+      if (rows === undefined) throw new ReferenceUnsupportedError("a CTE without a plan");
+      return rows().map((row) => [...row]);
+    }
     case "indexRange":
       return indexRangeRows(rel, env);
     case "input":
@@ -974,13 +1029,21 @@ function keysMatch(
 }
 
 function joinRows(rel: Extract<Rel, { op: "join" }>, env: Environment): Row[] {
-  const left = run(rel.left, env);
   const right = run(rel.right, env);
+  const keySets = new Map(env.keySets);
+  for (const { slot, key } of rel.keySlots ?? []) {
+    const expr = at(rel.rightKeys, key);
+    keySets.set(
+      slot,
+      right.map((row) => evaluate(expr, row, env)).filter((value) => value !== null),
+    );
+  }
+  const left = run(rel.left, rel.keySlots === undefined ? env : { ...env, keySets });
   const keys = rel.leftKeys.length;
   const nullsLeft = (): Row => rel.left.output.map(() => null);
   const nullsRight = (): Row => rel.right.output.map(() => null);
   if (rel.kind === "mark") {
-    // R20.5: participation by correlation keys and `filter`; the mark from the tested keys and
+    // Participation by correlation keys and `filter`; the mark from the tested keys and
     // `residual`, three-valued.
     const correlated = rel.correlated ?? 0;
     return left.map((l) => {

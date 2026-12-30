@@ -68,7 +68,7 @@ const UPDATED_COLUMN = "payload_num";
 
 const EPOCH = Date.UTC(2026, 0, 1);
 
-export interface WriteCaseDefinition {
+interface WriteCaseDefinition {
   id: string;
   name: string;
   operation: WriteOperation;

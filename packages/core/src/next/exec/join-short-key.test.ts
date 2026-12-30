@@ -1,4 +1,4 @@
-/** B9: byte equality and charged bounded work, independent of generator dispatch.
+/** Short byte keys: byte equality and charged bounded work, independent of generator dispatch.
  * Authority: join-keys.ts SQL equality contract and KeyWork's spend-before-progress rule.
  */
 import fc from "fast-check";

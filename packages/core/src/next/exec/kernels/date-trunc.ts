@@ -1,4 +1,4 @@
-/** timestamp[_tz] DATE_TRUNC, PostgreSQL timestamp.c; the session zone is fixed UTC (C4).
+/** timestamp[_tz] DATE_TRUNC, PostgreSQL timestamp.c; the session zone is fixed UTC.
  * Unit lookup follows datetime.c's DecodeUnits (10-byte tokens). Calendar math stays exact in
  * PostgreSQL epoch days/µs; no JS Date or millisecond round trip, including BC and infinities.
  */
@@ -355,7 +355,7 @@ const SAFE_HIGH_WORD = 0x20_0000;
  * per row instead of converting a BigInt per row. Returns false when any active valid value leaves
  * the safe range (the caller then keeps the exact BigInt path).
  */
-function widenSafeInt64(
+export function widenSafeInt64(
   values: BigInt64Array,
   out: Float64Array,
   rows: Uint16Array,

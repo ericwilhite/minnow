@@ -1,9 +1,7 @@
-/** Shipped schema planning is the authority for DSL ownership/counters; PG controls SQL reads. */
+/** Schema DSL migration contract (docs/schema/index.mdx & engine/schema.ts). */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { column, schema, table, view } from "../../engine/schema.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_MIGRATION_REACH, createReach } from "../../testing/reach.js";
 import { migrateCatalog } from "../owner/catalog-migration.js";
@@ -20,8 +18,7 @@ for (const seed of seedsFor("next-catalog-migration", [0xb788, 0xb789]))
         fc.boolean(),
         async (maximum, published, numberType) => {
           reach.beginHistory();
-          const core = await new StorageCore(4).open(),
-            old = new MinnowDatabase(new MemoryBlockStore());
+          const core = await new StorageCore(4).open();
           const migrate = (
             definition: Parameters<typeof migrateCatalog>[3],
             options?: Parameters<typeof migrateCatalog>[4],
@@ -43,12 +40,9 @@ for (const seed of seedsFor("next-catalog-migration", [0xb788, 0xb789]))
               sql: "SELECT id FROM managed_t",
               columns: { id: numberType ? column.number() : column.integer() },
             });
-            await old.migrate(schema([initial], { views: [managedView] }));
             await migrate(schema([initial], { views: [managedView] }));
             reach.reach("view declaration");
-            await old.execute("CREATE TABLE outside_t(id INTEGER PRIMARY KEY)");
             await core.execute("CREATE TABLE outside_t(id INTEGER PRIMARY KEY)");
-            await old.execute(`INSERT INTO managed_t VALUES (${String(maximum)},NULL,'z')`);
             await core.writeBatch("insertBatch", "managed_t", [
               { id: maximum, amount: null, label: "z" },
             ]);
@@ -62,7 +56,6 @@ for (const seed of seedsFor("next-catalog-migration", [0xb788, 0xb789]))
               label: column.enum(["z", "a", "汉"]).default("z"),
               frozen: column.string().backfill("汉"),
             });
-            await old.migrate(schema([next], { views: [managedView] }));
             await migrate(schema([next], { views: [managedView] }));
             const catalog = core.harness.path.catalog,
               def = catalog.tableByName("managed_t"),
@@ -80,14 +73,16 @@ for (const seed of seedsFor("next-catalog-migration", [0xb788, 0xb789]))
             const output = { repr: "int64", values: new BigInt64Array(1) } as const;
             await core.harness.path.sequences.next(id, 1, output, 0);
             expect(output.values[0]).toBe(BigInt(maximum + 1));
-            await old.execute("INSERT INTO managed_t(label,frozen) VALUES ('a','汉')");
             await core.writeBatch("insertBatch", "managed_t", [
               { id: maximum + 1, amount2: null, label: "a", frozen: "汉" },
             ]);
             const query = "SELECT * FROM managed_t ORDER BY id",
               actual = await core.execute(query);
             if (!("batches" in actual)) throw new Error("Missing migration result");
-            expect(oracleRows(actual)).toEqual((await old.query(query)).rows);
+            expect(oracleRows(actual)).toEqual([
+              { id: maximum, amount2: null, label: "z", frozen: "汉" },
+              { id: maximum + 1, amount2: null, label: "a", frozen: "汉" },
+            ]);
             expect((await migrate(schema([next], { views: [managedView] }))).steps).toEqual([]);
             reach.reach("idempotent");
             await core.writeBatch("insertBatch", "managed_t", [
@@ -134,7 +129,6 @@ for (const seed of seedsFor("next-catalog-migration", [0xb788, 0xb789]))
             reach.reach("unmanaged survives");
           } finally {
             await core.close();
-            await old.close();
           }
         },
       ),

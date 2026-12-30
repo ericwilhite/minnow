@@ -1,8 +1,7 @@
 /**
- * A write transaction's statement reports one pin set while its views are the same (#77 r2
- * review P3: `waitingHoldings().pins` joined a new set on every call, so the knot ledger, which
- * reuses a member's part while its set is the same object, re-read every transaction member on
- * every drain).
+ * A write transaction's statement reports one pin set while its views are the same (if
+ * `waitingHoldings().pins` returned a new set on every call, the knot ledger would re-read every
+ * transaction member on every drain instead of reusing it).
  *
  * Law (`KnotLedger.sync`: a member's part is reused while its inputs are the same objects; memory/
  * README.md "Knots"): the join is the same object while its sources are, and a new one once a view

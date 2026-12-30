@@ -5,7 +5,13 @@ import { ChangeFeed } from "../access/changes.js";
 
 const reach = createReach("next-live-observer-reentry", LIVE_OBSERVER_REENTRY_REACH);
 afterAll(() => reach.assertReached());
-const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+// ChangeFeed delivers on setImmediate. A bare setTimeout(0) can fire first when the loop is
+// loaded, so cross Node's check phase (FIFO after any queued delivery) and then its timers phase.
+const turn = () =>
+  new Promise<void>((resolve) => {
+    if (typeof setImmediate === "function") setImmediate(() => setTimeout(resolve, 0));
+    else setTimeout(resolve, 0);
+  });
 for (const seed of seedsFor("next-live-observer-reentry", [8860, 8861])) {
   for (const action of ["subscribe", "unsubscribe", "replace"] as const) {
     it(`dispatches only eligible registrations under ${action} seed=${String(seed)}`, async () => {

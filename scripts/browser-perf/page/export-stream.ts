@@ -1,5 +1,5 @@
 /**
- * Gate A's streaming export, page-format half: `SELECT *` over every row of a table as one
+ * Streaming export, page-format half: `SELECT *` over every row of a table as one
  * sequential decode stream. Shared by the Node bench over files (scripts/export-bench.mts) and the
  * OPFS bench in a browser worker (packages/core/browser/next-export-worker.ts), so both measure
  * the same loop.
@@ -92,7 +92,7 @@ export interface ExportOptions {
    */
   readonly readahead: number;
   /**
-   * Row-window readahead (increment 9): every column loads the same window of rows at once,
+   * Row-window readahead: every column loads the same window of rows at once,
    * about `windowBytes` stored bytes across all columns, in one `ChunkReader.loadTogether` in
    * the order of their data in the file, then the stream decodes the window's batches with no
    * loads. A group is then read as
@@ -323,10 +323,10 @@ function fail(): never {
 }
 
 /**
- * The bench's measured working set (review B2-p2g #2): a hot set, the first page of 30 columns of
- * `outside` (a group the export does not read), used twice (protected); and every page of those
- * columns in the export's first group, used once (probation), which the export then hits. A scan
- * that promoted its hits would grow protected past the hot set and push it out of the cache.
+ * The bench's measured working set: a hot set, the first page of 30 columns of `outside` (a group
+ * the export does not read), used twice (protected); and every page of those columns in the
+ * export's first group, used once (probation), which the export then hits. A scan that promoted
+ * its hits would grow protected past the hot set and push it out of the cache.
  */
 export interface WorkingSet {
   readonly hot: readonly BlobRef[];

@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { beforeAll, afterAll, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, RECURSIVE_SQL_REACH, RECURSIVE_SPILL_REACH } from "../../testing/reach.js";
-import { SpillFiles } from "../exec/spill-pages.js";
+import { WorkQueue } from "../exec/work-queue.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
@@ -19,7 +19,7 @@ beforeAll(async () => {
   core = await new StorageCore().open();
   await core.execute("CREATE TABLE recursive_seed(id INTEGER PRIMARY KEY,v DOUBLE PRECISION)");
   await pg.exec("CREATE TABLE recursive_seed(id INTEGER PRIMARY KEY,v DOUBLE PRECISION)");
-  const rows = Array.from({ length: 6000 }, (_, id) => ({
+  const rows = Array.from({ length: 20_000 }, (_, id) => ({
     id,
     v: [1e16, 1, -1e16, 1][id % 4] ?? 0,
   }));
@@ -98,13 +98,13 @@ it.each(seedsFor("next-recursive-spill", [0xb66e, 0xb66f]))(
   async (seed) => {
     const reach = createReach<string>("Recursive spill", RECURSIVE_SPILL_REACH);
     const examples: Array<[number, number, boolean]> = [
-      [3001, 2, false],
-      [4096, 1, true],
-      [5001, 3, true],
+      [12_001, 2, false],
+      [16_384, 1, true],
+      [20_001, 3, true],
     ];
     await fc.assert(
       fc.asyncProperty(
-        fc.integer({ min: 3001, max: 5001 }),
+        fc.integer({ min: 12_001, max: 20_001 }),
         fc.integer({ min: 1, max: 3 }),
         fc.boolean(),
         async (count, depth, scratch) => {
@@ -139,9 +139,9 @@ it.each(seedsFor("next-recursive-spill", [0xb66e, 0xb66f]))(
             };
           });
           let pressured = false;
-          const appendPage = SpillFiles.prototype.append; // eslint-disable-line @typescript-eslint/unbound-method
-          const append = vi.spyOn(SpillFiles.prototype, "append").mockImplementation(function (
-            this: SpillFiles,
+          const appendRows = WorkQueue.prototype.append; // eslint-disable-line @typescript-eslint/unbound-method
+          const append = vi.spyOn(WorkQueue.prototype, "append").mockImplementation(function (
+            this: WorkQueue,
             ...args
           ) {
             if (!pressured) {
@@ -154,9 +154,9 @@ it.each(seedsFor("next-recursive-spill", [0xb66e, 0xb66f]))(
               expect(resident.allocate(remaining)).toBe(true);
               pressured = true;
             }
-            return appendPage.call(this, ...args);
+            return appendRows.call(this, ...args);
           });
-          const source = `WITH RECURSIVE r(id,d,v) AS(SELECT id,0 AS d,v FROM recursive_seed WHERE id%6001<${String(count)} UNION ALL SELECT id,d+1,v FROM r WHERE d<${String(depth)}) `;
+          const source = `WITH RECURSIVE r(id,d,v) AS(SELECT id,0 AS d,v FROM recursive_seed WHERE id%20001<${String(count)} UNION ALL SELECT id,d+1,v FROM r WHERE d<${String(depth)}) `;
           try {
             const rows = await core.execute(source + "SELECT id,d,v FROM r");
             if (!("batches" in rows)) throw new Error("Expected recursive rows");

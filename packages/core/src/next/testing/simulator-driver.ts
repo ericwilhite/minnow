@@ -1,32 +1,13 @@
 /**
- * The interaction-plan simulator (testing/interaction-simulator.ts) over the rebuild engine:
+ * The interaction-plan simulator (testing/interaction-simulator.ts) over the public owner:
  * every connection is its own client session of one public owner (the owner protocol, the native
- * write path and the executor), so the generated plans, shadow model and seeds that judge the
- * shipped engine judge next/ too. Node only for now: no storage faults, crashes or maintenance.
+ * write path and the executor). Node only: no storage faults, crashes or maintenance.
  */
 import type { SimulatedConnection, SimulationDriver } from "../../testing/interaction-simulator.js";
+import { positionalToNumbered } from "../../testing/oracle.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { listedGap } from "./next-parity-gaps.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
-
-/** `?` placeholders (the simulator's dialect) as `$1, $2, ...`, outside quoted text. */
-export function numberPlaceholders(sql: string): string {
-  let out = "",
-    n = 0,
-    quote: string | null = null;
-  for (const ch of sql) {
-    if (quote !== null) {
-      if (ch === quote) quote = null;
-      out += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-    } else if (ch === "?") out += `$${String(++n)}`;
-    else out += ch;
-  }
-  return out;
-}
 
 export async function createNextDriver(
   options: { capBytes?: number; transactionIdleTimeoutMs?: number } = {},
@@ -58,21 +39,20 @@ export async function createNextDriver(
     entry.port.close();
   };
   return {
-    // Decision D14: the 1.0 rebuild keeps no key forwards (testing/divergences.ts
-    // `key-forwarding`); a rekeyed-away key is free at once, as in PostgreSQL.
+    // The write path under `publicOwner` keeps no forwards: a retired key is free at once, as in
+    // PostgreSQL. testing/next-driver.ts runs the same plans with forwards.
     keyForwarding: false,
     // PostgreSQL's DROP COLUMN takes the column's own indexes and constraints (lower/ddl.ts).
     dropColumnTakesOwnObjects: true,
-    listedGap: (error) => listedGap(error)?.id ?? null,
     open: async (): Promise<SimulatedConnection> => {
       let entry = await connect();
       return {
         execute: async (sql, params) => {
-          const result = await entry.db.execute(numberPlaceholders(sql), params ?? []);
+          const result = await entry.db.execute(positionalToNumbered(sql), params ?? []);
           return { kind: result.command.toLowerCase(), rowCount: result.affectedRows ?? 0 };
         },
         query: async (sql, params) => {
-          const result = await entry.db.query(numberPlaceholders(sql), params ?? []);
+          const result = await entry.db.query(positionalToNumbered(sql), params ?? []);
           return { columns: result.columns.map((column) => column.name), rows: result.rows() };
         },
         reopen: async () => {

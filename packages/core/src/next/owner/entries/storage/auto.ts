@@ -1,15 +1,10 @@
-/** Internal native storage entry; no open, worker installation or 0.x fallback on import. */
+/** Automatic OPFS/IndexedDB storage selection, database listing/deletion, and origin persistence. */
 export {
   chooseBackend,
   deleteDatabase,
-  deleteLegacyDatabase,
   listDatabases,
   LegacyDataError,
   StoreConflictError,
-  OPFS_NAMESPACE,
-  INDEXEDDB_PREFIX,
-  DEFAULT_DELETE_IN_USE_TIMEOUT_MS,
-  DEFAULT_IDB_PROBE_TIMEOUT_MS,
 } from "../../../storage/select.js";
 export type {
   ChooseBackendOptions,
@@ -19,7 +14,9 @@ export type {
   ListDatabasesOptions,
   StoragePlatform,
 } from "../../../storage/select.js";
-export { StoreLockedError } from "../../../storage-errors.js";
+export { deleteLegacyDatabase } from "../../../storage/legacy-delete.js";
+export type { DeleteLegacyDatabaseOptions } from "../../../storage/legacy-delete.js";
+export { LegacyDatabaseInUseError, StoreLockedError } from "../../../storage-errors.js";
 export {
   ensureOriginPersistence,
   OriginPersistenceRequiredError,

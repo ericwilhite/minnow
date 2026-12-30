@@ -321,6 +321,9 @@ it.each(cases)(
           spill: core.spill,
           queryId,
           signal,
+          // Read in place: a cursor its caller paces copies recent rows first (exec/plan.ts), and
+          // its scan then reads none of their pages. The generated points draw both.
+          endsByItself: c.layout === "recent",
           reads: {
             open: (pages, chunk, options) => {
               const read = ChunkReader.open(pages, chunk, options);
@@ -477,6 +480,8 @@ interface AbortHistory {
   readonly sql: string;
   readonly timing: "inside" | "suspended";
   readonly abort: "cancel" | "signal";
+  /** The caller paces it, as an open cursor's does; else it ends by itself. */
+  readonly paced: boolean;
   readonly pick: number;
 }
 
@@ -540,6 +545,7 @@ async function abortAt(h: AbortHistory, target: number): Promise<number | null> 
       spill: core.spill,
       queryId: 2,
       signal: controller.signal,
+      endsByItself: !h.paced,
       reads,
       sequences: null,
       sequenceSession: null,
@@ -586,6 +592,7 @@ async function abortAt(h: AbortHistory, target: number): Promise<number | null> 
     abortReach.reach(`${String(inj.hit)} ${h.timing}` as (typeof SCAN_ABORT_POINT_REACH)[number]);
     abortReach.reach(h.layout);
     abortReach.reach(via);
+    abortReach.reach(h.paced ? "paced by its caller" : "ends by itself");
     return inj.count;
   } finally {
     inj.hold.release();
@@ -611,6 +618,7 @@ for (const seed of seedsFor("next-scan-abort-points", [0x5ca9]))
           ),
           timing: fc.constantFrom("inside" as const, "suspended" as const),
           abort: fc.constantFrom("cancel" as const, "signal" as const),
+          paced: fc.boolean(),
           pick: fc.nat(1023),
         }),
         async (h) => {
@@ -621,7 +629,7 @@ for (const seed of seedsFor("next-scan-abort-points", [0x5ca9]))
           await abortAt(h, h.pick % points);
         },
       ),
-      { seed, numRuns: 64 },
+      { seed, numRuns: 96 },
     );
   }, 240000);
 

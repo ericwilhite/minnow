@@ -31,12 +31,12 @@ import { RegistryFollowing } from "../owner/registry-following.js";
 import { NativePrefixImages, nativePrefixSourceBytes } from "../owner/prefix-images.js";
 import { NativeChildInputs } from "../owner/child-inputs.js";
 import { NativeCommandChecks } from "../owner/command-checks.js";
+import { NativeKeyMoves } from "../owner/native-key-moves.js";
 import { NativeRows } from "../owner/native-rows.js";
 import { NativeDefaults } from "../owner/native-defaults.js";
 import { NativeReferentialChecks } from "../owner/referential-checks.js";
 import { NativeReferentialMutations } from "../owner/referential-mutations.js";
 import { NativeCommandExecution } from "../owner/command-execution.js";
-import { NativeFollowUnique } from "../owner/follow-unique.js";
 
 export async function referentialFixture(
   setup: readonly string[],
@@ -263,6 +263,8 @@ export async function referentialFixture(
       clock: clockParameter({ kind: "timestamp", zoned: true }, 0n),
       charge,
       signal,
+      sequences: null,
+      sequenceSession: null,
       prepare: (bytes, stop) => ensure(charge, bytes, stop),
     }),
     restrictions = new NativeReferentialChecks({
@@ -270,6 +272,7 @@ export async function referentialFixture(
       commands,
       targets,
       checks,
+      following,
       signal,
       charge,
     }),
@@ -285,6 +288,7 @@ export async function referentialFixture(
       finishRoot: async () => {
         try {
           await controller.finishRoot();
+          await keyMoves.finish(controller.root);
         } finally {
           releaseIdleStep();
         }
@@ -296,8 +300,11 @@ export async function referentialFixture(
         await execution.close();
       },
     }),
+    keyMoves = new NativeKeyMoves({ statement, primary, images, releaseIdleStep }),
     rows = new NativeRows({
       statement,
+      keyMoves,
+      following,
       primary,
       commands,
       images,
@@ -331,25 +338,12 @@ export async function referentialFixture(
       checkpoint,
       releaseIdleStep,
     }),
-    followUnique = new NativeFollowUnique({
-      rootId: 39,
-      frames,
-      catalog,
-      directory,
-      following,
-      targets,
-      checks,
-      charge,
-      signal,
-      checkpoint,
-    }),
     execution = new NativeCommandExecution({
       catalog,
       commands,
       images,
       checks,
       following,
-      followUnique,
       frames,
       charge,
       signal,
@@ -374,6 +368,8 @@ export async function referentialFixture(
       prefix,
       rows,
       targets,
+      checks,
+      passedKeys: (tableId, deletes) => following.passedKeys(tableId, deletes),
       charge,
       signal,
       abortRoot: (reason) => stop.abort(reason),

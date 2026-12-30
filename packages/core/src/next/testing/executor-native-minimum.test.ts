@@ -1,4 +1,4 @@
-/** R6 and P1: native minimum splitting is synchronous when uncontended and returns every part. */
+/** Native minimum splitting is synchronous when uncontended and returns every part. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -37,7 +37,7 @@ it.each(seedsFor("next-executor-native-minimum", [0xc439, 0xc43a]))(
             return transfer(source, target, bytes);
           };
           try {
-            // This checks R6's Promise boundary, independently of host descheduling. No
+            // Checks the synchronous Promise boundary independently of host descheduling. No
             // production path stamps a clock here; the test supplies its explicit task clock.
             taskClock.now = () => 0;
             beginTask();

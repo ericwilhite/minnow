@@ -6,7 +6,7 @@
  * engine receives the same fixture, parameters, and stateful RETURNING statements.
  */
 import type { PGlite } from "@electric-sql/pglite";
-import { connectNativeWorkerClient, type Result } from "@minnowdb/core/client";
+import { connectWorkerClient, type Result } from "@minnowdb/core/client";
 import { positionalToNumbered } from "../src/testing/oracle.js";
 import rawMatrix from "../sql-feature-matrix.json";
 import rawPostgresProfile from "../postgres-feature-profile.json";
@@ -135,7 +135,7 @@ async function openMinnow(
   store: BrowserSqlDifferentialStore,
   workerErrors: string[],
 ): Promise<Engine> {
-  const client = connectNativeWorkerClient({
+  const client = connectWorkerClient({
     database: `sql-differential-${store}-${crypto.randomUUID()}`,
     locks: navigator.locks,
     createOwnerWorker: () => {
@@ -245,7 +245,9 @@ async function openPglite(): Promise<Engine> {
     sql: string,
     params: readonly SqlParameter[] = [],
   ): Promise<MutationResult> => {
-    const result = await database.query(positionalToNumbered(sql), [...params], {
+    // Without parameters, a `?` is an operator of JSONB.
+    const text = params.length === 0 ? sql : positionalToNumbered(sql);
+    const result = await database.query(text, [...params], {
       rowMode: "array",
       parsers: {
         20: (value: string) => Number(value),

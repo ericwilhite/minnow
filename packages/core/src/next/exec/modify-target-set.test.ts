@@ -9,7 +9,8 @@ import {
   MODIFY_TARGET_CANCEL_REACH,
 } from "../../testing/reach.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
-import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
+import { Governor, type Grant } from "../memory/governor.js";
+import { ModifyTargetSet, MODIFY_TARGET_SET_BYTES, targetSetRoom } from "./modify-target-set.js";
 it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
   "keeps exact spilled target identities (seed %i)",
   async (seed) => {
@@ -25,11 +26,15 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
           ),
           { minLength: 40, maxLength: 180 },
         ),
-        async (cells) => {
+        // How often there is room for more leaves in memory.
+        fc.constantFrom(0, 1, 2, Infinity),
+        async (cells, rooms) => {
           reach.beginHistory();
           const spill = new MemorySpillService();
           let charged = 0,
-            peak = 0;
+            peak = 0,
+            granted = 0,
+            held = 0;
           const tracker = new ModifyTargetSet(
             {
               allocate: (n) => {
@@ -45,6 +50,12 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
             spill,
             1,
             new AbortController().signal,
+            (bytes) => {
+              if (granted === rooms) return null;
+              granted++;
+              held += bytes;
+              return { close: () => (held -= bytes) };
+            },
           );
           const seen = new Set<string>();
           const rows = [
@@ -61,7 +72,13 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
               expect(await tracker.testAndSet(table, row)).toBe(seen.has(key));
               seen.add(key);
             }
-            expect(spill.bytesInUse).toBeGreaterThan(0);
+            if (rooms === Infinity) {
+              expect(spill.bytesInUse).toBe(0);
+              reach.reach("all in memory");
+            } else {
+              expect(spill.bytesInUse).toBeGreaterThan(0);
+              if (rooms > 0) reach.reach("evicted from more leaves");
+            }
             expect(peak).toBe(MODIFY_TARGET_SET_BYTES);
             reach.reach("evicted leaf");
             reach.reach("repeated target");
@@ -72,11 +89,12 @@ it.each(seedsFor("next-modify-target-set", [0xb5c6]))(
             await tracker.close();
           }
           expect(charged).toBe(0);
+          expect(held).toBe(0);
           expect(spill.bytesInUse).toBe(0);
           reach.reach("complete cleanup");
         },
       ),
-      { seed, numRuns: 12 },
+      { seed, numRuns: 24 },
     );
     reach.assertReached();
   },
@@ -175,3 +193,32 @@ it.each(seedsFor("next-modify-target-cancel", [0xb5c9]))(
   },
   60000,
 );
+
+// Left out of what the execution holds, the set's memory looked like another statement's, which
+// would give it back: the statement waited for it forever (memory/README.md, "The backstop").
+it("counts its memory among what the execution holds", async () => {
+  const governor = new Governor(32 << 20);
+  const kept: Grant[] = [];
+  const room = targetSetRoom({
+    governor,
+    request: { queryId: 7 },
+    keep: (grant) => {
+      kept.push(grant);
+    },
+  });
+  const set = room(1 << 20);
+  expect(kept.map(({ label, held }) => [label, held])).toEqual([
+    ["query#7/repeat-tracker", 1 << 20],
+  ]);
+  expect(room(2 << 20), "above a 32nd of the cap").toBeNull();
+  const rest = await governor.admit({
+    label: "the rest",
+    minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+    spillable: false,
+  });
+  expect(room(1 << 20), "nothing free").toBeNull();
+  expect(kept).toHaveLength(1);
+  rest.close();
+  set?.close();
+  expect(governor.usedBytes).toBe(0);
+});

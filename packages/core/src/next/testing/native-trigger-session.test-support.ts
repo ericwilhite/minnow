@@ -4,7 +4,7 @@ import type { BoundParameters, Execution } from "../exec/executor.js";
 import { compileTableRules } from "../exec/rules.js";
 import { bindTableRules } from "../exec/row-rules.js";
 import { StatementImpl } from "../write/transaction.js";
-import { runTriggerStatement } from "../owner/trigger-statement.js";
+import { runTriggerStatement } from "./trigger-statement.test-support.js";
 import { oracleRows, oracleValue } from "./differential-adapter.js";
 import { StreamDictionaries } from "../owner/frame.js";
 import { isValid } from "../vector/validity.js";

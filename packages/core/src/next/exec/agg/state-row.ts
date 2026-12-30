@@ -1,6 +1,7 @@
 /** Exact transition fields, carried by the shared native spill codec. Float fields are
  * float64 buffers (including -0, NaN and Sxx), never JSON or finalized AVG values.
  */
+import { noRoom } from "../errors.js";
 import { bigintBytes, OBJECT_OVERHEAD_BYTES } from "../../memory/governor.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
@@ -33,7 +34,7 @@ export class StateRow {
   #take(bytes: number, scratch = false): void {
     this.#wanted += bytes;
     if (this.measuring && !scratch) return;
-    if (!this.charge.allocate(bytes)) throw new Error("Transition snapshot was not admitted");
+    if (!this.charge.allocate(bytes)) throw noRoom("aggregate", bytes, "a group's state");
     this.#bytes += bytes;
   }
   number(value: number): void {

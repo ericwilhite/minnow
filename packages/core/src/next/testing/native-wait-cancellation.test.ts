@@ -17,10 +17,19 @@
  *   the same statement runs;
  * - in test builds the stall guard reports the same wait, naming the waiter and its holder.
  */
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { rowHooksTuning } from "../owner/row-trigger-hooks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
+
+// The native command path: rows that write as they go (row-trigger-hooks.ts) serve these otherwise.
+beforeAll(() => {
+  rowHooksTuning.enabled = false;
+});
+afterAll(() => {
+  rowHooksTuning.enabled = true;
+});
 
 const WIDTH = 6 << 20;
 const STATEMENT = "UPDATE t SET v = v || 'b'";

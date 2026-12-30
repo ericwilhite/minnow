@@ -125,6 +125,22 @@ describe("the console's declarations", () => {
     expect(bundle.runtimeModules).toEqual([...PLAYGROUND_RUNTIME_MODULES].sort());
   });
 
+  it("includes only declarations reachable from published package exports", () => {
+    const coreFiles = Object.keys(bundle.files).filter((uri) =>
+      uri.startsWith("file:///node_modules/@minnowdb/core/"),
+    );
+    expect(coreFiles.length).toBeGreaterThan(0);
+    expect(coreFiles.filter((uri) => uri.includes("/dist/next/testing/"))).toEqual([]);
+    expect(coreFiles.filter((uri) => uri.includes("/dist/testing/"))).toEqual([]);
+    expect(coreFiles.filter((uri) => /\.(?:bench|test-support)\.d\.ts$/u.test(uri))).toEqual([]);
+    expect(coreFiles).not.toContain(
+      "file:///node_modules/@minnowdb/core/dist/engine/database.d.ts",
+    );
+    expect(coreFiles).not.toContain(
+      "file:///node_modules/@minnowdb/core/dist/storage/indexeddb.d.ts",
+    );
+  });
+
   it("rejects value imports that have declarations but no runtime module", () => {
     const compilerOptions = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext };
     const valueImport = ts.transpileModule(

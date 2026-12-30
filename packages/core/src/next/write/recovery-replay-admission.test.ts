@@ -175,14 +175,13 @@ it("refuses an open whose replay can never fit the cap (53200), then opens at a 
     (error: unknown) => error,
   );
   expect(refused).toBeInstanceOf(ReplayMemoryError);
-  // Replay's own refusal, not the open's fallback for a budget refusal that escaped it (#70
-  // round 8: with replay's refusals left raw this test passed through the fallback).
+  // Replay's own refusal, not the open's fallback for a budget refusal that escaped it.
   expect(ReplayMemoryError.fallbacks, "refused by replay, not by the fallback").toBe(fallbacks);
   expect(refused).toMatchObject({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" });
   expect((refused as Error).message).toMatch(
     /^Opening this database needs at least (?:[\d.]+ MiB|[\d,]+ bytes) to replay its recently written rows, more than its memory cap allows for them \((?:[\d.]+ MiB|[\d,]+ bytes)\)\. The data is intact; open it with a larger memory cap\.$/,
   );
-  // What it needs is more than what it was measured against (review of #70: it said less).
+  // What it needs is more than what it was measured against.
   const { bytes, capacity } = refused as ReplayMemoryError;
   expect(bytes).toBeGreaterThan(capacity);
   expect(small.usedBytes, "the refused open holds nothing").toBe(0);
@@ -224,7 +223,7 @@ it("cancels an open waiting in replay; the next open replays every row", async (
 }, 60_000);
 
 it("a refusal's two amounts read differently when they round alike", () => {
-  // #70 round 8 review: 30,352,108 against 30,277,632 bytes both read 28.9 MiB.
+  // 30,352,108 against 30,277,632 bytes both round to 28.9 MiB if formatted too coarsely.
   const near = new ReplayMemoryError(30_352_108, 30_277_632);
   const [asked, cap] = [...near.message.matchAll(/(\d[\d.,]*) (?:MiB|bytes)/g)].map((m) => m[1]);
   expect(asked).not.toBe(cap);

@@ -4,13 +4,13 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, OWNER_EXPORT_REACH } from "../../testing/reach.js";
-import { ProtocolClient, type ExportFrame } from "../owner/client.js";
+import { ExportClient, type ExportFrame } from "./export-client.js";
 import { OwnerServer } from "../owner/server.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import { frameTransferList } from "../exec/result.js";
 import { harness } from "./owner-harness.js";
 
-async function link(server: OwnerServer, client: ProtocolClient, reconnect = false) {
+async function link(server: OwnerServer, client: ExportClient, reconnect = false) {
   const { port1, port2 } = new MessageChannel();
   const frameSequences: number[] = [];
   const sent: string[] = [],
@@ -58,12 +58,12 @@ function equal(frame: ExportFrame, expected: readonly Uint8Array[]) {
   expect(buffers.length).toBe(expected.length);
   buffers.forEach((b, i) => expect(new Uint8Array(b)).toEqual(expected[i]));
 }
-async function first(stream: ReturnType<ProtocolClient["exportStream"]>) {
+async function first(stream: ReturnType<ExportClient["exportStream"]>) {
   const entry = await stream.frames.next();
   if (entry.done) throw new Error("missing export frame");
   return entry.value;
 }
-async function fill(client: ProtocolClient, count: number, width: number, sparse: boolean) {
+async function fill(client: ExportClient, count: number, width: number, sparse: boolean) {
   await client.query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, name TEXT)");
   for (let id = 1; id <= count; id++)
     await client.query("INSERT INTO t VALUES ($1, $2, $3)", [
@@ -87,7 +87,7 @@ for (const seed of seedsFor("owner-export-lifecycle", [0xb2e8, 0xb2e9]))
           reach.beginHistory();
           const original = harness({ rowsPerFrame: 1 });
           const environments = [original],
-            client = new ProtocolClient();
+            client = new ExportClient();
           const links: Array<Awaited<ReturnType<typeof link>>> = [];
           const pools: ReturnPool[] = [];
           const observe = (environment: typeof original) => {

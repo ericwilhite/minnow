@@ -4,24 +4,24 @@
 IndexedDB storage — with no server, no WebAssembly binary, and no `SharedArrayBuffer` headers.
 
 ```bash
-npm install @minnowdb/core@beta
+npm install @minnowdb/core
 ```
 
 Visit [minnowdb.com](https://minnowdb.com) for the full documentation, a live SQL and TypeScript
 console, and browser benchmarks.
 
-> **1.0 beta & stored-format reset:** Minnow 1.0 is currently in beta (`1.0.0-beta.3`, published
-> under npm's `@beta` dist-tag while `latest` stays on `0.x`). Opening a 0.x database name with 1.0
-> refuses immediately with `LegacyDataError` without touching your 0.x data. During the 1.0 beta,
-> the stored format may still change between beta builds; automatic on-open upgrades lock in
-> starting with `1.0.0` GA. See [Support & versioning](https://minnowdb.com/docs/reference/versioning/)
+> **Upgrading to 1.0:** 1.0 starts a new stored format. It does not open databases written by 0.x or
+> by the 1.0 betas: it refuses them (`LegacyDataError` or `DurableFormatError`) and leaves their data
+> unchanged. From `1.0.0` on, later releases upgrade your databases automatically when they open.
+> See [Moving data from a beta](https://minnowdb.com/docs/reference/versioning/#moving-data-from-a-beta)
 > and the [Changelog](https://minnowdb.com/docs/changelog/).
 
 ## Why Minnow
 
 - **PostgreSQL-style SQL.** Joins, CTEs, window functions, grouping sets, upserts, `RETURNING`,
   triggers, stored generated columns, full-text search (`MATCH` / `BM25`), exact `NUMERIC`,
-  `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, `BYTEA`, sequences, and savepoints. See the
+  `JSON`/`JSONB`, `ARRAY`, `ENUM`, `UUID`, `BYTEA` (through the schema DSL), sequences, and
+  savepoints. See the
   [PostgreSQL compatibility matrix](https://minnowdb.com/docs/sql/feature-matrix/).
 - **Fast local analytics & point lookups.** Columnar compressed storage reads only the columns a
   query uses, skips non-matching segments, and accelerates selective filters and sorts with
@@ -31,7 +31,7 @@ console, and browser benchmarks.
   WAL replay, and exactly-once write retries happen automatically when tabs close or reload.
 - **Plain JavaScript — zero Wasm ceremony.** No `.wasm` downloads, compile delays, or `COOP`/`COEP`
   response headers. Non-owner tabs load only the thin client.
-- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (256 MiB default) governs
+- **Bounded memory with disk spilling.** One `memoryLimitBytes` cap (512 MiB default, less on low-memory phones) governs
   memtables, caches, query operators, and live queries — spilling large sorts, joins, aggregates,
   and windows to storage and refusing queries whose fixed operator minimum exceeds the cap instead
   of crashing tabs.

@@ -19,7 +19,7 @@ import {
 } from "@minnowdb/core";
 import { retailBatches, retailEstimatedRows, retailSchema, retailTables } from "./retail";
 
-export interface LoadProgress {
+interface LoadProgress {
   phase: "schema" | "rows" | "ready";
   table: string;
   rows: number;
@@ -52,7 +52,7 @@ interface DatasetClient {
   query(sql: string): Promise<Result>;
 }
 
-export interface LoadedDataset {
+interface LoadedDataset {
   rows: number;
 }
 

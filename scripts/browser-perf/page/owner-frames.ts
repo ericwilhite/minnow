@@ -6,7 +6,7 @@
  * Refuses selections and capped non-text dictionaries (outside the wide SELECT * fixture).
  * A compact flat batch with explicit detachable-buffer permission is adopted as-is, with the
  * same result budget, retained through frame credit. Otherwise this adapter owns copies.
- * Retained for explicitly labelled historical diagnostics, excluded from Gate A. No production imports.
+ * Retained for explicitly labelled historical diagnostics, excluded from release export benches. No production imports.
  */
 import type { Transfer } from "../../../packages/core/src/next/exec/pipeline.js";
 import type { ByteBudget } from "../../../packages/core/src/next/storage/extents.js";
@@ -456,7 +456,7 @@ export class BenchFrameAssembler {
     }
   }
   // A separate activation keeps the release handle from retaining the serializer's borrowed
-  // dictionaries/fallback vectors through a shared closure context (the p2j lifetime rule).
+  // dictionaries/fallback vectors through a shared closure context.
   #releaseFrame(bytes: number, adoptedBytes = 0, transfer?: Transfer): () => void {
     let released = false;
     return () => {

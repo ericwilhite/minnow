@@ -45,7 +45,7 @@ async function workload(
   for (let round = first; round < first + rounds; round++) {
     const writer = space.beginWrite(`round ${String(round)}`);
     const chunk = writer.open(DATA_ALIGN);
-    // The reviewer's variant: a small extent right after the chunk blocks in-place growth.
+    // Relocation variant: a small extent right after the chunk blocks in-place growth.
     const early = forceRelocation
       ? await writer.write([bytesOf(300 + round, round * 10 + 9)])
       : null;
@@ -87,7 +87,7 @@ describe("extent space crash sweep", () => {
     (
       [
         ["files", "growing in place", false],
-        ["files", "relocating at seal (review B1-p2a)", true],
+        ["files", "relocating at seal", true],
         ["IndexedDB", "growing in place", false],
         ["IndexedDB", "relocating at seal", true],
       ] as const

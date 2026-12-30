@@ -1,4 +1,4 @@
-/** Original SRF arity before default-step synthesis; no public logical-plan field. */
+/** The number of arguments a GENERATE_SERIES was written with, before its default step. */
 const counts = new WeakMap<object, number>();
 let present = false;
 export function seriesArgumentCount(value: object): number | undefined {

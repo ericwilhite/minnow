@@ -1,6 +1,6 @@
 /**
  * The conformance cases every `StorageBackend` must pass (simulated here with both fences; OPFS
- * and IndexedDB in the storage track, in Node and in real browsers). Plain assertions, no test
+ * and IndexedDB in Node and in real browsers). Plain assertions, no test
  * framework, so browser suites can run them. Conformance alone is not durability evidence: the
  * storage kit (kit.ts) runs these cases together with a physical crash sweep, and a backend is
  * accepted only by the kit.
@@ -148,6 +148,40 @@ export const storeConformanceCases: readonly ConformanceCase[] = [
         StoreCorruptionError,
         "a read past the data length",
       );
+      await lease.release();
+    },
+  },
+  {
+    name: "readDataRanges, where offered, fills each range as readDataInto would",
+    async run(createBackend) {
+      const { lease, session } = await owner(await createBackend());
+      if (session.readDataRanges !== undefined) {
+        await session.writeData(0, bytes(1, 2, 3, 4));
+        await session.writeData(DATA_ALIGN, bytes(5, 6, 7));
+        const reads = [
+          { offset: 0, target: new Uint8Array(1) },
+          { offset: 2, target: new Uint8Array(2) },
+          { offset: DATA_ALIGN + 1, target: new Uint8Array(2) },
+        ];
+        await session.readDataRanges(reads);
+        assert(
+          reads.every(({ target }, k) =>
+            equal(target, [bytes(1), bytes(3, 4), bytes(6, 7)][k] ?? null),
+          ),
+          "every range is filled",
+        );
+        await rejects(
+          () =>
+            Promise.resolve(
+              session.readDataRanges?.([
+                { offset: 0, target: new Uint8Array(1) },
+                { offset: DATA_ALIGN + 2, target: new Uint8Array(2) },
+              ]),
+            ),
+          StoreCorruptionError,
+          "a range past the data length",
+        );
+      }
       await lease.release();
     },
   },

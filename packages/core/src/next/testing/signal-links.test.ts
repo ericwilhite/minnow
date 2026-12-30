@@ -1,7 +1,7 @@
 /**
- * Cancellation through linked and shared signals (next/signals.ts), from the #84 review.
+ * Cancellation through linked and shared signals (next/signals.ts).
  *
- * Laws (next/signals.ts, R23's pipeline contract):
+ * Laws (next/signals.ts, pipeline contract):
  * - cancellation does not depend on a link's listener running: an earlier listener of the source
  *   that stops the event's propagation, or aborts another source first, still ends the work with
  *   the first source's own reason (in the read-step, which shares the native composite, at once);
@@ -72,7 +72,7 @@ it.each(["ordinary", "stopped", "nested"] as const)(
       reason = new Error("caller"),
       other = new Error("cleanup");
     // An earlier listener of the step's signal that stops propagation, or aborts the read's own
-    // signal first (#84 review, P1: the read then returned its lease, or the cleanup's reason).
+    // signal first (must not return the lease or the cleanup's reason instead).
     if (mode === "stopped")
       a.signal.addEventListener("abort", (event) => event.stopImmediatePropagation(), {
         once: true,
@@ -121,7 +121,7 @@ it("a link aborts when an earlier listener of its source stops the abort event",
   const linked = linkSignals([a.signal, b.signal]);
   a.abort(reason);
   // Its listener is on the source's owned signal, a target of the engine's own, which the native
-  // abort marks before the source's listeners run (#84 round 2 review, P1).
+  // abort marks before the source's listeners run.
   expect(linked.signal.aborted, "the link aborted").toBe(true);
   expect(linked.signal.reason).toBe(reason);
   expect(() => linked.check()).toThrow(reason);
@@ -164,8 +164,8 @@ it("withLinkedSignal checks the sources before it returns and gives back a late 
 });
 
 it("each I/O consumer gets a target of its own, which stopping cannot keep from another", () => {
-  // #84 round 3 review, P2: two readers handed one target, the first stopping its abort event,
-  // kept the second's cancellation from running (its lane stayed busy, 4,096 B charged).
+  // Two readers must not share one target where the first stopping its abort event keeps the
+  // second's cancellation from running (leaving its lane busy and 4,096 B charged).
   const caller = new AbortController();
   const first = ioLink(caller.signal);
   const second = ioLink(caller.signal);
@@ -179,8 +179,8 @@ it("each I/O consumer gets a target of its own, which stopping cannot keep from 
   first.signal.addEventListener("abort", () => firstHeard++);
   second.signal.addEventListener("abort", () => secondHeard++);
   // An engine wait given a target back follows its owned follower, which aborts exactly when the
-  // target does; the work it belongs to is the owned signal it came from (#84 round 6 review, P2:
-  // following the parent itself outlived the target's link).
+  // target does; the work it belongs to is the owned signal it came from (following the parent
+  // itself would outlive the target's link).
   expect(signalIdentity(first.signal)).toBe(ownedSignal(caller.signal));
   expect(ownedSignal(first.signal), "an owned follower of its own").not.toBe(
     ownedSignal(caller.signal),
@@ -375,8 +375,8 @@ it("a statement's memory waits compose once per pair of its signals", async () =
   } as never);
   let waited: AbortSignal | undefined;
   const count = await composites(() => {
-    // Alternating executors: the pair changes back and forth (#84 review: the last-pair cache
-    // composed on every switch).
+    // Alternating executors: the pair changes back and forth (a single-pair cache would compose
+    // on every switch).
     for (let i = 0; i < 130; i++) {
       statement.waitSignal = i % 2 === 0 ? b.signal : c.signal;
       waited = statement.memoryWait()?.signal;

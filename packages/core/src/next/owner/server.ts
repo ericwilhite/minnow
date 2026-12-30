@@ -1,6 +1,7 @@
 import { ownedController, ownedSignal } from "../signals.js";
 import { NEVER_ABORTED_SIGNAL } from "../exec/run.js";
 import { postOwnedMessage } from "./local-port.js";
+import type { KeyStream } from "../live/key-stream.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -18,13 +19,13 @@ import { OwnedAdminReply } from "./admin-reply.js";
  * Each incoming message is handled inside its `message` event. A request whose session is idle
  * starts at once, in that task; a point read the engine serves synchronously (`runNow`) is
  * admitted, run, settled and answered with one `postMessage` before the handler returns: no
- * promise, microtask or timer (ruling R6). Everything else continues asynchronously.
+ * promise, microtask or timer. Everything else continues asynchronously.
  *
  * ## Sessions
  * Requests of one session run one at a time, in arrival order (a FIFO per session). A session is
  * created on first use; session 0 is the connection's default session.
  *
- * ## Ledger (outcomes.ts; rulings R9, R12, R16, R18.2)
+ * ## Ledger (outcomes.ts)
  * The server derives each request's ledger identity (`ledgerScope`, `ledgerIdentity`) when the
  * request reaches the head of its session's queue, admits it, and once answered applies
  * `ledgerAction`: the write path records commits; the server records failures of would-be commits
@@ -32,7 +33,7 @@ import { OwnedAdminReply } from "./admin-reply.js";
  * resendable is never executed on a new connection: the ledger answers it, or it fails with
  * `SessionLostError`.
  *
- * ## Results (rulings R3, R16.5)
+ * ## Results
  * The server drains the executor's stream with `poll()` and posts what was queued in one message,
  * awaiting `next()` only when nothing is ready. Under strict durability a frame waits for
  * `engine.durable(frame.requiresLsn)` first. Posted frames stay charged until the client's
@@ -45,7 +46,9 @@ import { OwnedAdminReply } from "./admin-reply.js";
  * ledger (`endSession`).
  */
 import { RequestExpiredError, SessionLostError, DatabaseReplacedError } from "../errors.js";
-import { LIVENESS_IDLE_RELEASE_MS } from "./election.js";
+import { Fifo } from "../fifo.js";
+import { LIVENESS_IDLE_RELEASE_MS, handoverTiming, helloTiming } from "./election.js";
+import { ENGINE_VERSION } from "./engine-version.js";
 import { beginTask } from "../exec/pipeline.js";
 import { QueryCancelledError } from "../exec/errors.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
@@ -62,6 +65,13 @@ import type {
   RunOutcome,
   SyncRun,
 } from "./engine.js";
+import {
+  forRequest,
+  quotaRefusal,
+  storageUnresponsive,
+  type StorageUnresponsiveError,
+  type StoreQuotaError,
+} from "../storage-errors.js";
 import { IdleTransactionTimer } from "./engine.js";
 import {
   CancelledError,
@@ -72,6 +82,7 @@ import {
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
+import { liveResultBytes } from "./live-bytes.js";
 import {
   ledgerAction,
   ledgerIdentity,
@@ -81,13 +92,22 @@ import {
 } from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
+  CURSOR_HOLDS_SESSION_MESSAGE,
   countsAffectedRows,
   ALIVE_INTERVAL_MS,
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
   DEFAULT_RESULT_WINDOW_BYTES,
+  COMMITS_LOST_CONTEXT,
   LEASE_RELEASE_FAILURE_CONTEXT,
+  MIN_PROTOCOL_VERSION,
+  PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
   ProtocolError,
+  STORAGE_FULL_CONTEXT,
+  helloProtocolRange,
+  isSessionAdminOp,
+  negotiateCapabilities,
+  negotiateProtocol,
   parseClientMessage,
   type ClientMessage,
   type Hello,
@@ -95,6 +115,7 @@ import {
   type Request,
   type StatementSummary,
   type StepDown,
+  type Successor,
   type WireColumnMeta,
 } from "./protocol.js";
 
@@ -121,8 +142,24 @@ export interface OwnerServerOptions {
   /** The storage fence epoch held. */
   readonly epoch: number;
   readonly build: string;
-  /** The protocol this owner speaks; `PROTOCOL_VERSION` (other values are for skew tests). */
+  /**
+   * The newest protocol this owner speaks; `PROTOCOL_VERSION` (other values are for skew tests).
+   */
   readonly protocol?: number;
+  /**
+   * The oldest protocol this owner speaks: `MIN_PROTOCOL_VERSION` by default, or `protocol` when
+   * only `protocol` is overridden (a single-version owner, as skew tests expect).
+   */
+  readonly minProtocol?: number;
+  /** This owner's build (default `ENGINE_VERSION`; other values are for skew tests). */
+  readonly engineVersion?: number;
+  /** The app version of the page that hosts this owner, and the oldest one it works beside. */
+  readonly appVersion?: number;
+  readonly minAppVersion?: number;
+  /** A client came whose app the host page, or a connected tab, is too old for: `handOver`. */
+  readonly makeWay?: (successor: Successor) => void;
+  /** The optional features this owner supports (default `PROTOCOL_CAPABILITIES`). */
+  readonly capabilities?: readonly string[];
   readonly now?: () => number;
   readonly transactionIdleTimeoutMs?: number;
   readonly aliveIntervalMs?: number;
@@ -139,7 +176,7 @@ export interface OwnerServerOptions {
 
 export interface OwnerServerStats {
   readonly connections: number;
-  /** Requests answered inside their message event, with no await (ruling R6). */
+  /** Requests answered inside their message event, with no await. */
   readonly synchronous: number;
   readonly asynchronous: number;
   /** Frames posted and not yet released, across connections. */
@@ -165,6 +202,8 @@ interface Running {
 
 interface PostedFrame {
   readonly sequence: number;
+  /** Its bytes in the result window (`ResultFrame.byteLength`). */
+  readonly bytes: number;
   release(): void;
 }
 
@@ -172,10 +211,30 @@ interface Stream {
   readonly results: ResultStream;
   readonly session: number | null;
   /** Posted, unreleased, in sequence order (retains no payload buffers). */
-  readonly posted: PostedFrame[];
+  readonly posted: Fifo<PostedFrame>;
   finished: boolean;
   live: boolean;
   lastActivityMs: number;
+}
+
+/** A request waiting in its session's queue (#request). */
+interface QueuedRequest {
+  readonly session: number;
+  /** COMMIT or ROLLBACK (`t: "commit"`/`"rollback"`): never refused behind a cursor. */
+  readonly ending: boolean;
+  /**
+   * A ROLLBACK (`t: "rollback"`, or SQL `ROLLBACK` / `ABORT` on session 0): it ends the cursor that
+   * holds its session inside the transaction instead of waiting for it (#endHolderForRollback).
+   */
+  readonly rollback: boolean;
+  /** The same request was already here, running or queued, when this one came. */
+  readonly repeats: boolean;
+  /** Sent again after a reconnect: an earlier owner may have run it. */
+  readonly retry: boolean;
+  cancelled: boolean;
+  close: boolean;
+  /** Already answered with this refusal (#refuseBehindCursor): its turn does nothing. */
+  refused: boolean;
 }
 
 interface SessionSlot {
@@ -188,13 +247,26 @@ interface SessionSlot {
   pending: number;
   /** Terminal callback request, reclaimed only after every queued task finished. */
   retireSequence: number | null;
+  /** When its last task ended, while the owner hands over (`Connection.occupied`). */
+  askedAt: number;
   /**
    * Running or queued tasks that are not autocommit DML. While it is zero and the session holds
    * no transaction, a read-only statement need not wait behind the queue (see #bypasses).
    */
   blocking: number;
-  /** Bypassing reads still running: requests queued after them wait for them (#serveBeside). */
+  /** Reads running beside the queue (#serveBeside): drain and close wait for every one. */
   readonly bypassing: Set<Promise<void>>;
+  /**
+   * The buffered ones among them: requests queued after one wait for it (#request). A streaming
+   * cursor is not here: its view is fixed when it starts, and it ends only when its caller takes
+   * its frames, which may wait for those very requests (#detaches).
+   */
+  readonly ordered: Set<Promise<void>>;
+  /**
+   * The streaming cursor running as this session's queue task, which the session's later
+   * requests wait for: one that did not detach (#detaches), inside a transaction or row-locking.
+   */
+  holder: { readonly seq: number; readonly windowBytes: number } | null;
 }
 
 const hexToBytes = (hex: string): Uint8Array => {
@@ -225,6 +297,20 @@ const engineHealthError = (engine: OwnerEngine): Error | null => {
   return writePath?.failure ?? null;
 };
 
+/**
+ * What a request loses with its connection: administration that names no session (`compact`,
+ * `reindex`) depends on no transaction, so only its result; everything else, an inspection bound to
+ * a session included (`isSessionAdminOp`), the transaction it ran in.
+ */
+const lostWith = (request: Request): "result" | "transaction" =>
+  request.t === "admin" && request.session === undefined ? "result" : "transaction";
+
+/** How often a handover looks whether everything that had started has ended. */
+const HANDOVER_POLL_MS = 5;
+
+/** The shortest time between two hello-time sweeps of the owner's per-client state. */
+export const HELLO_SWEEP_INTERVAL_MS = 1_000;
+
 export class OwnerServer {
   readonly #engine: OwnerEngine;
   readonly #options: OwnerServerOptions;
@@ -235,6 +321,9 @@ export class OwnerServer {
   /** Completion of each executing request, by `clientId:seq`, for `inFlight` admissions. */
   readonly #inFlight = new Map<string, Promise<void>>();
   #steppingDown: StepDown["reason"] | null = null;
+  #successor: Successor | null = null;
+  /** The highest `minAppVersion` heard. Not stored: every owner learns it from its clients. */
+  #minAppVersion: number;
   #fatalReported = false;
   #restorer: Connection | null = null;
   synchronous = 0;
@@ -244,10 +333,16 @@ export class OwnerServer {
     this.#engine = engine;
     this.#options = options;
     this.#now = options.now ?? Date.now;
+    this.#minAppVersion = appVersionOf(options.minAppVersion);
   }
 
   get engine(): OwnerEngine {
     return this.#engine;
+  }
+
+  get protocolRange(): { readonly min: number; readonly max: number } {
+    const { protocol: max = PROTOCOL_VERSION, minProtocol, protocol } = this.#options;
+    return { min: minProtocol ?? (protocol === undefined ? MIN_PROTOCOL_VERSION : max), max };
   }
 
   get options(): OwnerServerOptions {
@@ -256,6 +351,16 @@ export class OwnerServer {
 
   get steppingDown(): StepDown["reason"] | null {
     return this.#steppingDown;
+  }
+
+  /** The oldest version of the app that this owner welcomes. */
+  get minAppVersion(): number {
+    return this.#minAppVersion;
+  }
+
+  /** The newer build this owner makes way for (`handOver`). */
+  get successor(): Successor | null {
+    return this.#successor;
   }
 
   now(): number {
@@ -291,7 +396,7 @@ export class OwnerServer {
     const connection = new Connection(this, port);
     this.#connections.add(connection);
     port.onmessage = (event: MessageEvent) => {
-      // A message is a task entry point: the worker's task clock starts here (ruling R23.5).
+      // A message is a task entry point: start the worker's task clock here.
       beginTask();
       connection.receive(event.data);
     };
@@ -381,12 +486,67 @@ export class OwnerServer {
    */
   claimGeneration(clientId: string, generation: number): boolean {
     const now = this.#now();
-    for (const [id, seen] of this.#generations)
-      if (now - seen.atMs > CLIENT_RETRY_WINDOW_MS) this.#generations.delete(id);
+    // Both sweeps walk every client the owner remembers. Run on every hello, a mass reconnect
+    // (every tab of an origin after a restart) costs clients × remembered entries, so they run at
+    // most once per `HELLO_SWEEP_INTERVAL_MS` (and again whenever the clock steps back). Neither
+    // decides anything: an entry swept a moment late is only memory kept a moment longer, and the
+    // generation check below reads this client's own entry against the window itself.
+    if (
+      now - this.#lastHelloSweepAtMs >= HELLO_SWEEP_INTERVAL_MS ||
+      now < this.#lastHelloSweepAtMs
+    ) {
+      this.#lastHelloSweepAtMs = now;
+      for (const [id, seen] of this.#generations)
+        if (now - seen.atMs > CLIENT_RETRY_WINDOW_MS) this.#generations.delete(id);
+      // Every page load is a new client, so its hello is what grows the ledger: prune it here.
+      this.#engine.ledger.prune(now);
+    }
     const seen = this.#generations.get(clientId);
-    if (seen !== undefined && generation <= seen.generation) return false;
+    if (
+      seen !== undefined &&
+      now - seen.atMs <= CLIENT_RETRY_WINDOW_MS &&
+      generation <= seen.generation
+    )
+      return false;
     this.#generations.set(clientId, { generation, atMs: now });
     return true;
+  }
+
+  /** When `claimGeneration` last swept the generations and pruned the ledger. */
+  #lastHelloSweepAtMs = Number.NEGATIVE_INFINITY;
+
+  /**
+   * What a client of these app versions must make way for, or null if it may connect. If this
+   * page, or a tab that is connected, is too old for it, the owner hands the database over: every
+   * tab then ends what it does and learns whether it may connect again. A client that `waits` is
+   * told `olderTabs` instead, and changes nothing.
+   */
+  tooOldFor(client: {
+    readonly clientId: string;
+    readonly appVersion: number;
+    readonly minAppVersion: number;
+    readonly waits: boolean;
+  }): Successor | "olderTabs" | null {
+    const least = client.minAppVersion;
+    if (least > this.#minAppVersion) {
+      const older =
+        appVersionOf(this.#options.appVersion) < least ||
+        [...this.#connections].some(({ isOpen, appVersion }) => isOpen && appVersion < least);
+      if (older && client.waits) return "olderTabs";
+      this.#minAppVersion = least;
+      if (older) this.#options.makeWay?.({ ...this.#ownBuild(), clientId: client.clientId });
+    }
+    return this.#successor ?? (client.appVersion < this.#minAppVersion ? this.#ownBuild() : null);
+  }
+
+  #ownBuild(): Successor {
+    const { min, max } = this.protocolRange;
+    return {
+      protocol: max,
+      minProtocol: min,
+      engine: this.#options.engineVersion ?? ENGINE_VERSION,
+      minAppVersion: this.#minAppVersion,
+    };
   }
 
   /** A newer generation of `clientId` connected: older connections of it end. */
@@ -411,6 +571,20 @@ export class OwnerServer {
       this.#draining.add(connection);
       void connection.drained().then(() => this.#draining.delete(connection));
     }
+  }
+
+  /**
+   * Makes way for `successor`: from now on nothing new starts (`held`) and nobody is welcomed.
+   * Resolves once what had started has ended, or waits for a caller or runs for longer than a
+   * successor waits (`handoverTiming`). A commit past its commit point is
+   * always waited for. The caller then steps down, which cancels the rest with nothing applied.
+   */
+  async handOver(successor: Successor): Promise<void> {
+    this.#successor = successor;
+    const since = performance.now();
+    for (const connection of this.#connections) connection.hold();
+    while ([...this.#connections].some((connection) => connection.occupied(since)))
+      await new Promise((resolve) => setTimeout(resolve, HANDOVER_POLL_MS));
   }
 
   /**
@@ -439,8 +613,7 @@ export class OwnerServer {
   stepDown(reason: StepDown["reason"]): void {
     this.#steppingDown = reason;
     for (const connection of [...this.#connections]) {
-      connection.post({ t: "stepDown", reason });
-      connection.end("stepDown");
+      connection.stepDown(reason);
     }
   }
 
@@ -455,16 +628,42 @@ export class OwnerServer {
       connection.post({ t: "diagnostic", kind, context, error: wire });
   }
 
+  /** Set once storage stopped answering: what this owner tells the requests it leaves. */
+  silentStorage: StorageUnresponsiveError | null = null;
+
+  /** The refusal, once this owner's storage is full. */
+  storageFull: StoreQuotaError | null = null;
+
+  /**
+   * Tells every client that storage is full and writes are refused from now on; a client that
+   * connects later is told when it is welcomed.
+   */
+  reportStorageFull(refusal: StoreQuotaError): void {
+    this.storageFull = refusal;
+    const error = toWireError(refusal);
+    for (const connection of [...this.#connections])
+      if (connection.isOpen)
+        connection.post({
+          t: "diagnostic",
+          kind: "maintenance",
+          context: STORAGE_FULL_CONTEXT,
+          error,
+        });
+  }
+
   /**
    * Reports a sticky write-path or extent-space failure once: broadcasts a `maintenance`
    * diagnostic when `context` is provided and invokes `onFatal` so the host steps down cleanly
-   * instead of wedging while holding its locks.
+   * instead of wedging while holding its locks. When storage stopped answering, it does so a turn
+   * later: the requests that waited for it end now and answer first (`end` answers the others).
    */
   reportFatal(error: unknown, context?: string): void {
     if (this.#fatalReported || this.#steppingDown !== null) return;
     this.#fatalReported = true;
     if (context !== undefined) this.broadcastDiagnostic("maintenance", context, error);
-    this.#options.onFatal?.(error);
+    this.silentStorage = storageUnresponsive(error);
+    if (this.silentStorage === null) this.#options.onFatal?.(error);
+    else setTimeout(() => this.#options.onFatal?.(error), 0);
   }
 
   /** Checks for a sticky background write-path or extent-space failure and triggers recovery. */
@@ -480,7 +679,13 @@ export class OwnerServer {
   }
 }
 
+/** An app version from outside: a whole number, or 0 for anything else. */
+const appVersionOf = (value: unknown): number =>
+  Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0;
+
 class Connection {
+  /** The client's (its hello's). */
+  appVersion = 0;
   #databaseId = 0n;
   #drainingForRestore = false;
   #snapshots: SnapshotConnection | undefined;
@@ -491,6 +696,10 @@ class Connection {
   readonly #port: ServerPort;
   clientId = "";
   generation = 0;
+  /** The protocol version negotiated in the handshake (0 before `welcome`). */
+  protocol = 0;
+  /** The capabilities negotiated in the handshake (empty before `welcome`). */
+  capabilities: readonly string[] = [];
   #clientBytes: Uint8Array = new Uint8Array(16);
   #livenessLock = "";
   #state: "handshake" | "open" | "closed" = "handshake";
@@ -500,7 +709,14 @@ class Connection {
   /** Runs whose outcome is answered but whose resources are still retiring (`Run.cleaned`). */
   readonly #cleaning = new Set<Promise<void>>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
-  readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
+  readonly #queued = new Map<number, QueuedRequest>();
+  /**
+   * Cursors holding their session inside a transaction while they run (#request `holds`): their
+   * `rows` and `done` say so (`holdsSession`), and the client refuses that session's next requests
+   * until its caller closes the cursor or reads it to its end (client.ts `#heldBy`), whether or
+   * not the owner has finished it by then.
+   */
+  readonly #holding = new Set<number>();
   /**
    * Seq numbers whose non-close `cancel` arrived before the request itself (e.g., abort during
    * structured clone of `postMessage` parameters). Pruned by `resolvedThrough` and capped.
@@ -508,15 +724,22 @@ class Connection {
   readonly #voidedSeqs = new Set<number>();
   readonly #streams = new Map<number, Stream>();
   readonly #live = new Map<number, LiveHandle>();
+  #keyStream: { readonly seq: number; readonly stream: KeyStream } | null = null;
   readonly #inspectionReplies = new Map<
     number,
     { reply: OwnedAdminReply<unknown>; live: boolean; postedAt: number }
   >();
+  /** The highest request sequence read (`StepDown.through`). */
+  #through = 0;
+  /** The owner hands over: what has not started waits for the next owner (`hold`). */
+  #leaving = false;
   #aliveTimer: ReturnType<typeof setInterval> | null = null;
   #lastPostAt = 0;
   #sweepTimer: ReturnType<typeof setInterval> | null = null;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
+  /** Until its `hello`. */
+  readonly #greeting: ReturnType<typeof setTimeout>;
   #livenessHeld = false;
   #onDrained: (() => void) | null = null;
   #drainWait: Promise<void> | null = null;
@@ -525,6 +748,9 @@ class Connection {
     this.#server = server;
     this.#port = port;
     this.#prepared = server.engine.createPreparedCache();
+    this.#greeting = setTimeout(() => {
+      this.end("bye");
+    }, helloTiming.boundMs);
   }
 
   get sessionCount(): number {
@@ -544,6 +770,7 @@ class Connection {
     this.#drainingForRestore = true;
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
+    this.#closeKeyChanges();
     for (const queued of this.#queued.values()) queued.cancelled = true;
     for (const [seq, running] of this.#running) {
       if (seq === except) continue;
@@ -555,7 +782,7 @@ class Connection {
       if (running.run?.reachedCommit !== true) this.#abortRunning(running, running.lost);
     }
     for (const [seq, stream] of this.#streams) {
-      for (const frame of stream.posted.splice(0)) frame.release();
+      for (const frame of stream.posted.takeAll()) frame.release();
       if (this.#running.get(seq)?.run?.reachedCommit !== true)
         stream.results.cancel(new SessionLostError("result", seq));
     }
@@ -585,7 +812,12 @@ class Connection {
   async #snapshotRequest(request: Extract<Request, { t: "admin" }>): Promise<void> {
     if (!isSnapshotOp(request.op)) throw new ProtocolError("Not a snapshot command");
     if (this.#running.has(request.seq)) return;
-    if (request.retry || request.generation !== this.generation) {
+    // An open belongs to no earlier connection: its transfer starts here, and one a first send
+    // may have started ended with that connection. So a resent open runs as a new one. That is an
+    // ordinary case: a finished import resets every connection just after its answer, and the
+    // caller's next transfer may be sent between the two.
+    const opens = request.op === "snapshotImportOpen" || request.op === "snapshotExportOpen";
+    if (!opens && (request.retry || request.generation !== this.generation)) {
       this.#voidedSeqs.delete(request.seq);
       this.post({
         t: "error",
@@ -624,8 +856,21 @@ class Connection {
     let reserved = false;
     try {
       if (request.op === "snapshotImportOpen") {
-        if (this.#snapshots?.active === true)
-          throw new SnapshotHandleError("Close this connection's active snapshot first");
+        const refuseBesideSnapshot = () => {
+          if (this.#snapshots?.active === true)
+            throw new SnapshotHandleError("Close this connection's active snapshot first");
+        };
+        refuseBesideSnapshot();
+        const asked = (
+          this.#server.options.snapshots ?? this.#server.engine.snapshots
+        )?.importable?.();
+        if (asked != null) {
+          await asked;
+          abort.signal.throwIfAborted();
+          // One may have opened during the wait: its reads could not go on once this reserves.
+          refuseBesideSnapshot();
+        }
+        // Another import of this connection that waited too was aborted when the first reserved.
         reserved = true;
         await this.#server.reserveReplacement(this, request.seq, abort.signal);
       }
@@ -636,7 +881,13 @@ class Connection {
           : [];
       this.post({ t: "value", seq: request.seq, value }, transfer, true);
     } catch (error) {
-      this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+      // An import's own errors already say whether it published; any other published nothing.
+      const said = errorCode(error).startsWith("MINNOW_IMPORT_");
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(said ? error : forRequest(error, "none")),
+      });
       if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
     } finally {
       this.#running.delete(request.seq);
@@ -657,14 +908,14 @@ class Connection {
 
   get outstandingFrames(): number {
     let count = 0;
-    for (const stream of this.#streams.values()) count += stream.posted.length;
+    for (const stream of this.#streams.values()) count += stream.posted.size;
     return count;
   }
 
   /**
    * Posts to the client. Result buffers are transferred, except below `TRANSFER_MIN_BYTES` in all,
-   * where cloning is cheaper (ruling R22.1). Explicit exports always transfer; either way
-   * frame credits stay charged until released, independently of export buffer returns.
+   * where cloning is cheaper. Explicit exports always transfer; either way frame credits stay
+   * charged until released, independently of export buffer returns.
    */
   post(
     message: OwnerMessage,
@@ -724,6 +975,7 @@ class Connection {
         this.#protocolFailure(data, new ProtocolError("The first message must be hello"));
         return;
       }
+      clearTimeout(this.#greeting);
       this.#hello(message);
       return;
     }
@@ -749,7 +1001,9 @@ class Connection {
         this.#watchIfNeeded();
         return;
       case "liveAck":
-        this.#live.get(message.target)?.ack(message.version, message.accepted !== false);
+        if (this.#keyStream?.seq === message.target)
+          this.#keyStream.stream.acknowledge(message.version);
+        else this.#live.get(message.target)?.ack(message.version, message.accepted !== false);
         return;
       case "ping":
         this.post({ t: "alive" });
@@ -761,7 +1015,8 @@ class Connection {
         this.end("bye");
         return;
       default:
-        // Releases riding on the request first (ruling R22.2): they free window for it.
+        if (Number.isSafeInteger(message.seq)) this.#through = Math.max(this.#through, message.seq);
+        // Apply releases riding on the request first so they free window space for it.
         if (message.releases !== undefined)
           for (const release of message.releases) this.#release(release.target, release.through);
         this.#request(message);
@@ -781,16 +1036,50 @@ class Connection {
       });
   }
 
+  #refuseSuperseded(successor: Successor): void {
+    const { min, max } = this.#server.protocolRange;
+    this.post({
+      t: "refused",
+      reason: "superseded",
+      ownerProtocol: max,
+      ownerMinProtocol: min,
+      ownerBuild: this.#server.options.build,
+      successor,
+    });
+    this.end("refused");
+  }
+
   #hello(hello: Hello): void {
     const server = this.#server;
-    const protocol = server.options.protocol ?? PROTOCOL_VERSION;
+    const { min: minProtocol, max: protocol } = server.protocolRange;
+    let negotiated: number | null;
+    let capabilities: readonly string[];
+    try {
+      negotiated = negotiateProtocol(helloProtocolRange(hello), {
+        min: minProtocol,
+        max: protocol,
+      });
+      capabilities = negotiateCapabilities(
+        server.options.capabilities ?? PROTOCOL_CAPABILITIES,
+        hello.capabilities,
+      );
+    } catch (error) {
+      this.#protocolFailure(hello, error);
+      return;
+    }
     // A refusal is terminal: the connection ends here, whether or not the client says `bye`
     // (a refused client drops its port, owner/client.ts `#refuseHandshake`).
-    if (hello.protocol !== protocol) {
+    if (server.successor !== null) {
+      this.#refuseSuperseded(server.successor);
+      return;
+    }
+    // Only disjoint ranges refuse: an overlap is served at the highest version both speak.
+    if (negotiated === null) {
       this.post({
         t: "refused",
         reason: "version",
         ownerProtocol: protocol,
+        ownerMinProtocol: minProtocol,
         ownerBuild: server.options.build,
       });
       this.end("refused");
@@ -799,7 +1088,7 @@ class Connection {
     if (server.steppingDown !== null) {
       this.post({
         t: "refused",
-        reason: server.steppingDown === "superseded" ? "superseded" : "steppingDown",
+        reason: "steppingDown",
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
@@ -823,7 +1112,31 @@ class Connection {
       this.#protocolFailure(hello, new ProtocolError("Invalid database identity"));
       return;
     }
-    if (hello.databaseId !== null && hello.databaseId !== server.engine.databaseId) {
+    const replaced = hello.databaseId !== null && hello.databaseId !== server.engine.databaseId;
+    const app = {
+      clientId: hello.clientId,
+      appVersion: appVersionOf(hello.appVersion),
+      // A page that must open a new client in any case makes no other tab leave.
+      minAppVersion: replaced ? 0 : appVersionOf(hello.minAppVersion),
+      waits: hello.waits === true,
+    };
+    const successor = server.tooOldFor(app);
+    if (successor === "olderTabs") {
+      this.post({
+        t: "refused",
+        reason: "olderTabs",
+        ownerProtocol: protocol,
+        ownerBuild: server.options.build,
+      });
+      this.end("refused");
+      return;
+    }
+    if (successor !== null) {
+      this.#refuseSuperseded(successor);
+      return;
+    }
+    // Only now: a page that is too old needs a reload, not a new client.
+    if (replaced) {
       this.post({
         t: "refused",
         reason: "databaseReplaced",
@@ -833,13 +1146,14 @@ class Connection {
       this.end("refused");
       return;
     }
+    this.appVersion = app.appVersion;
     this.#databaseId = server.engine.databaseId;
     if (!server.claimGeneration(hello.clientId, hello.generation)) {
       // A newer connection of this client exists (or existed): this one is stale.
       this.post({
         t: "refused",
         reason: "staleGeneration",
-        ownerProtocol: PROTOCOL_VERSION,
+        ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
       this.end("refused");
@@ -849,13 +1163,17 @@ class Connection {
     this.#clientBytes = hexToBytes(hello.clientId);
     this.generation = hello.generation;
     this.#livenessLock = hello.livenessLock;
+    this.protocol = negotiated;
+    this.capabilities = capabilities;
     this.#state = "open";
     server.supersede(this.clientId, this.generation, this);
     this.post({
       t: "welcome",
       databaseId: this.#databaseId,
-      protocol,
+      protocol: negotiated,
+      capabilities,
       build: server.options.build,
+      engine: server.options.engineVersion ?? ENGINE_VERSION,
       ownerId: server.options.ownerId,
       epoch: server.options.epoch,
       durability: server.engine.durability,
@@ -867,6 +1185,13 @@ class Connection {
       },
       lockHolder: server.options.lockHolder ?? null,
     });
+    if (server.storageFull !== null)
+      this.post({
+        t: "diagnostic",
+        kind: "maintenance",
+        context: STORAGE_FULL_CONTEXT,
+        error: toWireError(server.storageFull),
+      });
   }
 
   // ---- sessions ----
@@ -884,7 +1209,10 @@ class Connection {
         pending: 0,
         blocking: 0,
         bypassing: new Set(),
+        ordered: new Set(),
+        holder: null,
         retireSequence: null,
+        askedAt: 0,
         timer: new IdleTransactionTimer(timeoutMs, () => {
           created.engine?.expire();
           this.post({ t: "sessionAborted", session: id, reason: "idleTimeout" });
@@ -958,6 +1286,7 @@ class Connection {
 
   #afterTask(slot: SessionSlot): void {
     slot.pending--;
+    if (this.#leaving) slot.askedAt = performance.now();
     const state = slot.engine?.transaction ?? "idle";
     slot.timer.setOpen(state === "open" || state === "failed");
     slot.timer.end();
@@ -982,6 +1311,7 @@ class Connection {
         sequence: request.seq,
         sentAtMs: request.sentAtMs,
         resolvedThrough: request.resolvedThrough,
+        ...(request.unresolved === undefined ? {} : { unresolved: request.unresolved }),
       },
       this.#server.now(),
     );
@@ -992,14 +1322,14 @@ class Connection {
    * asked first, whatever the sender says, with admission's own checks (`RequestLedger.peek`) and
    * in its order: an expired request is expired here too, and a stale one is not answered. A
    * request whose outcome the ledger holds took effect, and is answered from it ("Exactly-once";
-   * a peer may deliver one request twice without `retry`, #93 round 9 review). A request whose
-   * original is still running has an effect no one knows yet: it waits for the original, then is
-   * answered from the ledger, or as an unknown effect if nothing was recorded; the refusal records
-   * nothing. Otherwise a request sent for the first time has run nowhere: "replacement in
-   * progress", nothing took effect. A resent one may already have run on its old connection (an
-   * autocommit write past its commit point commits there, #93 round 7 review, P1): an unknown
-   * effect, never "nothing took effect". A held outcome is answered from the ledger record
-   * (`#replay`), not from a plan: a failure as `RecordedFailureError`, a write that returned rows
+   * a peer may deliver the same request twice without `retry`). A request whose original is still
+   * running has an effect no one knows yet: it waits for the original, then is answered from the
+   * ledger, or as an unknown effect if nothing was recorded; the refusal records nothing.
+   * Otherwise a request sent for the first time has run nowhere: "replacement in progress",
+   * nothing took effect. A resent one may already have run on its old connection (an autocommit
+   * write past its commit point commits there): an unknown effect, never "nothing took effect". A
+   * held outcome is answered from the ledger record (`#replay`), not from a plan: a failure as
+   * `RecordedFailureError`, a write that returned rows
    * as `CommittedWithoutResultError` when rows were asked for, any other commit as `done` with its
    * recorded command tag and counts.
    */
@@ -1052,7 +1382,9 @@ class Connection {
       return;
     }
     if (request.t === "admin" && isSnapshotOp(request.op)) {
-      void this.#snapshotRequest(request);
+      if (this.#leaving && this.#snapshots?.active !== true)
+        this.post({ t: "held", seq: request.seq });
+      else void this.#snapshotRequest(request);
       return;
     }
     const session = "session" in request ? (request.session ?? null) : null;
@@ -1064,10 +1396,7 @@ class Connection {
       });
       return;
     }
-    if (
-      request.t === "admin" &&
-      (request.op === "describeCatalog" || request.op === "explain") !== (session !== null)
-    ) {
+    if (request.t === "admin" && isSessionAdminOp(request.op) !== (session !== null)) {
       this.post({
         t: "error",
         seq: request.seq,
@@ -1098,7 +1427,8 @@ class Connection {
     if (
       (request.t === "prepare" && session === null) ||
       request.t === "subscribe" ||
-      (request.t === "admin" && request.op !== "describeCatalog" && request.op !== "explain")
+      request.t === "keyChangesOpen" ||
+      (request.t === "admin" && !isSessionAdminOp(request.op))
     ) {
       // Session-free requests do not wait behind a session.
       void this.#serveOne(request, null);
@@ -1106,7 +1436,23 @@ class Connection {
     }
     const classified = this.#classify(slot, request);
     if (classified.kind === "read" && this.#bypasses(slot)) {
-      this.#serveBeside(slot, request, classified.planned);
+      this.#serveBeside(slot, request, classified.planned, !this.#detaches(request));
+      return;
+    }
+    // PostgreSQL: ROLLBACK closes the transaction's cursors. One that holds the session would
+    // otherwise keep the ROLLBACK waiting for its caller, who waits for the ROLLBACK. Only a
+    // protocol rollback or a session-0 non-queryOnly SQL ROLLBACK closes a holder; illegal SQL
+    // ROLLBACK inside a callback transaction or queryOnly call is refused normally.
+    const rollback =
+      request.t === "rollback" ||
+      (slot.id === 0 &&
+        request.t === "statement" &&
+        request.scopedTransaction !== true &&
+        request.queryOnly !== true &&
+        classified.control === "rollback");
+    if (rollback) this.#endHolderForRollback(slot);
+    if (!ending && this.#holderWaitsForCaller(slot)) {
+      this.#refuseBehindCursor(request.seq);
       return;
     }
     const blocks = classified.kind !== "dml";
@@ -1114,14 +1460,30 @@ class Connection {
     const unblock = (): void => {
       if (blocks) slot.blocking--;
     };
-    const queued = { cancelled: false, close: false };
+    const queued: QueuedRequest = {
+      session: slot.id,
+      ending,
+      rollback,
+      retry: request.retry,
+      repeats:
+        this.#queued.has(request.seq) ||
+        this.#server.inFlight.has(`${this.clientId}:${String(request.seq)}`),
+      cancelled: false,
+      close: false,
+      refused: false,
+    };
     this.#queued.set(request.seq, queued);
     // A read that bypassed the queue was issued before this request: whatever this is (BEGIN,
     // DDL, another write), it waits for those reads to settle, as strict order would have made it.
-    // Only the write already ahead of a bypassing read runs beside it.
-    const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
+    // Only the write already ahead of a bypassing read runs beside it. A streaming cursor is not
+    // waited for (#detaches).
+    const earlier = slot.ordered.size === 0 ? null : [...slot.ordered];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
+      if (queued.refused) {
+        unblock();
+        return;
+      }
       // A cancelled queued request never ran here. A resend may have run on its old connection,
       // and a request the ledger knows (held, running, expired or stale) is answered as admission
       // would, however it was sent: whether a replacement's drain or its caller cancelled it,
@@ -1129,20 +1491,51 @@ class Connection {
       if (queued.cancelled) {
         this.#voidedSeqs.delete(request.seq);
         unblock();
-        if (request.retry || this.#peek(request).kind !== "none") {
-          if (!this.#refuseReplaced(request)) void this.#refuseForReplacement(request, slot);
+        // So is one whose first copy has run meanwhile, even if that left no record.
+        const unrecorded = this.#peek(request).kind === "none";
+        if (request.retry || queued.repeats || !unrecorded) {
+          if (!this.#refuseReplaced(request))
+            void this.#refuseForReplacement(request, slot, queued.repeats && unrecorded);
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
+      if (
+        this.#detaches(request) &&
+        (slot.engine?.transaction ?? "idle") === "idle" &&
+        this.#state === "open" &&
+        !this.#drainingForRestore
+      ) {
+        // Its turn came outside a transaction: it starts here, in order, and the queue moves on
+        // once it has taken its snapshot, as for a cursor that bypassed the queue (#detaches).
+        // Classified again: one that did not plan when it arrived (its table created by DDL
+        // queued ahead of it) may plan now.
+        const now = classified.kind === "read" ? classified : this.#classify(slot, request);
+        if (now.kind === "read") {
+          unblock();
+          this.#serveBeside(slot, request, now.planned, false);
+          return;
+        }
+      }
+      // A streaming cursor that runs here holds the session until it ends (#holderWaitsForCaller).
+      const holds = this.#detaches(request) && "result" in request;
+      if (holds) {
+        slot.holder = { seq: request.seq, windowBytes: request.result.windowBytes };
+        if ((slot.engine?.transaction ?? "idle") !== "idle") this.#holding.add(request.seq);
+      }
+      const release = (): void => {
+        if (holds && slot.holder?.seq === request.seq) slot.holder = null;
+        if (holds) this.#holding.delete(request.seq);
+        unblock();
+      };
       let result: void | Promise<void>;
       try {
         result = this.#serveOne(request, slot);
       } catch (error) {
-        unblock();
+        release();
         throw error;
       }
-      if (isPromise(result)) return result.finally(unblock);
-      unblock();
+      if (isPromise(result)) return result.finally(release);
+      release();
       return result;
     };
     this.#enqueue(slot, () =>
@@ -1154,14 +1547,26 @@ class Connection {
    * What a request is for the read bypass, decided from its type/plan (never its text):
    * "dml" for an autocommit modification (including non-retry batch `write` requests outside an
    * active transaction), "read" for a read-only query (`query()`, no row locks, no volatile
-   * function: no sequence, lock or session effect), "other" for everything else, including a
+   * function: no sequence, lock or session effect; one sent again too, when it depended on no
+   * transaction), "other" for everything else, including a
    * statement that does not plan yet (it may depend on DDL queued ahead of it).
    */
   #classify(
     slot: SessionSlot,
     request: Request,
-  ): { readonly kind: "dml" | "read" | "other"; readonly planned: PlannedStatement | null } {
-    if (request.retry) return { kind: "other", planned: null };
+  ): {
+    readonly kind: "dml" | "read" | "other";
+    readonly planned: PlannedStatement | null;
+    /** Transaction control's action (`PlannedStatement.control`), when it plans as one. */
+    readonly control?: PlannedStatement["control"];
+  } {
+    // A read sent again after a reconnect is still a read. As anything else, a cursor would hold
+    // its session, and refuse every statement on it until its caller has read to the end.
+    if (
+      request.retry &&
+      !(request.t === "statement" && request.queryOnly === true && request.resendable)
+    )
+      return { kind: "other", planned: null };
     if (request.t === "write")
       return {
         kind: (slot.engine?.transaction ?? "idle") === "idle" ? "dml" : "other",
@@ -1175,7 +1580,8 @@ class Connection {
     } catch {
       return { kind: "other", planned: null };
     }
-    if (planned.controlsTransaction) return { kind: "other", planned: null };
+    if (planned.controlsTransaction)
+      return { kind: "other", planned: null, control: planned.control };
     if (planned.kind === "modify") return { kind: "dml", planned: null };
     const lowered = planned.lowered;
     return planned.kind === "query" &&
@@ -1206,17 +1612,108 @@ class Connection {
     );
   }
 
-  /** Serves a bypassing read beside its session's queue; drain and close still wait for it. */
+  /**
+   * Whether a read, once started outside a transaction, releases its session's queue before it
+   * ends: a streaming cursor (`cursor()`, `exportStream()`), not a buffered read.
+   *
+   * engine/transactions.mdx and PostgreSQL: a cursor reads the snapshot it took when it opened.
+   * Here that pin is taken synchronously as it starts (owner/compose.ts `#query`), so nothing
+   * issued after it can change what it returns, and its failure fails no transaction opened
+   * after it (compose.ts `#abortOnFailure`). Strict order would add nothing but a wait, and a
+   * cursor larger than its result window cannot end until its caller takes the next frame: a
+   * write issued between frames (`for await (const frame of db.cursor(...)) await
+   * db.execute(...)`) would wait for the cursor that waits for it, until the abandoned-stream
+   * sweep failed the cursor 30 s later. So requests after it run as if it had ended; drain and
+   * close still wait for it (`bypassing`).
+   */
+  #detaches(request: Request): boolean {
+    return request.t === "statement" && request.result.buffered !== true;
+  }
+
+  /**
+   * Whether `slot`'s queue is held by a streaming cursor that cannot go on until its caller takes
+   * frames: a full result window of frames posted and not released. A request queued behind it
+   * would wait for that caller; a caller that waits for the request (a statement between frames
+   * of `for await (const frame of tx.cursor(...))`) never takes another frame. Inside a
+   * transaction the cursor's statement and the next one cannot overlap (one statement at a time,
+   * write/transaction.ts `statement`), and a row-locking cursor holds the writer turn, so the
+   * request is refused at once (#refuseBehindCursor) instead of waiting for the abandoned-stream
+   * sweep. A cursor whose rows fit in its window ends without its caller: requests behind it wait.
+   */
+  #holderWaitsForCaller(slot: SessionSlot): boolean {
+    const holder = slot.holder;
+    if (holder === null) return false;
+    if (this.#running.get(holder.seq)?.cancelled === true) return false;
+    const stream = this.#streams.get(holder.seq);
+    if (stream === undefined || stream.finished) return false;
+    let bytes = 0;
+    for (const frame of stream.posted) bytes += frame.bytes;
+    return bytes >= holder.windowBytes;
+  }
+
+  /** Answers a request that would wait for a cursor that waits for its caller. */
+  #refuseBehindCursor(seq: number): void {
+    this.post({
+      t: "error",
+      seq,
+      error: toWireError(new TypeError(CURSOR_HOLDS_SESSION_MESSAGE)),
+    });
+  }
+
+  /** `holdsSession` on a reply of `seq` (#holding). */
+  #holdsSession(seq: number): { readonly holdsSession?: true } {
+    return this.#holding.has(seq) ? { holdsSession: true } : {};
+  }
+
+  /**
+   * A ROLLBACK for `slot` arrived: the cursor holding its session inside the transaction is closed
+   * now (as `cancel { close: true }` does), so the ROLLBACK runs as soon as the cursor's statement
+   * has ended, not when its caller takes more frames. A cursor outside a transaction is not
+   * closed: ROLLBACK ends nothing of it.
+   */
+  #endHolderForRollback(slot: SessionSlot): void {
+    const holder = slot.holder;
+    if (holder !== null && this.#holding.has(holder.seq)) this.#cancel(holder.seq, true);
+  }
+
+  /** The holder of `session`'s queue now waits for its caller: refuse what queued behind it. */
+  #refuseQueuedBehindCursor(session: number): void {
+    const slot = this.#sessions.get(session);
+    if (slot === undefined || !this.#holderWaitsForCaller(slot)) return;
+    // A ROLLBACK waiting behind it ends it instead: nothing behind it is refused.
+    for (const queued of this.#queued.values())
+      if (queued.session === session && queued.rollback && !queued.cancelled && !queued.refused) {
+        this.#endHolderForRollback(slot);
+        if (!this.#holderWaitsForCaller(slot)) return;
+        break;
+      }
+    for (const [seq, queued] of this.#queued) {
+      if (queued.session !== session || queued.ending || queued.cancelled || queued.refused)
+        continue;
+      queued.refused = true;
+      this.#queued.delete(seq);
+      this.#refuseBehindCursor(seq);
+    }
+  }
+
+  /**
+   * Serves a read beside its session's queue; drain and close still wait for it. Requests queued
+   * after it wait for it when `ordered` (#request).
+   */
   #serveBeside(
     slot: SessionSlot,
     request: Request,
-    preplanned: PlannedStatement | null = null,
+    preplanned: PlannedStatement | null,
+    ordered: boolean,
   ): void {
     slot.pending++;
     slot.timer.start();
     const entry: { promise?: Promise<void> } = {};
     const done = (): void => {
-      if (entry.promise !== undefined) slot.bypassing.delete(entry.promise);
+      if (entry.promise !== undefined) {
+        slot.bypassing.delete(entry.promise);
+        slot.ordered.delete(entry.promise);
+      }
       this.#afterTask(slot);
       if (this.#state === "closed" && !slot.busy && slot.bypassing.size === 0)
         this.#closeSession(slot);
@@ -1235,6 +1732,7 @@ class Connection {
     const settled = result.then(done, done);
     entry.promise = settled;
     slot.bypassing.add(settled);
+    if (ordered) slot.ordered.add(settled);
   }
 
   #answerCancelledBeforeStart(request: Request, slot: SessionSlot, close: boolean): void {
@@ -1267,6 +1765,11 @@ class Connection {
     slot: SessionSlot | null,
     preplanned: PlannedStatement | null = null,
   ): void | Promise<void> {
+    // The owner hands over: only the statements of a transaction that is open still start.
+    if (this.#leaving && (slot?.engine?.transaction ?? "idle") === "idle") {
+      this.post({ t: "held", seq: request.seq });
+      return;
+    }
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request))
@@ -1335,7 +1838,7 @@ class Connection {
         t: "error",
         seq: request.seq,
         error: toWireError(
-          new SessionLostError("transaction", request.seq, control ? "none" : "unknown"),
+          new SessionLostError(lostWith(request), request.seq, control ? "none" : "unknown"),
         ),
       });
       return;
@@ -1348,7 +1851,13 @@ class Connection {
     if (planError !== null) {
       // Admitted: a statement that failed to lower takes the snapshot it would have taken in
       // PostgreSQL before failing; an unadmitted, expired or refused retry above took none.
-      if (lowering.text !== null) session?.statementFailed(lowering.text);
+      if (typeof lowering.text === "string") {
+        try {
+          session?.statementFailed(lowering.text);
+        } catch {
+          // Never drop the error reply or leave a transaction/write turn wedged on a failed rule check.
+        }
+      }
       session?.fail();
       this.#finishLedger(request, planned, before, session, null, true, planError);
       this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
@@ -1386,6 +1895,7 @@ class Connection {
         : plan(entry.text);
     }
     if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
+    if (typeof text !== "string") throw new ProtocolError("Statement text must be a string");
     return plan(text);
   }
 
@@ -1418,7 +1928,7 @@ class Connection {
         this.post({
           t: "error",
           seq,
-          error: toWireError(new SessionLostError("transaction", seq, "unknown")),
+          error: toWireError(new SessionLostError(lostWith(request), seq, "unknown")),
         });
         return;
       case "inFlight": {
@@ -1461,8 +1971,8 @@ class Connection {
     }
     const counts = outcome.counts;
     // Rows the caller asked for are not kept by the ledger: say so, never answer with none.
-    // Whether the statement returned rows is the outcome's own record, not the duplicate's plan:
-    // a column renamed since, or a prepared statement, may no longer plan (#93 round 9 review).
+    // Use the recorded outcome's `returning` flag rather than re-planning the duplicate, since a
+    // renamed column or dropped prepared statement may no longer plan.
     const wantedRows =
       (request.t === "statement" && request.result.wantRows && outcome.returning) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
@@ -1517,6 +2027,9 @@ class Connection {
       frameRows: result?.frameRows ?? null,
       ...(result?.recycle === true ? { outputBuffers: this.#returnPool() } : {}),
       ...(request.t === "statement" && request.queryOnly === true ? { queryOnly: true } : {}),
+      ...(result !== null && result.buffered !== true ? { pacedByCaller: true } : {}),
+      // Read when the run's statement ends: `cancel { close: true }` (#cancel) sets it first.
+      closedEarly: () => this.#running.get(request.seq)?.closeEarly === true,
     };
   }
 
@@ -1551,7 +2064,7 @@ class Connection {
     const server = this.#server;
     const engine = server.engine;
     // Synchronous point-read fast path: avoids per-request AbortController, Running record,
-    // #running Map churn, and timer checks when `runNow` completes inside this task (ruling R6).
+    // #running Map churn, and timer checks when `runNow` completes inside this task.
     let continuedFromNow: Run | null = null;
     if (
       request.t === "statement" &&
@@ -1574,7 +2087,7 @@ class Connection {
         this.post({
           t: "error",
           seq: request.seq,
-          error: toWireError(error),
+          error: toWireError(forRequest(error, "none")),
         });
         if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
         return;
@@ -1585,18 +2098,27 @@ class Connection {
         this.#prepare(request, session);
       } catch (error) {
         this.#finishLedger(request, planned, before, session, null, true, error);
-        this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+        this.post({
+          t: "error",
+          seq: request.seq,
+          error: toWireError(forRequest(error, "none")),
+        });
         if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
       }
       return;
     }
-    if (request.t === "subscribe") {
+    if (request.t === "subscribe" || request.t === "keyChangesOpen") {
       try {
         engine.ledger.settle(this.clientId, request.seq);
-        this.#subscribeLive(request);
+        if (request.t === "subscribe") this.#subscribeLive(request);
+        else this.#openKeyChanges(request);
       } catch (error) {
         this.#finishLedger(request, planned, before, session, null, true, error);
-        this.post({ t: "error", seq: request.seq, error: toWireError(error) });
+        this.post({
+          t: "error",
+          seq: request.seq,
+          error: toWireError(forRequest(error, "none")),
+        });
         if (isFatalWriteFailure(error)) this.#server.reportFatal(error);
       }
       return;
@@ -1672,20 +2194,25 @@ class Connection {
           case "commit":
             run = inSession().commit(context);
             break;
-          case "rollback":
-            inSession().rollback();
+          case "rollback": {
+            const target = inSession();
+            const rolled =
+              target.rollbackAsync !== undefined
+                ? target.rollbackAsync()
+                : (target.rollback(), Promise.resolve());
             run = {
               results: emptyStreamLike(),
-              done: Promise.resolve({
+              done: rolled.then(() => ({
                 command: "ROLLBACK",
                 rowCount: null,
                 counts: null,
                 lsn: null,
-              }),
+              })),
               reachedCommit: false,
               commits: false,
             };
             break;
+          }
           case "write":
             run = inSession().write(
               {
@@ -1694,6 +2221,7 @@ class Connection {
                 names: request.names,
                 columns: request.columns,
                 rowCount: request.rowCount,
+                ...(request.keys === undefined ? {} : { keys: request.keys }),
                 ignoreConflicts: request.ignoreConflicts,
                 ...(request.conflictWhere === undefined
                   ? {}
@@ -1795,39 +2323,50 @@ class Connection {
     const handle = runtime.subscribe(
       request.text,
       request.params,
-      (result) => {
+      (result, more) => {
+        const size = liveResultBytes(result.columns, result.frames);
         if (initial) {
           initial = false;
-          this.post({
-            t: "done",
-            seq: request.seq,
-            columns: result.columns,
-            frames: result.frames,
-            liveVersion: result.version,
-            liveReset: result.reset,
-            keyChanges: result.rekeys,
-            summary: {
-              command: "SELECT",
-              rowCount: result.frames.reduce((n, frame) => n + frame.rowCount, 0),
-              counts: null,
-              lsn: result.lsn,
-              replayed: false,
-              closedEarly: false,
-              transaction: "idle",
-              catalogVersion: this.#server.engine.catalogVersion,
+          this.post(
+            {
+              t: "done",
+              seq: request.seq,
+              columns: result.columns,
+              frames: result.frames,
+              liveVersion: result.version,
+              liveReset: result.reset,
+              liveSize: size,
+              keysThrough: result.keysThrough,
+              summary: {
+                command: "SELECT",
+                rowCount: result.frames.reduce((n, frame) => n + frame.rowCount, 0),
+                counts: null,
+                lsn: result.lsn,
+                replayed: false,
+                closedEarly: false,
+                transaction: "idle",
+                catalogVersion: this.#server.engine.catalogVersion,
+              },
             },
-          });
+            [...result.transfer],
+          );
         } else
-          this.post({
-            t: "live",
-            seq: request.seq,
-            version: result.version,
-            lsn: result.lsn,
-            reset: result.reset,
-            keyChanges: result.rekeys,
-            columns: result.columns,
-            frames: result.frames,
-          });
+          this.post(
+            {
+              t: "live",
+              seq: request.seq,
+              version: result.version,
+              ...(more ? { more } : {}),
+              size,
+              lsn: result.lsn,
+              reset: result.reset,
+              keysThrough: result.keysThrough,
+              ...(result.rekeys.length === 0 ? {} : { rekeys: result.rekeys }),
+              columns: result.columns,
+              frames: result.frames,
+            },
+            [...result.transfer],
+          );
       },
       (error, version) => {
         initial = false;
@@ -1840,6 +2379,8 @@ class Connection {
         this.#updateAlive();
         this.post({ t: "liveEnded", seq: request.seq, reason: "unacknowledged" });
       },
+      this,
+      () => this.#keyStream?.stream ?? null,
     );
     // A cache admission can retire this peer before its handle has reached the map.
     if (this.#state === "closed" || this.#server.steppingDown !== null) {
@@ -1847,6 +2388,52 @@ class Connection {
       return;
     }
     this.#live.set(request.seq, handle);
+    this.#watchIfNeeded();
+    this.#updateAlive();
+  }
+
+  #openKeyChanges(request: Extract<Request, { t: "keyChangesOpen" }>): void {
+    const runtime = this.#server.engine.live;
+    if (runtime === undefined) throw new TypeError("Native live runtime is unavailable");
+    this.#closeKeyChanges();
+    const { seq } = request;
+    const ended = () => {
+      if (this.#keyStream?.seq === seq) this.#closeKeyChanges();
+    };
+    const stream = runtime.openKeyStream(
+      {
+        opened: (through) => {
+          this.post({ t: "keyChangesOpened", seq, through });
+        },
+        send: ({ gap, runs, through }) => {
+          this.post({ t: "keyChanges", seq, through, gap, runs });
+        },
+        failed: (error) => {
+          ended();
+          this.post({ t: "error", seq, error: toWireError(forRequest(error, "none")) });
+        },
+        dropped: () => {
+          ended();
+          this.post({ t: "liveEnded", seq, reason: "unacknowledged" });
+        },
+      },
+      request.after ?? null,
+    );
+    // Its admission can retire this peer too, as that of a live query can.
+    if (this.#state === "closed" || this.#server.steppingDown !== null) {
+      stream.close();
+      return;
+    }
+    this.#keyStream = { seq, stream };
+    this.#watchIfNeeded();
+    this.#updateAlive();
+  }
+
+  #closeKeyChanges(): void {
+    const open = this.#keyStream;
+    if (open === null) return;
+    this.#keyStream = null;
+    open.stream.close();
     this.#watchIfNeeded();
     this.#updateAlive();
   }
@@ -1873,7 +2460,7 @@ class Connection {
       planned = session === null ? engine.plan(request.text) : session.plan(request.text);
     } catch (error) {
       // PostgreSQL's failed Parse takes the snapshot for what it analyses, and aborts the
-      // transaction (25P02); next/ keeps it open (divergence failed-prepare-keeps-transaction).
+      // transaction (25P02); Minnow keeps it open (divergence failed-prepare-keeps-transaction).
       session?.prepared(request.text, null);
       this.post({ t: "error", seq: request.seq, error: toWireError(error) });
       return;
@@ -1950,13 +2537,17 @@ class Connection {
     if (!request.result.wantRows) for (const frame of run.frames) frame.release();
     const transfer: ArrayBuffer[] = [];
     const payloads: FramePayload[] = [];
-    const posted: PostedFrame[] = [];
+    const posted = new Fifo<PostedFrame>();
     for (const frame of frames) {
       payloads.push(frame.payload);
-      posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
+      posted.push({
+        sequence: frame.payload.sequence,
+        bytes: frame.byteLength,
+        release: () => frame.release(),
+      });
       for (const b of frame.transfer) transfer.push(b);
     }
-    if (posted.length > 0)
+    if (posted.size > 0)
       this.#streams.set(request.seq, {
         results: noStream,
         session: request.session,
@@ -1978,6 +2569,7 @@ class Connection {
       frames: payloads,
       ...this.#frameReturns(request, frames),
       summary,
+      ...this.#holdsSession(request.seq),
     };
     this.post(message, transfer, recycle, !recycle && columns === null && summary.counts === null);
     this.#sweepIfNeeded();
@@ -1995,17 +2587,25 @@ class Connection {
     const engine = this.#server.engine;
     run.done.catch(() => undefined);
     const wantRows = "result" in request ? request.result.wantRows : false;
-    const columnsMeta = planned?.columns ?? run.columns ?? [];
+    // Read columns and catalogVersion lazily from `run` first: a query or autocommit write that
+    // re-lowered against a pinned snapshot or newer transaction catalog populates `run.columns`
+    // and `run.catalogVersion` with the actual execution schema (e.g. `SELECT *` / `RETURNING *`).
+    const activeColumns = () => run.columns ?? planned?.columns ?? [];
+    const activeCatalogVersion = () => run.catalogVersion ?? planned?.catalogVersion ?? -1;
     let columnsSent = false;
     const stream: Stream = {
       results: run.results,
       session: running.session,
-      posted: [],
+      posted: new Fifo(),
       finished: false,
       live: running.live,
       lastActivityMs: this.#server.now(),
     };
     this.#streams.set(request.seq, stream);
+    // A streaming cursor's frames return only as its caller reads them: once its window is full,
+    // what its execution holds waits for that caller, not for work running here
+    // (`ResultStream.pacedByCaller`, `MemoryGovernor.waitForCaller`).
+    if ("result" in request && request.result.buffered !== true) run.results.pacedByCaller?.();
     let pending: ResultFrame[] = [];
     let pendingBytes = 0;
     const buffered =
@@ -2014,6 +2614,11 @@ class Connection {
       request.result.frameRows === null &&
       request.result.recycle !== true;
     const halfWindow = "result" in request ? request.result.windowBytes >>> 1 : 0;
+    const postedBytes = () => {
+      let bytes = 0;
+      for (const frame of stream.posted) bytes += frame.bytes;
+      return bytes;
+    };
     const flush = () => {
       if (pending.length === 0) return;
       if (this.#state === "closed" || this.#drainingForRestore || running.closeEarly) {
@@ -2027,7 +2632,7 @@ class Connection {
       for (const frame of pending) for (const buffer of frame.transfer) transfer.push(buffer);
       const columns = columnsSent
         ? null
-        : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1, session);
+        : this.#columnsFor(request, activeColumns(), activeCatalogVersion(), session);
       columnsSent = true;
       const recycle = "result" in request && request.result.recycle === true;
       this.post(
@@ -2037,23 +2642,29 @@ class Connection {
           columns,
           frames: pending.map((frame) => frame.payload),
           ...this.#frameReturns(request, pending),
+          ...this.#holdsSession(request.seq),
         },
         transfer,
         recycle,
         !recycle && columns === null,
       );
       for (const frame of pending)
-        stream.posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
+        stream.posted.push({
+          sequence: frame.payload.sequence,
+          bytes: frame.byteLength,
+          release: () => frame.release(),
+        });
       stream.lastActivityMs = this.#server.now();
       pending = [];
       pendingBytes = 0;
       this.#sweepIfNeeded();
+      if (running.session !== null) this.#refuseQueuedBehindCursor(running.session);
     };
     try {
       for (;;) {
         let frame = run.results.poll();
         if (frame === undefined) {
-          if (pending.length > 0 && (!buffered || pendingBytes >= halfWindow)) {
+          if (pending.length > 0 && (!buffered || postedBytes() + pendingBytes >= halfWindow)) {
             flush();
             frame = await run.results.next();
           } else if (pending.length > 0) {
@@ -2122,16 +2733,16 @@ class Connection {
       if (running.closeEarly) {
         for (const frame of pending) frame.release();
         pending = [];
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         this.#streams.delete(request.seq);
         stream.finished = true;
         this.#finishLedger(request, planned, before, session, outcome, false, null, run);
         this.#terminalDone(
           request,
-          planned,
+          activeCatalogVersion(),
           [],
           columnsSent,
-          columnsMeta,
+          activeColumns(),
           outcome,
           session,
           true,
@@ -2139,16 +2750,16 @@ class Connection {
         );
         return;
       }
-      if (this.#drainingForRestore && !(run.reachedCommit && columnsMeta.length === 0))
+      if (this.#drainingForRestore && !(run.reachedCommit && activeColumns().length === 0))
         throw running.lost ?? new SessionLostError("result", request.seq);
       stream.finished = true;
       this.#finishLedger(request, planned, before, session, outcome, false, null, run);
       this.#terminalDone(
         request,
-        planned,
+        activeCatalogVersion(),
         pending,
         columnsSent,
-        columnsMeta,
+        activeColumns(),
         outcome,
         session,
         false,
@@ -2162,9 +2773,14 @@ class Connection {
       if (running.closeEarly) {
         // A cursor closed early: a normal end. The client discarded unread frames, so release all
         // posted frames immediately and remove the stream entry.
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         this.#streams.delete(request.seq);
         run.results.cancel();
+        // The session's next request starts once this one ends: only after its run has ended
+        // too. Inside a transaction its statement must have ended (write/transaction.ts
+        // `statement`: one at a time), or the next one fails with "The previous statement has
+        // not ended".
+        await run.done.catch(() => undefined);
         this.#finishLedger(request, planned, before, session, null, false, null, run);
         const outcome: RunOutcome = {
           command: planned?.lowered.command ?? "",
@@ -2174,10 +2790,10 @@ class Connection {
         };
         this.#terminalDone(
           request,
-          planned,
+          activeCatalogVersion(),
           [],
           columnsSent,
-          columnsMeta,
+          activeColumns(),
           outcome,
           session,
           true,
@@ -2201,20 +2817,37 @@ class Connection {
       // An error inside a transaction aborts it, also when its run had finished before its
       // result failed (its `done` resolved, so `#abortOnFailure` never saw an error).
       if (before !== "idle") session?.fail();
-      this.#finishLedger(request, planned, before, session, null, true, failure, run);
+      this.#finishLedger(
+        request,
+        planned,
+        before,
+        session,
+        null,
+        true,
+        failure,
+        run,
+        this.#state === "closed" && running.lost !== null,
+      );
       this.post({
         t: "error",
         seq: request.seq,
         error: toWireError(this.#mapError(failure, running)),
       });
-      if (stream.posted.length === 0) this.#streams.delete(request.seq);
+      if (running.cancelled) {
+        for (const frame of stream.posted.takeAll()) frame.release();
+      }
+      if (stream.posted.size === 0) {
+        this.#streams.delete(request.seq);
+        this.#sweepIfNeeded();
+        this.#watchIfNeeded();
+      }
       if (isFatalWriteFailure(failure)) this.#server.reportFatal(failure);
     }
   }
 
   #terminalDone(
     request: Request,
-    planned: PlannedStatement | null,
+    columnsCatalog: number,
     frames: ResultFrame[],
     columnsSent: boolean,
     columnsMeta: readonly WireColumnMeta[],
@@ -2231,28 +2864,32 @@ class Connection {
     const transfer: ArrayBuffer[] = [];
     for (const frame of frames) for (const buffer of frame.transfer) transfer.push(buffer);
     for (const frame of frames)
-      stream.posted.push({ sequence: frame.payload.sequence, release: () => frame.release() });
-    if (stream.posted.length === 0) this.#streams.delete(request.seq);
+      stream.posted.push({
+        sequence: frame.payload.sequence,
+        bytes: frame.byteLength,
+        release: () => frame.release(),
+      });
+    if (stream.posted.size === 0) this.#streams.delete(request.seq);
     // A finished stream with frames outstanding stays watched (live) or swept (not live).
     this.#sweepIfNeeded();
     this.#watchIfNeeded();
     const summary = this.#summary(outcome, session, closedEarly);
-    const plannedCatalog = planned?.catalogVersion ?? -1;
     const columns = columnsSent
       ? null
-      : this.#columnsFor(request, columnsMeta, plannedCatalog, session);
+      : this.#columnsFor(request, columnsMeta, columnsCatalog, session);
     const recycle = "result" in request && request.result.recycle === true;
     this.post(
       {
         t: "done",
         seq: request.seq,
         columns,
-        ...(plannedCatalog !== summary.catalogVersion
-          ? { columnsCatalogVersion: plannedCatalog }
+        ...(columnsCatalog !== summary.catalogVersion
+          ? { columnsCatalogVersion: columnsCatalog }
           : {}),
         frames: frames.map((frame) => frame.payload),
         ...this.#frameReturns(request, frames),
         summary,
+        ...this.#holdsSession(request.seq),
       },
       transfer,
       recycle,
@@ -2261,6 +2898,8 @@ class Connection {
   }
 
   #mapError(error: unknown, running: Running): unknown {
+    if (storageUnresponsive(error) !== null)
+      return forRequest(error, running.run?.reachedCommit === true ? "unknown" : "none");
     if (running.lost !== null) return running.lost;
     if (
       running.cancelled &&
@@ -2280,6 +2919,7 @@ class Connection {
     failed: boolean,
     error: unknown,
     run?: Run,
+    lost = false,
   ): void {
     const ledger = this.#server.engine.ledger;
     const after = session?.transaction ?? "idle";
@@ -2299,6 +2939,7 @@ class Connection {
       reachedCommit: run?.reachedCommit ?? false,
       commits: run?.commits ?? false,
       failed,
+      lost,
     });
     const now = this.#server.now();
     switch (action) {
@@ -2319,7 +2960,7 @@ class Connection {
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
           returning:
-            (planned?.kind === "modify" && planned.columns.length > 0) ||
+            (planned?.kind === "modify" && (run?.columns?.length ?? planned.columns.length) > 0) ||
             (request.t === "write" && (run?.columns?.length ?? 0) > 0),
           command: outcome?.command ?? planned?.lowered.command ?? request.t.toUpperCase(),
           ...(failed ? { code: errorCode(error) } : {}),
@@ -2335,6 +2976,11 @@ class Connection {
   // ---- signals ----
 
   #cancel(target: number, close: boolean): void {
+    if (this.#keyStream?.seq === target) {
+      this.#closeKeyChanges();
+      this.post({ t: "liveEnded", seq: target, reason: "unknown" });
+      return;
+    }
     const live = this.#live.get(target);
     if (live !== undefined) {
       live.close();
@@ -2346,8 +2992,9 @@ class Connection {
     }
     const queued = this.#queued.get(target);
     if (queued !== undefined) {
+      // A close never turns an earlier abort into a clean close: the abort's error stands.
+      if (!queued.cancelled) queued.close = close;
       queued.cancelled = true;
-      queued.close ||= close;
       return;
     }
     this.#releaseInspection(target);
@@ -2356,7 +3003,7 @@ class Connection {
       // Finished: closing it frees the frames the client will never take.
       const stream = this.#streams.get(target);
       if (stream?.finished === true) {
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         this.#streams.delete(target);
         this.#sweepIfNeeded();
         this.#watchIfNeeded();
@@ -2374,12 +3021,24 @@ class Connection {
     }
     // Past the commit boundary the target's own reply answers the cancel.
     if (running.run?.reachedCommit === true) return;
+    // An abort already sent stands: a later close never turns it into a clean close, though it
+    // still frees any frames the caller is discarding so `stream.posted` is not leaked.
+    if (close && running.cancelled) {
+      const stream = this.#streams.get(target);
+      if (stream !== undefined) {
+        for (const frame of stream.posted.takeAll()) frame.release();
+        if (stream.finished) this.#streams.delete(target);
+      }
+      this.#sweepIfNeeded();
+      this.#watchIfNeeded();
+      return;
+    }
     running.cancelled = true;
     if (close) {
       running.closeEarly = true;
       const stream = this.#streams.get(target);
       if (stream !== undefined) {
-        for (const frame of stream.posted.splice(0)) frame.release();
+        for (const frame of stream.posted.takeAll()) frame.release();
         stream.results.cancel(new CancelledError());
       }
       this.#sweepIfNeeded();
@@ -2404,10 +3063,16 @@ class Connection {
     const stream = this.#streams.get(target);
     if (stream === undefined) return;
     stream.lastActivityMs = this.#server.now();
-    while (stream.posted.length > 0 && (stream.posted[0]?.sequence ?? Infinity) <= through)
-      stream.posted.shift()?.release();
+    for (
+      let frame = stream.posted.peek();
+      frame !== undefined && frame.sequence <= through;
+      frame = stream.posted.peek()
+    ) {
+      stream.posted.take();
+      frame.release();
+    }
     if (stream.session !== null) this.#sessions.get(stream.session)?.timer.touch();
-    if (stream.finished && stream.posted.length === 0) {
+    if (stream.finished && stream.posted.size === 0) {
       this.#streams.delete(target);
       this.#watchIfNeeded();
     }
@@ -2436,16 +3101,21 @@ class Connection {
 
   // ---- liveness, heartbeats, abandoned streams ----
 
+  /** Commits are told to this client as they happen. */
+  get #watches(): boolean {
+    return this.#live.size > 0 || this.#keyStream !== null;
+  }
+
   /** Whether this client's liveness matters now: live requests, live frames, open transactions. */
   #livenessNeeded(): boolean {
-    if (this.#livenessHeld && this.#live.size > 0) return true;
+    if (this.#livenessHeld && this.#watches) return true;
     if (this.#livenessHeld && this.#snapshots?.active === true) return true;
     if (this.#inspectionReplies.size !== 0)
       for (const reply of this.#inspectionReplies.values()) if (reply.live) return true;
     for (const running of this.#running.values()) if (running.live) return true;
     // Frames posted to a live client hold the executor's charge: keep watching until released.
     for (const stream of this.#streams.values())
-      if (stream.live && stream.posted.length > 0) return true;
+      if (stream.live && stream.posted.size > 0) return true;
     // Only a client that declared its lock held is watched for its sessions: an undeclared lock is
     // not held, and its grant would end a healthy client.
     if (this.#livenessHeld)
@@ -2493,14 +3163,14 @@ class Connection {
   #updateAlive(): void {
     const interval = this.#server.options.aliveIntervalMs ?? ALIVE_INTERVAL_MS;
     if (
-      (this.#running.size > 0 || this.#live.size > 0) &&
+      (this.#running.size > 0 || this.#watches) &&
       this.#aliveTimer === null &&
       this.#state === "open"
     ) {
       this.#aliveTimer = setInterval(() => {
         this.post({ t: "alive" });
       }, interval);
-    } else if (this.#running.size === 0 && this.#live.size === 0 && this.#aliveTimer !== null) {
+    } else if (this.#running.size === 0 && !this.#watches && this.#aliveTimer !== null) {
       clearInterval(this.#aliveTimer);
       this.#aliveTimer = null;
     }
@@ -2510,7 +3180,7 @@ class Connection {
     if (this.#snapshots?.active === true && !this.#livenessHeld) return true;
     if (this.#streams.size > 0) {
       for (const stream of this.#streams.values()) {
-        if (!stream.live && stream.posted.length > 0) return true;
+        if (!stream.live && stream.posted.size > 0) return true;
       }
     }
     if (this.#inspectionReplies.size > 0) {
@@ -2552,9 +3222,8 @@ class Connection {
     for (const [seq, reply] of this.#inspectionReplies)
       if (!reply.live && now - reply.postedAt >= limit) this.#releaseInspection(seq);
     for (const [seq, stream] of this.#streams) {
-      if (stream.live || stream.posted.length === 0 || now - stream.lastActivityMs < limit)
-        continue;
-      for (const frame of stream.posted.splice(0)) frame.release();
+      if (stream.live || stream.posted.size === 0 || now - stream.lastActivityMs < limit) continue;
+      for (const frame of stream.posted.takeAll()) frame.release();
       const running = this.#running.get(seq);
       // "Nothing took effect" only for a run stopped here before its commit point; a statement
       // that finished or committed may have changed data (an autocommit write's RETURNING).
@@ -2573,6 +3242,34 @@ class Connection {
     }
   }
 
+  // ---- handing over ----
+
+  /** Starts nothing new from now on (`OwnerServer.handOver`). */
+  hold(): void {
+    this.#leaving = true;
+  }
+
+  /** Whether a handover that began at `since` still waits for something of this connection. */
+  occupied(since: number): boolean {
+    const elapsed = performance.now() - since;
+    const running = elapsed < handoverTiming.runningMs;
+    const callerMayAsk = (idleMs: number) =>
+      running && Math.min(elapsed, idleMs) < handoverTiming.idleMs;
+    for (const [seq, request] of this.#running) {
+      if (request.run?.reachedCommit === true) return true;
+      const stream = request.cursor === true ? this.#streams.get(seq) : undefined;
+      const unread = stream !== undefined && stream.posted.size > 0;
+      if (unread ? callerMayAsk(this.#server.now() - stream.lastActivityMs) : running) return true;
+    }
+    for (const slot of this.#sessions.values())
+      if (
+        (slot.engine?.transaction ?? "idle") !== "idle" &&
+        callerMayAsk(performance.now() - slot.askedAt)
+      )
+        return true;
+    return running && this.#snapshots?.active === true;
+  }
+
   // ---- ending ----
 
   end(
@@ -2580,9 +3277,13 @@ class Connection {
     keepPort = false,
   ): void {
     if (this.#state === "closed") return;
+    const silent = this.#server.silentStorage;
+    if (silent !== null && keepPort) this.#answerAll(silent);
+    else if (this.#server.successor !== null) this.#answerCutTransactions();
     this.#state = "closed";
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
+    this.#closeKeyChanges();
     if (this.#snapshots !== undefined) {
       const snapshots = this.#snapshots;
       this.#snapshots = undefined;
@@ -2605,7 +3306,7 @@ class Connection {
       this.#abortRunning(running, running.lost);
     }
     for (const [seq, stream] of this.#streams) {
-      for (const frame of stream.posted.splice(0)) frame.release();
+      for (const frame of stream.posted.takeAll()) frame.release();
       const running = this.#running.get(seq);
       if (running?.run?.reachedCommit !== true)
         stream.results.cancel(
@@ -2622,6 +3323,7 @@ class Connection {
       this.#endGeneration(slot);
       if (!slot.busy && slot.bypassing.size === 0) this.#closeSession(slot);
     }
+    clearTimeout(this.#greeting);
     if (this.#aliveTimer !== null) clearInterval(this.#aliveTimer);
     if (this.#sweepTimer !== null) clearInterval(this.#sweepTimer);
     this.#aliveTimer = null;
@@ -2635,6 +3337,36 @@ class Connection {
     if (!keepPort) this.#port.close?.();
   }
 
+  /** Answers what still runs or waits its turn, as `end` leaves it: past the commit point or not. */
+  #answerAll(silent: StorageUnresponsiveError): void {
+    const answer = (seq: number, effect: "none" | "unknown") => {
+      this.post({ t: "error", seq, error: toWireError(forRequest(silent, effect)) });
+    };
+    for (const [seq, running] of this.#running)
+      answer(seq, running.run?.reachedCommit === true ? "unknown" : "none");
+    for (const [seq, queued] of this.#queued)
+      if (!queued.refused && !this.#running.has(seq))
+        answer(seq, queued.retry || queued.repeats ? "unknown" : "none");
+  }
+
+  /**
+   * A handover cuts transactions short (`occupied`): their statements that run or wait are answered
+   * here, where it is known that none commits. The next owner could only say that it does not know.
+   */
+  #answerCutTransactions(): void {
+    const answer = (seq: number, session: number | null) => {
+      const engine = session === null ? null : this.#sessions.get(session)?.engine;
+      if ((engine?.transaction ?? "idle") === "idle") return;
+      const error = toWireError(new SessionLostError("transaction", seq, "none"));
+      this.post({ t: "error", seq, error });
+    };
+    for (const [seq, running] of this.#running)
+      if (running.run?.reachedCommit !== true) answer(seq, running.session);
+    for (const [seq, queued] of this.#queued)
+      if (!queued.refused && !queued.retry && !queued.repeats && !this.#running.has(seq))
+        answer(seq, queued.session);
+  }
+
   /** A closed connection has drained only after its tasks AND their session cleanup finished. */
   drained(): Promise<void> {
     this.#drainWait ??= new Promise((resolve) => {
@@ -2642,6 +3374,11 @@ class Connection {
     });
     this.#checkDrained();
     return this.#drainWait;
+  }
+
+  /** Welcomed, and not ended. */
+  get isOpen(): boolean {
+    return this.#state === "open";
   }
 
   get isDrained(): boolean {
@@ -2660,9 +3397,35 @@ class Connection {
     this.#onDrained = null;
   }
 
+  stepDown(reason: StepDown["reason"]): void {
+    this.post(this.#stepDownMessage(reason));
+    this.end("stepDown");
+  }
+
+  #stepDownMessage(reason: StepDown["reason"]): StepDown {
+    const { successor } = this.#server;
+    return {
+      t: "stepDown",
+      reason,
+      through: this.#through,
+      ...(reason === "superseded" && successor !== null ? { successor } : {}),
+    };
+  }
+
   /** The port was retained through release: report uncertainty before asking the client to leave. */
   finishStepDown(reason: StepDown["reason"], error?: unknown): void {
-    if (error !== undefined) {
+    const lost = quotaRefusal(error);
+    if (lost !== null)
+      this.#port.postMessage(
+        {
+          t: "diagnostic",
+          kind: "maintenance",
+          context: COMMITS_LOST_CONTEXT,
+          error: toWireError(lost),
+        } satisfies OwnerMessage,
+        [],
+      );
+    else if (error !== undefined) {
       this.#port.postMessage(
         {
           t: "diagnostic",
@@ -2673,7 +3436,7 @@ class Connection {
         [],
       );
     }
-    this.#port.postMessage({ t: "stepDown", reason } satisfies OwnerMessage, []);
+    this.#port.postMessage(this.#stepDownMessage(reason), []);
     this.#port.close?.();
   }
 

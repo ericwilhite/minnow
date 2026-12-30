@@ -13,7 +13,7 @@ import {
   METADATA_WORKSPACE_BYTES,
 } from "../storage/metadata-journal.js";
 
-import { ScriptedMetadataPages as Pages } from "./metadata-test-support.js";
+import { ScriptedMetadataPages as Pages } from "../storage/metadata-test-support.js";
 
 const reach = createReach("metadata journal", METADATA_JOURNAL_REACH);
 for (const seed of seedsFor("metadata-journal", [1531, 1532, 1533, 1534]))

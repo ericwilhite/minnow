@@ -7,11 +7,9 @@
 import { IDBFactory } from "fake-indexeddb";
 import { expect } from "vitest";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
-import { createLowerer } from "../lower/create.js";
-import { Governor } from "../memory/governor.js";
+import type { Governor } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { OwnerServer } from "../owner/server.js";
+import { openOwner as openNativeOwner } from "../owner/native-boot.js";
 import type { StorageBackend, StoreSession } from "../storage/contract.js";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
@@ -51,15 +49,24 @@ export async function archive(row: number): Promise<Uint8Array> {
 
 export function backendFor(store: StoreKind): StorageBackend {
   const locks = new SimLocks();
-  if (store === "IndexedDB") {
-    const factory = new IDBFactory();
-    return createIndexedDbBackend({
-      name: "target",
-      locks,
-      database: () => openIndexedDb(factory, "target"),
-    });
-  }
-  return createOpfsBackend({ name: "target", locks, directory: new MemoryOpfs().root });
+  const real =
+    store === "IndexedDB"
+      ? (() => {
+          const factory = new IDBFactory();
+          return createIndexedDbBackend({
+            name: "target",
+            locks,
+            database: () => openIndexedDb(factory, "target"),
+          });
+        })()
+      : createOpfsBackend({ name: "target", locks, directory: new MemoryOpfs().root });
+  const backend: StorageBackend = {
+    fence: real.fence,
+    acquire: (options) => real.acquire(options),
+    open: (lease) => real.open(lease),
+    scratch: (lease) => real.scratch(lease),
+  };
+  return backend;
 }
 
 export interface OpenOwner {
@@ -69,43 +76,25 @@ export interface OpenOwner {
 }
 
 /** A native owner of `backend` under a `capMiB` cap, reached over the owner protocol. */
-export async function openOwner(
-  backend: StorageBackend,
-  capMiB: number,
-  now = Date.now,
-): Promise<OpenOwner> {
-  const g = new Governor(capMiB * MIB);
-  const lease = await backend.acquire();
-  const engine = await openNativeOwnerEngine({
-    backend,
-    lease,
-    governor: g,
-    planner: createLowerer(),
-  });
-  const server = new OwnerServer(engine, {
-    ownerId: "import-outcomes",
-    epoch: lease.epoch,
-    build: "test",
-    abandonedStreamMs: 150_000,
-    now,
-  });
+export async function openOwner(backend: StorageBackend, capMiB: number): Promise<OpenOwner> {
+  const owner = await openNativeOwner({ backend, memoryLimitBytes: capMiB * MIB });
+  owner.onReopenDue(() => undefined);
   const pair = new MessageChannel();
   const client = new ProtocolClient();
-  server.accept(pair.port1);
+  owner.accept(pair.port1);
   await client.connect(pair.port2);
   return {
-    g,
+    g: owner.governor,
     client,
     close: async () => {
       client.close();
-      const end = server.quiesce("closing");
-      await end.drained;
-      end.finish();
-      pair.port1.close();
-      pair.port2.close();
-      await engine.close();
-      await lease.release();
-      expect(g.usedBytes).toBe(0);
+      try {
+        await owner.close();
+      } finally {
+        pair.port1.close();
+        pair.port2.close();
+      }
+      expect(owner.governor.usedBytes).toBe(0);
     },
   };
 }
@@ -133,25 +122,30 @@ export async function freshRows(backend: StorageBackend, capMiB: number): Promis
 
 /**
  * Every session `backend` opens from now on answers `key` with what `override` returns for it
- * (undefined: the session's own member).
+ * (undefined: the session's own member). Intercepts both `backend.open` and the accounting opener.
  */
 export function wrapSessions(
   backend: StorageBackend,
   override: (session: StoreSession, key: PropertyKey) => unknown,
 ): void {
-  const realOpen = backend.open.bind(backend);
-  backend.open = async (lease: Parameters<StorageBackend["open"]>[0]) => {
-    const session = await realOpen(lease);
-    return new Proxy(session, {
+  const wrap = (session: StoreSession): StoreSession =>
+    new Proxy(session, {
       get(target, key) {
+        const base: unknown = Reflect.get(target, key, target);
+        if (typeof base === "function") {
+          return (...args: unknown[]) => {
+            const replaced = override(target, key);
+            if (typeof replaced === "function")
+              return (replaced as (...a: unknown[]) => unknown).apply(target, args);
+            return (base as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        }
         const replaced = override(target, key);
-        const value: unknown = replaced ?? Reflect.get(target, key, target);
-        return typeof value === "function" && replaced === undefined
-          ? (value as (...a: unknown[]) => unknown).bind(target)
-          : value;
+        return replaced ?? base;
       },
     });
-  };
+  const realOpen = backend.open.bind(backend);
+  backend.open = async (lease) => wrap(await realOpen(lease));
 }
 
 /** An import's answer: "ok", or what it rejected with. */

@@ -1,6 +1,6 @@
-/** Client-only native connector glue. Backend/worker/broker selection stays with the caller;
- * the public export map and defaults are a separate cutover step. */
-import { ProtocolClient, type ProtocolClientOptions } from "./client.js";
+/** Client connector wiring `MinnowDatabaseClient` to a custom owner transport and broker. */
+import { reportListenerError } from "../report-error.js";
+import { ProtocolClient, nextTask, type ProtocolClientOptions } from "./client.js";
 import {
   OwnerConnector,
   relayPageLifecycle,
@@ -10,8 +10,42 @@ import {
 import { MinnowDatabaseClient, type ClientLifecycle } from "./database-client.js";
 import { ClientClosedError, OwnerUnreachableError } from "./errors.js";
 import type { ClientStatus } from "./api.js";
-export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, "client"> {
-  readonly protocolOptions?: ProtocolClientOptions;
+import { sharedWorkerHarmful } from "./election.js";
+import { PageReloads, type SupersededPage } from "./superseded-page.js";
+
+export interface ClientConnectionOptions extends Omit<
+  ConnectorOptions,
+  "client" | "onSuperseded" | "reloads"
+> {
+  /**
+   * The version of your app: a whole number that every deploy raises (a build number, or the time
+   * of the build). Without it, 0.
+   */
+  readonly appVersion?: number;
+  /**
+   * The oldest `appVersion` whose tabs may use the database beside this one. Raise it with a change
+   * that older code cannot work with, such as a renamed column: a tab below it is superseded
+   * before this one connects (`whenSuperseded`).
+   */
+  readonly minAppVersion?: number;
+  /**
+   * What to do once a newer build of the app has the database and this one cannot use it any more.
+   * `"reload"` (default) reloads the page once its address answers, never in a loop: at most four
+   * times in the first minute, then at most once a minute, and ever less often if it gets the old
+   * build each time.
+   * `"prompt"` leaves that to you. Outside a page (a worker) nothing reloads.
+   */
+  readonly whenSuperseded?: "reload" | "prompt";
+  /**
+   * Called when that happens, and again whenever `reloading` changes. `reloading` says whether the
+   * page reloads by itself; if not, ask the user to reload: every call fails with
+   * `SupersededError` until then.
+   */
+  readonly onSuperseded?: (event: { readonly reloading: boolean }) => void;
+  readonly protocolOptions?: Omit<
+    ProtocolClientOptions,
+    "protocol" | "minProtocol" | "capabilities" | "engine" | "appVersion" | "minAppVersion"
+  >;
   readonly onOwnerError?: ProtocolClient["onOwnerError"];
   /** Called whenever the derived `ClientStatus` transitions to a different value. */
   readonly onStatusChange?: (status: ClientStatus) => void;
@@ -19,31 +53,39 @@ export interface NativeClientConnectionOptions extends Omit<ConnectorOptions, "c
   readonly lifecycleTarget?: Parameters<typeof relayPageLifecycle>[1] | null;
 }
 
-const clientStatusSubscribers = new WeakMap<
-  MinnowDatabaseClient,
-  (listener: (status: ClientStatus) => void) => () => void
->();
-
 /**
- * Subscribes to derived `ClientStatus` transitions on a client created by `connectNativeClient`.
- * Listeners are deduped (only called when the status changes) and errors thrown by one listener
- * are isolated from the connector and other listeners.
+ * Connects a page to a database through your own `startOwner` and broker. For an owner in a Web
+ * Worker, use `connectWorkerClient`.
  */
-export function subscribeClientStatus(
-  client: MinnowDatabaseClient,
-  listener: (status: ClientStatus) => void,
-): () => void {
-  const subscribe = clientStatusSubscribers.get(client);
-  if (subscribe === undefined) throw new TypeError("Client was not created by connectNativeClient");
-  return subscribe(listener);
-}
-
-/** A single existing protocol/election state machine; never a second dispatcher or executor. */
-export function connectNativeClient(options: NativeClientConnectionOptions): MinnowDatabaseClient {
-  const { protocolOptions, onOwnerError, onStatusChange, lifecycleTarget, ...input } = options;
+export function connectClient(options: ClientConnectionOptions): MinnowDatabaseClient {
+  const {
+    protocolOptions,
+    onOwnerError,
+    onStatusChange,
+    lifecycleTarget,
+    appVersion,
+    minAppVersion,
+    whenSuperseded = "reload",
+    onSuperseded,
+    ...input
+  } = options;
+  const target =
+    lifecycleTarget === undefined
+      ? typeof window === "undefined"
+        ? null
+        : window
+      : lifecycleTarget;
+  const page: SupersededPage | null = target;
   const settings = input.settings === undefined ? undefined : structuredClone(input.settings);
+  // The owner checks its settings; the page takes a usable limit from them.
+  const limit = settings?.memoryLimitBytes;
   const protocol = new ProtocolClient({
+    ...(Number.isSafeInteger(limit) && (limit as number) > 0
+      ? { liveMemoryBytes: limit as number }
+      : {}),
     ...protocolOptions,
+    ...(appVersion === undefined ? {} : { appVersion }),
+    ...(minAppVersion === undefined ? {} : { minAppVersion }),
     ...(input.build === undefined ? {} : { build: input.build }),
   });
   if (onOwnerError !== undefined) protocol.onOwnerError = onOwnerError;
@@ -59,7 +101,7 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
   const startOwner: ConnectorOptions["startOwner"] =
     originalStart === null
       ? null
-      : (init) => {
+      : (init, fileHangs) => {
           if (isClosed()) throw new ClientClosedError();
           let resolve: () => void = () => undefined,
             reject: (reason: unknown) => void = () => undefined;
@@ -78,7 +120,7 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
           );
           let handle: OwnerHandle;
           try {
-            handle = originalStart(init);
+            handle = originalStart(init, fileHangs);
           } catch (error) {
             resolve();
             throw error;
@@ -108,27 +150,53 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
           }
           return handle;
         };
+  const tellSuperseded = (reloading: boolean): void => {
+    if (!reloading) protocol.endLives();
+    try {
+      onSuperseded?.({ reloading });
+    } catch (error) {
+      reportListenerError(error);
+    }
+  };
+  let reloading = false;
+  const reloads =
+    page === null || whenSuperseded !== "reload"
+      ? null
+      : new PageReloads({
+          page,
+          database: input.database,
+          locks: input.locks,
+          client: protocol,
+          released: () => connector.released,
+          tell: tellSuperseded,
+        });
   let connector: OwnerConnector;
   try {
     connector = new OwnerConnector({
       ...input,
       ...(settings === undefined ? {} : { settings }),
+      openBroker: sharedWorkerHarmful() ? null : input.openBroker,
       client: protocol,
       startOwner,
+      reloads: (error) => {
+        reloading = reloads?.supersede(error) === true;
+        return reloading;
+      },
+      onSuperseded: () => {
+        tellSuperseded(reloading);
+      },
     });
   } catch (error) {
     protocol.close();
     throw error;
   }
   let unlisten: () => void = () => undefined;
-  const target =
-    lifecycleTarget === undefined
-      ? typeof window === "undefined"
-        ? null
-        : window
-      : lifecycleTarget;
   try {
-    if (target !== null) unlisten = relayPageLifecycle(connector, target);
+    if (target !== null)
+      unlisten = relayPageLifecycle((event) => {
+        connector.lifecycle(event);
+        reloads?.lifecycle(event);
+      }, target);
   } catch (error) {
     connector.close();
     throw error;
@@ -147,11 +215,12 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
     const next = status();
     if (next === lastStatus) return;
     lastStatus = next;
+    reloads?.connected(next === "ready");
     for (const listener of [...statusListeners]) {
       try {
         listener(next);
-      } catch {
-        // Isolate subscriber errors so one bad listener cannot break the client or other listeners.
+      } catch (error) {
+        reportListenerError(error);
       }
     }
   };
@@ -167,7 +236,10 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
   const ready = async () => {
     if (isClosed()) throw new ClientClosedError();
     const initialSuperseded = supersededError();
-    if (initialSuperseded !== null) throw initialSuperseded;
+    if (initialSuperseded !== null) {
+      await nextTask();
+      throw initialSuperseded;
+    }
     if (connector.status !== "connected") await connector.start();
     if (isClosed()) throw new ClientClosedError();
     const afterSuperseded = supersededError();
@@ -186,15 +258,16 @@ export function connectNativeClient(options: NativeClientConnectionOptions): Min
       notifyStatus();
       unsubState();
       unlisten();
+      reloads?.close();
       connector.close();
       statusListeners.clear();
       // No later owner start is allowed. Pending construction reserved its token before
       // calling out, so even reentrant close cannot miss a late returned native handle.
       while (lifetimes.size) await Promise.allSettled([...lifetimes]);
       if (failure) throw failure.reason;
+      const lost = await connector.released;
+      if (lost !== null) throw lost;
     },
   };
-  const client = new MinnowDatabaseClient(protocol, lifecycle);
-  clientStatusSubscribers.set(client, subscribeStatus);
-  return client;
+  return new MinnowDatabaseClient(protocol, lifecycle);
 }

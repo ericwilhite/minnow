@@ -1,4 +1,4 @@
-/** Review 7 of #11 (GOVERNOR-WAIT-POLICY): deterministic regressions for the governor's wait
+/** GOVERNOR-WAIT-POLICY: deterministic regressions for the governor's wait
  * policy. The generated schedules are in holder-priority.test.ts. */
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -192,7 +192,7 @@ it("serves an admission within the usable cap once the holder chain ahead of it 
   expect(governor.usedBytes).toBe(0);
 });
 
-// Merge of #31 (preparation credit) with holder priority, lifetime registration and the stall
+// Preparation credit interactions with holder priority, lifetime registration and the stall
 // guard (GOVERNOR-WAIT-POLICY).
 describe("preparation credit interactions", () => {
   it("never reports an admission as possible at once past queued holder growth", async () => {
@@ -218,7 +218,7 @@ describe("preparation credit interactions", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  it("refuses #11's mutators inside a growth observer", async () => {
+  it("refuses governor mutators inside a growth observer", async () => {
     const governor = new Governor(8 << 20);
     const grant = await governor.admit({ label: "observed", minimumBytes: 0, spillable: true });
     const seen: unknown[] = [];
@@ -243,7 +243,7 @@ describe("preparation credit interactions", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  it("refuses cache charges and other cache mutators inside a growth observer (review 11)", async () => {
+  it("refuses cache charges and other cache mutators inside a growth observer", async () => {
     const governor = new Governor(32 << 20);
     const cache = governor.registerCache({ evictableBytes: 0, evict: () => 0 });
     expect(cache.charge(1024)).toBe(true);
@@ -315,7 +315,7 @@ describe("preparation credit interactions", () => {
   });
 });
 
-// Review 10 P3: unrelated grant activity cannot mask a stalled waiter indefinitely. Two holders'
+// Unrelated grant activity cannot mask a stalled waiter indefinitely. Two holders'
 // growth waits on credit the other holds while an unrelated grant allocates and frees one byte a
 // second (progress for the no-progress rule): the hard deadline reports the waiter, naming the rule.
 it("reports a waiter past its hard deadline despite unrelated activity", async () => {

@@ -48,7 +48,7 @@ interface OpenDuckdbInstance {
   closed: boolean;
 }
 
-export function duckdbFileName(record: Pick<DatasetRecord, "id">): string {
+function duckdbFileName(record: Pick<DatasetRecord, "id">): string {
   return `mdb-dataset-${record.id}.duckdb`;
 }
 
@@ -248,10 +248,7 @@ async function closeDuckdbInstance(instance: OpenDuckdbInstance): Promise<void> 
   }
 }
 
-export function arrowTableToRows(
-  arrow: typeof Arrow,
-  table: Arrow.Table,
-): Array<Record<string, unknown>> {
+function arrowTableToRows(arrow: typeof Arrow, table: Arrow.Table): Array<Record<string, unknown>> {
   const fields = table.schema.fields;
   const columnCount = fields.length;
   const names = fields.map((field) => field.name);

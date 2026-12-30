@@ -25,3 +25,29 @@ export interface ExecutorCosts {
   /** Bytes per second of the spill path, write plus read back. */
   readonly spillBytesPerSecond: number;
 }
+
+/** A lookup of this many keys or fewer is always tried. */
+export const FEW_LOOKUP_KEYS = 16;
+/** Rows a lookup finds before its execution and keeps for it: fewer than a batch (16 KiB). */
+export const LOOKUP_BATCH_ROWS = 2047;
+
+/**
+ * Where a lookup of several keys (`IN (…)`, `= ANY(…)`) costs what a scan of the table does. The
+ * planner decides by it when it knows the keys, and the executor when it has them.
+ *
+ * Measured on stored tables of 100,000 and 400,000 rows: a key that finds one row takes about 3 µs,
+ * and each further row 2 µs, while a scan that tests one column takes 0.025 µs a row. Past a batch
+ * of rows the keys are looked up again to read them, which costs about as much as the rows.
+ */
+export function lookupLimits(tableRows: number): {
+  readonly keys: number;
+  /** Rows the keys may find. They are counted while the keys are looked up, before one is read. */
+  readonly rows: number;
+} {
+  const within = (few: number, batched: number) =>
+    Math.floor(Math.min(tableRows / few, Math.max(LOOKUP_BATCH_ROWS, tableRows / batched)));
+  return {
+    keys: Math.max(FEW_LOOKUP_KEYS, within(150, 1800)),
+    rows: Math.max(256, within(100, 200)),
+  };
+}

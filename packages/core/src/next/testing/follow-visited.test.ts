@@ -85,6 +85,24 @@ for (const seed of seedsFor("next-follow-visited-bitmap", [0xb685, 0xb686]))
                   captureChildren: async () => {
                     throw new Error("No child capture in ledger bookkeeping proof");
                   },
+                  parentKeyHolder: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
+                  sameParentKeyLeft: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
+                  hadInBoth: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
+                  parentKeyChanged: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
+                  missingParentRefusal: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
+                  takenKeyRefusal: async () => {
+                    throw new Error("No parent key read in ledger bookkeeping proof");
+                  },
                 },
                 commands: {
                   active: () => true,

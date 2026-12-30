@@ -1,28 +1,21 @@
 /**
- * Replayable interaction-plan simulator over the in-process stores.
+ * Replayable interaction-plan simulator over the 1.0 in-process stores.
  *
  * Generates a plan from a seed (or replays a JSON plan), runs it through real SQL over the
- * chosen block store, and prints the counters a run produced. A failure prints the interaction,
- * the property, the recent SQL, and the exact command to replay it.
+ * chosen storage backend (`memory`, `indexeddb`, or `opfs`), and prints the counters a run
+ * produced. A failure prints the interaction, the property, the recent SQL, and the exact
+ * command to replay it.
  */
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { IDBFactory } from "fake-indexeddb";
-import "./lib/forced-packing.mts";
 import {
-  IndexedDbBlockStore,
-  MemoryBlockStore,
-  OpfsBlockStore,
-} from "../packages/core/src/storage/index.js";
-import {
-  createDatabaseDriver,
   generateInteractionPlan,
   parseInteractionPlan,
   runInteractionPlan,
-  type DriverStoreSource,
   type InteractionPlan,
 } from "../packages/core/src/testing/interaction-simulator.js";
-import { MemoryOpfs } from "../packages/core/src/testing/opfs-shim.js";
+import { createNextInteractionDriver } from "../packages/core/src/testing/next-driver.js";
+import type { StoreKind } from "../packages/core/src/testing/differential-harness.js";
 
 const values = new Map<string, string>();
 const known = new Set([
@@ -76,9 +69,10 @@ const burstCommits = values.has("--burst-commits")
 if (planFile !== undefined && generationFlags.length > 0) {
   failUsage(`--plan cannot be combined with ${generationFlags.join(", ")}`);
 }
-const storeName = values.get("--store") ?? "memory";
-if (!["memory", "indexeddb", "opfs"].includes(storeName))
+const rawStore = values.get("--store") ?? "memory";
+if (rawStore !== "memory" && rawStore !== "indexeddb" && rawStore !== "opfs")
   failUsage("--store must be memory, indexeddb, or opfs");
+const storeName: StoreKind = rawStore;
 
 const plan = await loadPlan(planFile);
 const writePlan = values.get("--write-plan");
@@ -87,40 +81,18 @@ if (writePlan !== undefined) {
 }
 const replay =
   planFile === undefined
-    ? `npm run simulate:interactions -- --seed ${String(plan.seed)} --length ${String(numericOption("--length", 300, 1, 100_000))} ` +
+    ? `pnpm run simulate:interactions -- --seed ${String(plan.seed)} --length ${String(numericOption("--length", 300, 1, 100_000))} ` +
       `--connections ${String(plan.connections)} --tables ${String(numericOption("--tables", 3, 1, 8))} ` +
       `--key-space ${String(numericOption("--key-space", 24, 2, 10_000))}` +
       `${rekeying ? " --rekeying true" : ""}${constraints ? " --constraints true" : ""}` +
       `${schemaChanges === false ? "" : ` --schema-changes ${String(schemaChanges)}`}${fullText ? " --full-text true" : ""}` +
       `${burstCommits === undefined ? "" : ` --burst-commits ${String(burstCommits)}`} --store ${storeName}`
-    : `npm run simulate:interactions -- --plan ${JSON.stringify(planFile)} --store ${storeName}`;
+    : `pnpm run simulate:interactions -- --plan ${JSON.stringify(planFile)} --store ${storeName}`;
 
-// Memory has no durable identity to share, so its connections share one instance. IndexedDB and
-// OPFS open a separate adapter per connection over one database, as separate tabs do, and as
-// the Vitest suite does: a cross-tab cache or a recovery path that another tab's records
-// confuse only shows that way.
-const memory = storeName === "memory" ? new MemoryBlockStore() : undefined;
-const indexedDB = new IDBFactory();
-const opfsRoot = new MemoryOpfs().root;
-const source: DriverStoreSource =
-  memory ??
-  (storeName === "indexeddb"
-    ? () => IndexedDbBlockStore.open({ name: "simulate-interactions", indexedDB })
-    : () => OpfsBlockStore.open({ name: "simulate-interactions", root: opfsRoot }));
+const driver = await createNextInteractionDriver(storeName);
 try {
   const started = performance.now();
-  const result = await runInteractionPlan(
-    plan,
-    createDatabaseDriver(source, {
-      // A low full-text threshold lets MATCH build the index the append-only tables can hold.
-      databaseOptions: {
-        rowsPerBlock: 8,
-        ...(plan.interactions.some((interaction) => interaction.kind === "match")
-          ? { ftsAutoIndexRows: 8 }
-          : {}),
-      },
-    }),
-  );
+  const result = await runInteractionPlan(plan, driver);
   const elapsed = ((performance.now() - started) / 1_000).toFixed(2);
   console.log(
     `ok interaction simulator seed ${String(result.seed)} over ${storeName} (${elapsed}s)`,
@@ -143,7 +115,7 @@ try {
   console.error(`replay: ${replay}`);
   process.exitCode = 1;
 } finally {
-  memory?.close();
+  await driver.close();
 }
 
 async function loadPlan(file: string | undefined): Promise<InteractionPlan> {
@@ -157,6 +129,7 @@ async function loadPlan(file: string | undefined): Promise<InteractionPlan> {
     constraints,
     schemaChanges,
     fullText,
+    dropColumnTakesOwnObjects: true,
     ...(burstCommits === undefined ? {} : { burstCommits }),
   });
 }
@@ -184,7 +157,7 @@ function failUsage(message: string): never {
 }
 
 function printHelp(): void {
-  console.log(`Usage: npm run simulate:interactions -- [options]
+  console.log(`Usage: pnpm run simulate:interactions -- [options]
 
 Generate and run:
   --seed NUMBER          Plan seed (default: 24301)

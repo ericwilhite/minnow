@@ -78,6 +78,9 @@ function adoptStyles(root: ShadowRoot): () => void {
   };
 }
 
+/** Active panel teardown per shadow root so mounting twice into the same host never stacks panels. */
+const activeMounts = new WeakMap<ShadowRoot, () => void>();
+
 /**
  * Builds the devtools inside a shadow root. Both entry points — the custom element and
  * `mountMinnowDevtools` — land here, so there is one implementation of the panel and one place
@@ -88,6 +91,7 @@ export function createDevtools(
   attachable: DevtoolsAttachable,
   options: DevtoolsOptions = {},
 ): DevtoolsHandle {
+  activeMounts.get(root)?.();
   const resolved = resolveOptions(options);
   const target = resolveTarget(attachable);
   const dropStyles = adoptStyles(root);
@@ -204,7 +208,16 @@ export function createDevtools(
         confirm,
         write: resolved.write,
         onRestored: () => {
-          // The panel is showing the catalog of the database that was here before the load.
+          // A 1.0 snapshot import replaces the database incarnation, so let the host reopen its
+          // client when configured; otherwise refresh the catalog (which surfaces a clear reload
+          // notice if the existing client was replaced).
+          if (resolved.onRestored !== undefined) {
+            const onRestored = resolved.onRestored;
+            void Promise.resolve()
+              .then(() => onRestored())
+              .catch(() => undefined);
+            return;
+          }
           void loadCatalog();
         },
       })
@@ -289,7 +302,15 @@ export function createDevtools(
       await explorer.setCatalog(catalog);
     } catch (error) {
       if (!destroyed && token === catalogGeneration) {
-        rail.setError(messageOf(error));
+        const code =
+          error !== null && typeof error === "object"
+            ? (error as { readonly code?: unknown }).code
+            : undefined;
+        rail.setError(
+          code === "MINNOW_DATABASE_REPLACED"
+            ? "Database was replaced by a restore — reopen the client or reload the page."
+            : messageOf(error),
+        );
       }
     }
   }
@@ -381,6 +402,28 @@ export function createDevtools(
   launcher?.setOpen(false);
   if (resolved.defaultOpen) setOpen(true, false);
 
+  const destroy = (): void => {
+    if (destroyed) return;
+    destroyed = true;
+    open = false;
+    if (activeMounts.get(root) === destroy) activeMounts.delete(root);
+    catalogGeneration += 1;
+    window.removeEventListener("keydown", onKeyDown);
+    systemDark?.removeEventListener("change", onSystemTheme);
+    confirm.dismiss();
+    snapshots?.destroy();
+    storage?.destroy();
+    view.destroy();
+    explorer.destroy();
+    panel.destroy();
+    // The theme attribute stays: on the custom element it is the caller's own markup, and a
+    // remount reads its options back off the element.
+    host.removeAttribute("data-minnow-devtools");
+    root.replaceChildren();
+    dropStyles();
+  };
+  activeMounts.set(root, destroy);
+
   return {
     open: () => {
       setOpen(true);
@@ -400,23 +443,6 @@ export function createDevtools(
     get isOpen() {
       return open;
     },
-    destroy: () => {
-      if (destroyed) return;
-      destroyed = true;
-      catalogGeneration += 1;
-      window.removeEventListener("keydown", onKeyDown);
-      systemDark?.removeEventListener("change", onSystemTheme);
-      confirm.dismiss();
-      snapshots?.destroy();
-      storage?.destroy();
-      view.destroy();
-      explorer.destroy();
-      panel.destroy();
-      // The theme attribute stays: on the custom element it is the caller's own markup, and a
-      // remount reads its options back off the element.
-      host.removeAttribute("data-minnow-devtools");
-      root.replaceChildren();
-      dropStyles();
-    },
+    destroy,
   };
 }

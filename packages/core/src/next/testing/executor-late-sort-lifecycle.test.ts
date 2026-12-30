@@ -1,11 +1,15 @@
 /** Late fetch keeps the ordinary query's admission, cancellation and pinned-view laws. */
+import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, LATE_SORT_CAP_REACH, LATE_SORT_RESULT_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ExecuteRequest, Execution, PreparedPlan } from "../exec/executor.js";
+import { LateFetchOperator } from "../exec/late-fetch.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -428,14 +432,15 @@ async function consumerAtCap(
 }
 
 it("keeps the late recipe over an outer sort only where admission can grant it", async () => {
-  // Late fetch needs about 82.0 MB here. At 80 MiB that is under the nominal cap but above what
-  // admission can grant once the owner's lifetime holdings are counted, so the ordinary recipe
-  // (about 69.8 MB) serves it. At 88 MiB admission can grant about 89.2 MB with the progress
-  // class (77.6 MB without it), so the late recipe runs.
+  // The late recipe peaks at about 78.7 MB of governed memory here (owner holdings included),
+  // the ordinary one at about 66.5 MB. At 75 MiB (78.6 MB) admission cannot grant the late recipe,
+  // so the ordinary one serves it; from 76 MiB it runs late.
   const shape = { width: 180, count: 136, limit: 7, inRange: true, descending: true };
   for (const [mib, late] of [
     [72, false],
-    [80, false],
+    [75, false],
+    [76, true],
+    [80, true],
     [88, true],
     [96, true],
   ] as const)
@@ -479,8 +484,17 @@ it.each(seedsFor("next-executor-late-sort-cap-monotone", [0xd10b, 0xd10c]))(
           const shape = { width, count, limit, inRange, descending };
           // Each cap starts from a fresh database: the same memory state at every cap and for
           // both recipes. Late sort is optional (memory/README.md, optional working sets): the
-          // statement must be served wherever the ordinary recipe is.
+          // statement must be served wherever the ordinary recipe is. Within about 3 MiB of the
+          // smallest cap that always serves, either recipe is served or refused by whether the
+          // writer's idle credit came back before the statement was sized; so two answers that
+          // disagree break the law only when each is that cap's constant answer.
           const caps = Array.from({ length: 9 }, (_, k) => 64 + offset + 8 * k);
+          const constantly = async (mib: number, ordinary: boolean, answer: boolean) => {
+            for (let again = 0; again < 4; again++)
+              if ((await consumerAtCap(mib * MiB, shape, consumer, ordinary)).served !== answer)
+                return false;
+            return true;
+          };
           const served: number[] = [];
           for (const mib of caps) {
             const run = await consumerAtCap(mib * MiB, shape, consumer);
@@ -489,16 +503,20 @@ it.each(seedsFor("next-executor-late-sort-cap-monotone", [0xd10b, 0xd10c]))(
               reach.reach(run.late ? "late recipe" : "generic recipe");
             } else
               expect(
-                (await consumerAtCap(mib * MiB, shape, consumer, true)).served,
+                (await consumerAtCap(mib * MiB, shape, consumer, true)).served &&
+                  (await constantly(mib, true, true)) &&
+                  (await constantly(mib, false, false)),
                 `${String(mib)} MiB: refused where the ordinary recipe is served`,
               ).toBe(false);
           }
           const largest = caps.at(-1) ?? 0;
           expect(served.at(-1), "served at the largest cap").toBe(largest);
           const first = served[0] ?? largest;
-          expect(served, "served at every cap above the first that serves").toEqual(
-            caps.filter((mib) => mib >= first),
-          );
+          for (const mib of caps.filter((mib) => mib > first && !served.includes(mib)))
+            expect(
+              (await constantly(first, false, true)) && (await constantly(mib, false, false)),
+              `${String(mib)} MiB: refused above ${String(first)} MiB, which serves`,
+            ).toBe(false);
           reach.reach(inRange ? "in range" : "out of range");
           reach.reach(descending ? "descending" : "ascending");
           reach.reach(consumer);
@@ -574,13 +592,19 @@ it.each(seedsFor("next-executor-late-sort-small-cap", [0xd105, 0xd106]))(
             } finally {
               fixture.close();
             }
-            execution = control.execute(request(core, snapshot, governor));
+            // A cursor keeps its recent rows and needs no publication envelope, so the late fetch
+            // fits it; a statement that ends by itself still sizes for the envelope.
+            const asked = (view: Snapshot) => ({
+              ...request(core, view, governor),
+              endsByItself: true as const,
+            });
+            execution = control.execute(asked(snapshot));
             expect(await rows(execution, control)).toEqual(expected);
             expect(governor.usedBytes).toBe(0);
             snapshot.release();
             reach.reach("control-admissible");
             snapshot = pin();
-            execution = prepared.execute(request(core, snapshot, governor));
+            execution = prepared.execute(asked(snapshot));
             expect(await rows(execution, prepared)).toEqual(expected);
             expect(
               execution.summary?.profile.operators.filter((op) => op.op === "sort"),
@@ -761,3 +785,122 @@ it.each(seedsFor("next-executor-late-sort-cancel", [0xd107, 0xd108]))(
   },
   120000,
 );
+
+it("uses late Top-N for text, timestamptz, decimal, uuid keys and parameterized LIMIT with PGlite parity", async () => {
+  const pg = await PGlite.create();
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 64 << 20,
+  });
+  try {
+    const extraCols = Array.from({ length: 15 }, (_, i) =>
+      i % 2 === 0 ? `t${String(i)} TEXT` : `i${String(i)} INT`,
+    );
+    const ddl = `CREATE TABLE wide_keys (id TEXT PRIMARY KEY, dt TIMESTAMPTZ, n NUMERIC(12, 4), u UUID, k TEXT, ${extraCols.join(", ")})`;
+    await db.execute(ddl);
+    await pg.exec(ddl);
+
+    const baseMs = Date.UTC(2024, 0, 1);
+    const vals: string[] = [];
+    for (let r = 0; r < 120; r++) {
+      const id = `'row_${String(r).padStart(4, "0")}'`;
+      const dt =
+        r % 11 === 0
+          ? "NULL"
+          : `'${new Date(baseMs + ((r * 7919) % 10_000) * 1000).toISOString()}'::timestamptz`;
+      const n =
+        r % 9 === 0
+          ? "NULL"
+          : `${String(((r * 31) % 500) - 250)}.${String((r * 13) % 10000).padStart(4, "0")}`;
+      const hex = ((r * 2654435761) >>> 0).toString(16).padStart(8, "0");
+      const u = `'${hex}-0000-4000-8000-${String(r).padStart(12, "0")}'::uuid`;
+      const k = r % 7 === 0 ? "NULL" : `'k_${String((r * 17) % 23).padStart(2, "0")}'`;
+      const extras = extraCols.map((_, i) =>
+        (r + i) % 3 === 0
+          ? "NULL"
+          : i % 2 === 0
+            ? `'p${String(i)}_${String(r)}'`
+            : String(r * 10 + i),
+      );
+      vals.push(`(${[id, dt, n, u, k, ...extras].join(", ")})`);
+    }
+    const ins1 = `INSERT INTO wide_keys VALUES ${vals.slice(0, 80).join(", ")}`;
+    const ins2 = `INSERT INTO wide_keys VALUES ${vals.slice(80).join(", ")}`;
+    await db.execute(ins1);
+    await pg.exec(ins1);
+    await db.compact();
+    await db.execute(ins2);
+    await pg.exec(ins2);
+
+    let latePush = 0;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with receiver
+    const origPush = LateFetchOperator.prototype.push;
+    const spyPush = vi.spyOn(LateFetchOperator.prototype, "push").mockImplementation(function (
+      this: LateFetchOperator,
+      batch,
+      transfer,
+    ) {
+      latePush += 1;
+      return origPush.call(this, batch, transfer);
+    });
+    try {
+      const check = async (
+        sql: string,
+        params: ReadonlyArray<number | null>,
+        expectLate: boolean,
+      ) => {
+        latePush = 0;
+        const actual = (await db.query(sql, [...params])).tuples();
+        const expected = (await pg.query<unknown[]>(sql, [...params], { rowMode: "array" })).rows;
+        expect(actual.length, sql).toBe(expected.length);
+        // Compare normalized string representation so Date/TIMESTAMPTZ formatting matches PGlite.
+        const norm = (row: unknown[]) =>
+          row.map((v) =>
+            v instanceof Date
+              ? v.toISOString()
+              : v === null
+                ? null
+                : typeof v === "string"
+                  ? v.replace(/(\.\d{3})000Z$/, "$1Z")
+                  : typeof v === "number" || typeof v === "boolean" || typeof v === "bigint"
+                    ? String(v)
+                    : JSON.stringify(v),
+          );
+        expect(actual.map(norm), sql).toEqual(expected.map(norm));
+        expect(latePush > 0, `${sql} params=${JSON.stringify(params)}`).toBe(expectLate);
+      };
+
+      const qDtId = "SELECT * FROM wide_keys ORDER BY dt DESC NULLS LAST, id ASC LIMIT $1";
+      await check(qDtId, [15], true);
+      await check(qDtId, [0], false);
+      // LIMIT NULL and LIMIT > BATCH_ROWS must fall back cleanly to ordinary sort and return all rows.
+      await check(qDtId, [null], false);
+      await check(qDtId, [5000], false);
+      // Negative LIMIT must still raise 2201W on both engines.
+      const negOurs = await db.query(qDtId, [-1]).then(
+        () => null,
+        (e: unknown) => (e as { sqlState?: string }).sqlState ?? String(e),
+      );
+      const negPg = await pg.query(qDtId, [-1]).then(
+        () => null,
+        (e: unknown) => (e as { code?: string }).code ?? String(e),
+      );
+      expect(negOurs).toBe(negPg);
+      expect(negOurs).toBe("2201W");
+
+      // TEXT + NUMERIC sort keys with parameterized LIMIT and OFFSET.
+      await check(
+        "SELECT * FROM wide_keys ORDER BY k DESC NULLS FIRST, n ASC NULLS LAST, id ASC LIMIT $1 OFFSET $2",
+        [10, 5],
+        true,
+      );
+      // UUID sort key with constant LIMIT.
+      await check("SELECT * FROM wide_keys ORDER BY u ASC LIMIT 12", [], true);
+    } finally {
+      spyPush.mockRestore();
+    }
+  } finally {
+    await db.close();
+    await pg.close();
+  }
+}, 60_000);

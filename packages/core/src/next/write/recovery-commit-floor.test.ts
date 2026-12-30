@@ -10,8 +10,8 @@
  * `#growTo`: "Dormant row, WAL, metadata and merge forecasts are all revocable"). Recovery then
  * built the log appender, whose header buffer comes from that window, and the open failed with
  * "Bounded commit-buffer minimum was exhausted". Recovery now keeps that buffer's credit beside
- * the commit account's allocations, and only that (review of #70, P3: keeping the whole 6 MiB
- * window took room replay may need).
+ * the commit account's allocations, and only that (keeping the whole 6 MiB
+ * window would take room replay may need).
  *
  * The open is made to need 12 MiB of metadata headroom (as a database with a large resident
  * directory does) by asking `prepareMetadata` for it, while a temporary reader holds all other

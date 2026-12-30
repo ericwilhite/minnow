@@ -6,7 +6,7 @@
  * rolls back, and ROLLBACK TO a savepoint taken before it undoes it); a table another table's
  * foreign key references is refused (0A000, "cannot truncate a table referenced in a foreign key
  * constraint") unless that table is truncated in the same command (heap_truncate_check_FKs).
- * Divergence, by ruling (testing/divergences.ts `TRUNCATE_KEEPS_OLDER_SNAPSHOTS`): PostgreSQL's
+ * Divergence (testing/divergences.ts `TRUNCATE_KEEPS_OLDER_SNAPSHOTS`): PostgreSQL's
  * TRUNCATE is not MVCC-safe (its docs: an older snapshot sees the table empty once it commits);
  * here a snapshot pinned before the truncate keeps reading the rows it saw.
  *
@@ -15,18 +15,18 @@
  * whose enforced foreign key references the parent, and a lone table), with flushes, reopens and
  * power losses between, and a reader pinned before each unit. Before a unit, an index may be built
  * on another table whose rows have not flushed: until they do, every root's global LSN stays below
- * the build, so roots carry tables truncated after it (#88 r2 review P1: replay truncated such a
- * root's staged rows again, and their commit found no staging). A committing unit may close the
- * write path in its acknowledgment's turn, another table's flush held: with a second transaction's
- * truncate pending too (committed, of the same or other tables, or open over the same ones; #88
- * r4 review P2), and with the power cut at a step of the close (P3). Rows match the model after
- * every unit, for the pinned reader, after a reopen and after a power loss (an unacknowledged
- * commit whole or not at all); storage audits clean and memory returns at close.
+ * the build, so roots carry tables truncated after it (replay must not truncate such a root's
+ * staged rows again). A committing unit may close the write path in its acknowledgment's turn,
+ * another table's flush held, with a second transaction's truncate pending too (committed or open)
+ * and with power cut at a step of the close. Rows match the model after every unit, for the pinned
+ * reader, after a reopen and after a power loss (an unacknowledged commit whole or not at all);
+ * storage audits clean and memory returns at close.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createReach, type Reach, TRUNCATE_STORAGE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import type { WritePathImpl } from "../write/engine.js";
 import type { SimDisk } from "../storage/sim-disk.js";
@@ -101,16 +101,15 @@ const unitArb = fc.record({
  */
 type After = "none" | "flush" | "reopen" | "power loss" | "close" | "close, reopen";
 /**
- * The close dimension's second transaction, begun while the closing unit's commit waits for its
- * log flush (held), so the close in that commit's acknowledgment finds two truncates pending
- * (#88 r4 review P2): it commits a truncate of the same tables ("same") or of the others
- * ("other"), or truncates the same tables and stays open ("open"), a younger open truncate over
- * the committed one.
+ * The close dimension's second transaction, begun while the closing unit's commit waits for its log
+ * flush (held), so the close in that commit's acknowledgment finds two truncates pending: it
+ * commits a truncate of the same tables ("same") or of the others ("other"), or truncates the same
+ * tables and stays open ("open"), a younger open truncate over the committed one.
  */
 type Pipeline = "same" | "other" | "open";
 type Unit = (typeof unitArb extends fc.Arbitrary<infer T> ? T : never) & {
   readonly pipeline?: Pipeline;
-  /** A power cut at this physical step of the close (#88 r4 review P3: during it, not after). */
+  /** A power cut at this physical step of the close (during it, not after). */
   readonly cutAt?: number;
 };
 interface Case {
@@ -124,13 +123,13 @@ const anyCase: fc.Arbitrary<Case> = fc.record({
 
 /**
  * Most histories are drawn from everything; the rest start with a rare shape and stay random in
- * what follows, so each committed seed's random runs reach every state on their own (#86 r4
- * review: a reach met only by pinned examples leaves the generator dimension unguarded).
+ * what follows, so each committed seed's random runs reach every state on their own (a reach met
+ * only by pinned examples leaves the generator dimension unguarded).
  */
 const caseArb: fc.Arbitrary<Case> = fc.oneof(
   { weight: 3, arbitrary: anyCase },
   // A truncate while another table's index build is pending, then a transaction that stages rows
-  // of the truncated table and commits, then a reopen or a power loss (#88 r2 review P1).
+  // of the truncated table and commits, then a reopen or a power loss.
   {
     weight: 1,
     arbitrary: fc
@@ -169,9 +168,9 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
       }),
   },
   // A committed TRUNCATE of stored rows, acknowledged while another table's flush is held before
-  // its publish, and the write path closed in the acknowledgment's own turn (#88 r3 review P1:
-  // close() suppressed the truncate's finalize, the held flush's root claimed its LSN with the
-  // replaced storage, and the rows came back after a clean reopen). A second transaction may
+  // its publish, and the write path closed in the acknowledgment's own turn. Were the truncate's
+  // finalize skipped by close(), the held flush's root would claim its LSN with the replaced
+  // storage, and the rows would come back after a clean reopen. A second transaction may
   // leave another truncate pending at the close (`Pipeline`), and the power may go during it.
   {
     weight: 1,
@@ -281,14 +280,6 @@ function stagedPastGlobal(
       entry.staged.length > 0
     );
   });
-}
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
 }
 
 const sorted = (model: Model): Model =>
@@ -686,7 +677,7 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
         if (truncated) reach.reach("reopened after a close at the acknowledgment");
         continue;
       }
-      // A reader pinned before the unit still sees what it saw (the divergence by ruling).
+      // A reader pinned before the unit still sees what it saw (the divergence above).
       expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
       if (truncated && seen.parent.length + seen.child.length + seen.lone.length > 0)
         reach.reach("older snapshot keeps rows");
@@ -734,8 +725,8 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
 
 for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
   it(`TRUNCATE replaces a table's storage transactionally (seed ${String(seed)})`, async () => {
-    // Random histories alone meet the reach; the pinned ones run in their own test (#86 r4
-    // review: a reach met only by pinned examples leaves the generator dimension unguarded).
+    // Random histories alone meet the reach; the pinned ones run in their own test (a reach met
+    // only by pinned examples leaves the generator dimension unguarded).
     const reach = createReach("truncate storage", TRUNCATE_STORAGE_REACH);
     await fc.assert(
       fc.asyncProperty(caseArb, (c) => history(c, reach)),
@@ -744,14 +735,14 @@ for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
     reach.assertReached();
   });
 
-it("TRUNCATE replaces a table's storage transactionally (the reviews' pinned histories)", async () => {
+it("TRUNCATE replaces a table's storage transactionally (pinned histories)", async () => {
   const reach = createReach("truncate storage, pinned", TRUNCATE_STORAGE_REACH);
   for (const c of PINNED) await history(c, reach);
 });
 
 /**
- * The interactions whose credit is exact (#88 review: the savepoint and staging counters credited
- * any truncate of the unit): a transaction whose full memtables staged before it truncated that
+ * The interactions whose credit is exact (the savepoint and staging counters credit any
+ * truncate of the unit): a transaction whose full memtables staged before it truncated that
  * table, committed and rolled back to a savepoint; and a truncate after the savepoint, undone.
  */
 const PINNED: Case[] = [
@@ -798,10 +789,9 @@ const PINNED: Case[] = [
       },
     ],
   },
-  // #88 r2 review P1: an index build on another unflushed table holds the global LSN below a
-  // TRUNCATE; a later transaction's staged rows of the truncated table are in a durable root and
-  // commit. Recovery truncated them again ("Transaction 1 is not staged"), on a clean reopen and
-  // after a power loss alike.
+  // An index build on another unflushed table holds the global LSN below a TRUNCATE; a later
+  // transaction's staged rows of the truncated table are in a durable root and commit. Recovery must
+  // not truncate them again, on a clean reopen or after a power loss.
   ...(["reopen", "power loss"] as const).map((after): Case => ({
     memtableRows: 4,
     units: [
@@ -890,6 +880,230 @@ it("a root published during an open truncate keeps the committed table", async (
     expect((await rowsOf(reopened, kept)).length, "after a crash").toBe(rows.length);
     reopened.release();
     await path.quiesce();
+    await h.space.audit();
+  } finally {
+    await h.close();
+  }
+});
+
+/**
+ * A committed TRUNCATE that finalizes while a multi-table flush batch is already in flight
+ * (yielding between plans, or waiting to start) must never cause `#writeFlushBatch` to retain
+ * a released `GroupDirectory` (`write/groups.ts`). The stale flush aborts cleanly and storage
+ * stays intact.
+ */
+it("a truncate finalizing while a multi-table flush yields does not retain a released group directory", async () => {
+  let reachedHold!: () => void;
+  let holdFirst!: () => void;
+  let holding: Promise<void> | null = null;
+  let onBusyWrite: (() => Promise<void>) | null = null;
+  const h = new Harness("strict", "sim", 4, undefined, {
+    beforeFlushPublish: async () => {
+      if (holding !== null) {
+        const wait = holding;
+        holding = null;
+        reachedHold();
+        await wait;
+      }
+    },
+  });
+  h.onSpace = (space) => {
+    const beginWrite = space.beginWrite.bind(space);
+    space.beginWrite = (label, options) => {
+      const writer = beginWrite(label, options);
+      const write = writer.write.bind(writer);
+      writer.write = async (payloads) => {
+        const hook = onBusyWrite;
+        if (hook !== null && label.startsWith("flush ") && label.includes(",")) {
+          onBusyWrite = null;
+          await hook();
+        }
+        return write(payloads);
+      };
+      return writer;
+    };
+  };
+  let path = await h.open();
+  try {
+    const ids: number[] = [];
+    for (const name of ["hold", "busy", "target"])
+      await autocommit(path, async (st) => {
+        ids.push(
+          (
+            await st.changeCatalog({
+              kind: "createTable",
+              table: tableInput(name, [column("id", INT, false), column("v", INT)]),
+            })
+          ).id ?? 0,
+        );
+      });
+    const [hold = 0, busy = 0, target = 0] = ids;
+    // Give target a flushed GroupDirectory so TRUNCATE replaces and releases it.
+    await autocommit(path, (st) =>
+      st.table(target).insert(batch(ints([1, 2, 3, 4]), ints([1, 1, 1, 1])), null),
+    );
+    await autocommit(path, (st) => st.table(target).insert(batch(ints([5]), ints([1])), null));
+    await path.quiesce();
+
+    // Hold a flush on `hold` so subsequent inserts into `busy` and `target` queue together into
+    // one multi-table flush batch `[busy, target]`.
+    const holdPaused = new Promise<void>((resolve) => {
+      reachedHold = resolve;
+    });
+    holding = new Promise<void>((resolve) => {
+      holdFirst = resolve;
+    });
+    await autocommit(path, (st) =>
+      st.table(hold).insert(batch(ints([1, 2, 3, 4]), ints([1, 1, 1, 1])), null),
+    );
+    await autocommit(path, (st) => st.table(hold).insert(batch(ints([5]), ints([1])), null));
+    await holdPaused;
+    await autocommit(path, async (st) => {
+      await st.table(busy).insert(batch(ints([1, 2, 3, 4]), ints([2, 2, 2, 2])), null);
+      await st.table(busy).insert(batch(ints([5]), ints([2])), null);
+      await st.table(target).insert(batch(ints([10, 11, 12, 13]), ints([2, 2, 2, 2])), null);
+      await st.table(target).insert(batch(ints([14]), ints([2])), null);
+    });
+    // While `#writeFlushBatch` is writing plans[0] (`busy`), commit and finalize `TRUNCATE target`
+    // so target's old `GroupDirectory` drops to 0 refs before plans[1] (`target`) runs.
+    let truncated = false;
+    onBusyWrite = async () => {
+      await autocommit(path, async (st) => {
+        await st.changeCatalog({ kind: "truncateTable", tableId: target });
+      });
+      truncated = true;
+    };
+    holdFirst();
+    await path.quiesce();
+    expect(truncated).toBe(true);
+    expect(path.failure).toBeNull();
+    const view = path.pin();
+    expect(await rowsOf(view, target)).toEqual([]);
+    expect((await rowsOf(view, busy)).length).toBe(5);
+    view.release();
+    await h.space.audit();
+    path = await h.reopen();
+    const reopened = path.pin();
+    expect(await rowsOf(reopened, target)).toEqual([]);
+    expect((await rowsOf(reopened, busy)).length).toBe(5);
+    reopened.release();
+    await h.space.audit();
+  } finally {
+    await h.close();
+  }
+});
+
+/**
+ * When a multi-table flush batch hits a funding refusal and falls back to flushing each table
+ * individually (`#writeFlushBatchWithFallback`), a TRUNCATE on a later table in the batch may
+ * finalize during an earlier table's fallback flush—dropping the replaced table state's
+ * `GroupDirectory` to 0 refs BEFORE `#writeFlushBatch` even enters for the truncated table.
+ * `#writeFlushBatch` must skip replaced table states (`#tables.get(tableId) !== state`) before
+ * retaining `view.groups`.
+ */
+it("a truncate finalizing before a fallback flush entry starts does not retain a released group directory", async () => {
+  let reachedHold!: () => void;
+  let holdFirst!: () => void;
+  let holding: Promise<void> | null = null;
+  let refuseBatchOnce = false;
+  let onBusyFallbackWrite: (() => Promise<void>) | null = null;
+  const h = new Harness("strict", "sim", 4, undefined, {
+    beforeFlushPublish: async () => {
+      if (holding !== null) {
+        const wait = holding;
+        holding = null;
+        reachedHold();
+        await wait;
+      }
+    },
+    flushMetadataBytes: () => {
+      if (!refuseBatchOnce) return 0;
+      refuseBatchOnce = false;
+      // Exceeds the single metadata allocation cap, raising MetadataAllocationTooLargeError so
+      // `#writeFlushBatchWithFallback` falls back to flushing `busy` then `target` one by one.
+      return 300 * 1024 * 1024;
+    },
+  });
+  h.onSpace = (space) => {
+    const beginWrite = space.beginWrite.bind(space);
+    space.beginWrite = (label, options) => {
+      const writer = beginWrite(label, options);
+      const write = writer.write.bind(writer);
+      writer.write = async (payloads) => {
+        const hook = onBusyFallbackWrite;
+        if (hook !== null && label === "flush t2") {
+          onBusyFallbackWrite = null;
+          await hook();
+        }
+        return write(payloads);
+      };
+      return writer;
+    };
+  };
+  let path = await h.open();
+  try {
+    const ids: number[] = [];
+    for (const name of ["hold", "busy", "target"])
+      await autocommit(path, async (st) => {
+        ids.push(
+          (
+            await st.changeCatalog({
+              kind: "createTable",
+              table: tableInput(name, [column("id", INT, false), column("v", INT)]),
+            })
+          ).id ?? 0,
+        );
+      });
+    const [hold = 0, busy = 0, target = 0] = ids;
+    expect(busy).toBe(2);
+    // Give target a flushed GroupDirectory so TRUNCATE replaces and releases it.
+    await autocommit(path, (st) =>
+      st.table(target).insert(batch(ints([1, 2, 3, 4]), ints([1, 1, 1, 1])), null),
+    );
+    await autocommit(path, (st) => st.table(target).insert(batch(ints([5]), ints([1])), null));
+    await path.quiesce();
+
+    // Hold a flush on `hold` so `[busy, target]` enter `#writeFlushBatchWithFallback` together.
+    const holdPaused = new Promise<void>((resolve) => {
+      reachedHold = resolve;
+    });
+    holding = new Promise<void>((resolve) => {
+      holdFirst = resolve;
+    });
+    await autocommit(path, (st) =>
+      st.table(hold).insert(batch(ints([1, 2, 3, 4]), ints([1, 1, 1, 1])), null),
+    );
+    await autocommit(path, (st) => st.table(hold).insert(batch(ints([5]), ints([1])), null));
+    await holdPaused;
+    await autocommit(path, async (st) => {
+      await st.table(busy).insert(batch(ints([1, 2, 3, 4]), ints([2, 2, 2, 2])), null);
+      await st.table(busy).insert(batch(ints([5]), ints([2])), null);
+      await st.table(target).insert(batch(ints([10, 11, 12, 13]), ints([2, 2, 2, 2])), null);
+      await st.table(target).insert(batch(ints([14]), ints([2])), null);
+    });
+    let truncated = false;
+    refuseBatchOnce = true;
+    onBusyFallbackWrite = async () => {
+      await autocommit(path, async (st) => {
+        await st.changeCatalog({ kind: "truncateTable", tableId: target });
+      });
+      truncated = true;
+    };
+    holdFirst();
+    await path.quiesce();
+    expect(refuseBatchOnce).toBe(false);
+    expect(truncated).toBe(true);
+    expect(path.failure).toBeNull();
+    const view = path.pin();
+    expect(await rowsOf(view, target)).toEqual([]);
+    expect((await rowsOf(view, busy)).length).toBe(5);
+    view.release();
+    await h.space.audit();
+    path = await h.reopen();
+    const reopened = path.pin();
+    expect(await rowsOf(reopened, target)).toEqual([]);
+    expect((await rowsOf(reopened, busy)).length).toBe(5);
+    reopened.release();
     await h.space.audit();
   } finally {
     await h.close();

@@ -1,12 +1,12 @@
 /** Dedicated owner worker forcing IndexedDB storage for concurrency benchmarks. */
 import {
   chooseBackend,
-  installNativeOwnerWorker,
-  type NativeWorkerScope,
+  installOwnerWorker,
+  type OwnerWorkerScope,
 } from "@minnowdb/core/worker/auto";
 
-installNativeOwnerWorker(
-  self as unknown as NativeWorkerScope,
+installOwnerWorker(
+  self as unknown as OwnerWorkerScope,
   async (database, options) => {
     const chosen = await chooseBackend(
       database,

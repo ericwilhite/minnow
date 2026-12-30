@@ -3,10 +3,12 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MUTATION_ERRORS_REACH } from "../../testing/reach.js";
-import { MAX_SERIALIZED_CAUSE_DEPTH } from "../../worker-protocol/index.js";
 import { CancelledError } from "../owner/errors.js";
 import { DEFAULT_RESULT_WINDOW_BYTES } from "../owner/protocol.js";
 import { mutationOwner } from "./mutation-owner.test-support.js";
+
+/** Wire error serialization contract (next/owner/errors.ts): max 8 cause hops. */
+const MAX_SERIALIZED_CAUSE_DEPTH = 8;
 
 class PublicCheckError extends Error {}
 class PublicNullError extends Error {}

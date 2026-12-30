@@ -64,7 +64,7 @@ const shapes = fc.oneof(
     .map(([a, b]) => ({ dimensions: [a, b], lowerBounds: [1, 0] })),
 );
 
-describe("array stored values (review A1-3 finding 1)", () => {
+describe("array stored values", () => {
   it.each(SEEDS)("round-trips every supported element type exactly (seed %i)", (seed) => {
     const reach = createReach(`array visitor ${String(seed)}`, ARRAY_VISITOR_REACH);
     for (const [type, element] of ELEMENTS)
@@ -122,7 +122,7 @@ describe("array stored values (review A1-3 finding 1)", () => {
     reach.assertReached();
   });
 
-  it("keeps what an equality key folds: interval fields and NUMERIC display scale (review probe)", () => {
+  it("keeps what an equality key folds: interval fields and NUMERIC display scale", () => {
     const interval: PhysicalType = { kind: "interval" };
     const month = encodeArrayValue(interval, {
       dimensions: [1],
@@ -181,7 +181,7 @@ describe("array stored values (review A1-3 finding 1)", () => {
   });
 });
 
-describe("array validation before writing (review A1-4 follow-up)", () => {
+describe("array validation before writing", () => {
   const int: PhysicalType = { kind: "int32", bits: 32 };
   const refuse = (element: PhysicalType, value: ArrayValue, label: string) => {
     expect(() => encodeArrayValue(element, value), label).toThrow(MalformedArrayError);
@@ -192,7 +192,7 @@ describe("array validation before writing (review A1-4 follow-up)", () => {
     elements: [item],
   });
 
-  it("refuses bounds it would otherwise narrow (review probe: lower bound 2147483648)", () => {
+  it("refuses bounds it would otherwise narrow (lower bound 2147483648)", () => {
     refuse(int, { dimensions: [1], lowerBounds: [2_147_483_648], elements: [3] }, "lower bound");
     refuse(int, { dimensions: [2], lowerBounds: [2_147_483_647], elements: [1, 2] }, "upper bound");
     refuse(int, { dimensions: [-1], lowerBounds: [1], elements: [] }, "negative length");
@@ -226,7 +226,7 @@ describe("array validation before writing (review A1-4 follow-up)", () => {
     for (const [element, item, label] of cases) refuse(element, one(item), label);
   });
 
-  it("refuses NUMERIC elements PostgreSQL cannot hold (review A1-5 probe: 10^131072)", () => {
+  it("refuses NUMERIC elements PostgreSQL cannot hold (10^131072)", () => {
     const decimal: PhysicalType = { kind: "decimal", precision: null, scale: null };
     const accept = (item: ArrayElement) =>
       expect(decodeArrayValue(decimal, encodeArrayValue(decimal, one(item))).elements).toEqual([
@@ -341,7 +341,7 @@ describe("array validation before writing (review A1-4 follow-up)", () => {
     120_000,
   );
 
-  it("stores an empty array only with zero dimensions (review A1-5 probe)", () => {
+  it("stores an empty array only with zero dimensions", () => {
     const smallint: PhysicalType = { kind: "int32", bits: 16 };
     refuse(smallint, { dimensions: [0], lowerBounds: [-2_147_483_648], elements: [] }, "INT32_MIN");
     refuse(int, { dimensions: [0], lowerBounds: [1], elements: [] }, "one empty dimension");
@@ -350,10 +350,9 @@ describe("array validation before writing (review A1-4 follow-up)", () => {
     expect(decodeArrayValue(int, encodeArrayValue(int, empty))).toEqual(empty);
   });
 
-  it("validates what it decodes (review A1-5 probe: SMALLINT 40000, upper bound past int32)", () => {
+  it("validates what it decodes (SMALLINT 40000, upper bound past int32)", () => {
     const smallint: PhysicalType = { kind: "int32", bits: 16 };
-    // The reviewer's bytes: one SMALLINT at lower bound 2147483647, rewritten to two elements
-    // 40000 and 40001.
+    // One SMALLINT at lower bound 2147483647, rewritten to two elements 40000 and 40001.
     const bytes = encodeArrayValue(smallint, {
       dimensions: [1],
       lowerBounds: [2_147_483_647],

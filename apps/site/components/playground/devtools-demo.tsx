@@ -4,7 +4,7 @@
  *
  * The playground shows the inline shape, which is the one this site embeds; this is the shape an
  * application ships — a window over the page, with the page still usable underneath it. It runs a
- * small in-memory database rather than the playground's IndexedDB one, so opening it costs a
+ * small in-memory database rather than the playground's persistent one, so opening it costs a
  * second, leaves nothing on the reader's machine, and closing it takes the database with it.
  */
 import { useCallback, useEffect, useRef, useState } from "react";

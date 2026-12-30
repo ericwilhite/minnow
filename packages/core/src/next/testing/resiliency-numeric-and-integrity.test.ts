@@ -1,17 +1,18 @@
 /**
- * Wave 6 Lane 2 resiliency & correctness suite:
- * 1. P0 `NUMERIC > 2^53` DELETE / UPDATE / RETURNING / INSERT ... SELECT on flushed groups,
+ * Resiliency & correctness suite:
+ * 1. `NUMERIC > 2^53` DELETE / UPDATE / RETURNING / INSERT ... SELECT on flushed groups,
  *    plus indexed `NUMERIC(20,2)`, `NUMERIC(38,6)` 128-bit coefficients, and decimal specials.
  * 2. Logical index integrity verification in `checkIntegrity()` and online `reindex()`
  *    self-healing (missing entries, orphan entries, catalog-invalid secondary indexes, reopen
  *    durability, atomicity/rollback, and governor memory return).
  * 3. Shared leaf error module (`storage-errors.ts`) single class identity & wire round-trip.
- * 4. Reviewed public `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB) in `openNativeOwner` and
+ * 4. Public `DEFAULT_MEMORY_LIMIT_BYTES` (512 MiB) in `openOwner` and
  *    `startNativeOwnerHost`.
  */
 import { describe, expect, it, vi } from "vitest";
 import { encodeEqualityKey } from "../keys/key-encoding.js";
 import { MemoryAdmissionError } from "../memory/governor.js";
+import { classifyError } from "../owner/classify-error.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import {
@@ -27,7 +28,7 @@ import {
 import type { OwnerHostStatus } from "../owner/host.js";
 import {
   DEFAULT_MEMORY_LIMIT_BYTES,
-  openNativeOwner,
+  openOwner,
   startNativeOwnerHost,
 } from "../owner/native-boot.js";
 import { SpillQuotaError as SpillContractSpillQuotaError } from "../spill/contract.js";
@@ -43,17 +44,14 @@ import {
   StoreCorruptionError as StorageContractStoreCorruptionError,
   StoreQuotaError as StorageContractStoreQuotaError,
 } from "../storage/contract.js";
-import {
-  ReadDeniedError,
-  SpaceFailedError as ExtentsSpaceFailedError,
-} from "../storage/extents.js";
+import { SpaceFailedError as ExtentsSpaceFailedError } from "../storage/extents.js";
 import { LegacyDataError as StorageLegacyDataError } from "../storage/legacy-data.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { allocateData, dataBytes } from "../vector/vector.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 
-describe("P0 NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
+describe("NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
   it("allocateData honors int64Representation for decimal layout with matching dataBytes", () => {
     const type = { kind: "decimal" as const, precision: 20, scale: 2 };
     const safeData = allocateData(type, 16, 0, "safe");
@@ -111,7 +109,7 @@ describe("P0 NUMERIC > 2^53 DELETE/UPDATE/RETURNING on flushed groups", () => {
       await owner.core.harness.path.quiesce();
       expect(owner.core.harness.path.maintenance.flushes).toBeGreaterThanOrEqual(8);
 
-      // Exact P0 repro: DELETE over flushed NUMERIC > 2^53 rows with RETURNING.
+      // DELETE over flushed NUMERIC > 2^53 rows with RETURNING.
       const deleted = await client.execute<{ id: number; n: string | null }>(
         "DELETE FROM t WHERE id % 1000 = 7 RETURNING id, n",
       );
@@ -519,6 +517,90 @@ describe("logical index integrity verification and online reindex() self-healing
     }
   }, 60_000);
 
+  it("finds a sound index of every key type sound, sorted in memory and in pieces", async () => {
+    // Each type's key, encoded again from its row, must be the index's, byte for byte.
+    const keys: Record<string, string> = {
+      BOOLEAN: "g % 2 = 0",
+      SMALLINT: "(g % 500 - 250)::smallint",
+      INT: "(g::bigint * 7919 % 100003 - 50000)::int",
+      BIGINT: "g::bigint * 7919 % 100003 * 90000000000 - 4000000000000000",
+      REAL: "CASE g % 5 WHEN 0 THEN 'NaN' WHEN 1 THEN '-0' WHEN 2 THEN '-Infinity' ELSE (g % 97 / 7.0)::text END::real",
+      "DOUBLE PRECISION":
+        "CASE g % 5 WHEN 0 THEN 'NaN' WHEN 1 THEN '-0' WHEN 2 THEN '0' ELSE (g % 997 / -7.0)::text END::double precision",
+      "NUMERIC(38,6)": "(g % 997)::numeric * 12345678901234567890.123456",
+      NUMERIC:
+        "CASE g % 4 WHEN 0 THEN 'NaN' WHEN 1 THEN '1.50' WHEN 2 THEN '1.5' ELSE g::text END::numeric",
+      TEXT: "CASE g % 3 WHEN 0 THEN '' ELSE repeat(md5(g::text), g % 9) END",
+      "VARCHAR(40)": "md5((g % 700)::text)",
+      TIME: "TIME '01:00' + (g % 600) * INTERVAL '1 minute'",
+      INTERVAL: "(g * 37 % 900) * INTERVAL '1 hour'",
+      UUID: "md5(g::text)::uuid",
+      DATE: "DATE '2000-01-01' + (g * 37 % 9000)",
+      TIMESTAMP: "TIMESTAMP '1969-12-31' + (g * 37 % 9000) * INTERVAL '1 minute'",
+      TIMESTAMPTZ: "TIMESTAMPTZ '1969-12-31 00:00:00Z' + (g * 37 % 9000) * INTERVAL '1 minute'",
+      mood: "(ARRAY['sad', 'ok', 'glad'])[g % 3 + 1]::mood",
+    };
+    const columns = Object.keys(keys).map((type, k) => `k${String(k)} ${type}`);
+    const values = Object.values(keys).map(
+      (key) => `CASE WHEN g % 11 = 0 THEN NULL ELSE ${key} END`,
+    );
+    const owner = await publicOwner({ capBytes: 64 << 20, memtableRows: 1024 });
+    const client = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await client.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'glad')");
+      await client.execute(`CREATE TABLE every (id INT PRIMARY KEY, ${columns.join(", ")})`);
+      for (const [k] of columns.entries())
+        await client.execute(`CREATE INDEX every_${String(k)} ON every (k${String(k)})`);
+      await client.execute("CREATE INDEX every_two ON every (k0, k7, k8)");
+      await client.execute(
+        `INSERT INTO every SELECT g, ${values.join(", ")} FROM generate_series(1, 2500) s(g)`,
+      );
+      await client.execute("DELETE FROM every WHERE id % 7 = 0");
+      const { path } = owner.core.harness;
+      const beginWrite = vi.spyOn(owner.core.harness.space, "beginWrite");
+      for (const pieceBytes of [32 << 20, 4096]) {
+        const bound = vi.spyOn(path, "indexBuildBytes", "get").mockReturnValue(pieceBytes);
+        beginWrite.mockClear();
+        const report = await client.checkIntegrity();
+        expect(report.issues).toEqual([]);
+        expect(report.checkedIndexes).toBe(columns.length + 2);
+        const pieces = beginWrite.mock.calls.filter(([label]) => label.startsWith("index build"));
+        expect(pieces.length > columns.length).toBe(pieceBytes === 4096);
+        bound.mockRestore();
+      }
+      beginWrite.mockRestore();
+    } finally {
+      await client.close();
+      await owner.close();
+      expect(owner.core.harness.governor.usedBytes).toBe(0);
+    }
+  }, 60_000);
+
+  it("classifies a checkIntegrity() whose storage audit is refused memory as out of memory", async () => {
+    const owner = await publicOwner({ capBytes: 64 << 20 });
+    const client = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await client.execute("CREATE TABLE oom_a (id INT PRIMARY KEY)");
+      await client.execute("INSERT INTO oom_a VALUES (1), (2), (3)");
+      const gov = owner.core.harness.governor;
+      const query = await gov.admit({ label: "test query", minimumBytes: 0, spillable: true });
+      for (let step = gov.capBytes; step >= 1; step = Math.floor(step / 2))
+        while (query.tryGrow(step));
+      const signal = AbortSignal.timeout(10_000);
+      const error = await owner.core.harness.path
+        .checkIntegrity({ signal })
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(MemoryAdmissionError);
+      expect(classifyError(error)).toMatchObject({ kind: "transient", retryable: true });
+      query.close();
+      expect((await client.checkIntegrity()).ok).toBe(true);
+    } finally {
+      await client.close();
+      await owner.close();
+      expect(owner.core.harness.governor.usedBytes).toBe(0);
+    }
+  });
+
   it("rethrows MemoryAdmissionError during checkIntegrity() instead of reporting indexes as corrupt", async () => {
     const owner = await publicOwner({ capBytes: 64 << 20 });
     const client = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
@@ -528,12 +610,12 @@ describe("logical index integrity verification and online reindex() self-healing
       await client.execute("INSERT INTO oom_t VALUES (1, 10), (2, 20)");
 
       const gov = owner.core.harness.governor;
-      const origAdmit = gov.admit.bind(gov);
-      const spy = vi.spyOn(gov, "admit").mockImplementation(async (req) => {
+      const origAdmitGroup = gov.admitGroup.bind(gov);
+      const spy = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
         if (req.label === "checkIntegrity index scan") {
-          throw new MemoryAdmissionError(req.label, req.minimumBytes, 0);
+          throw new MemoryAdmissionError(req.label, req.grants[0]?.minimumBytes ?? 0, 0);
         }
-        return origAdmit(req);
+        return origAdmitGroup(req);
       });
       try {
         await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(
@@ -562,13 +644,13 @@ describe("logical index integrity verification and online reindex() self-healing
       await client.execute("INSERT INTO kb_t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
 
       const gov = owner.core.harness.governor;
-      const origAdmit = gov.admit.bind(gov);
+      const origAdmitGroup = gov.admitGroup.bind(gov);
 
-      // Case 1: first 4096-byte allocation on checkGrant fails once -> makeRoom retries cleanly -> ok: true, 0 leak.
+      // Case 1: first 4096-byte allocation on the rows' grant fails once -> makeRoom retries cleanly -> ok: true, 0 leak.
       let refusedOnce = false;
-      const spyRetry = vi.spyOn(gov, "admit").mockImplementation(async (req) => {
-        const grant = await origAdmit(req);
-        if (req.label === "checkIntegrity") {
+      const spyRetry = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
+        const grants = await origAdmitGroup(req);
+        for (const grant of grants.filter(({ label }) => label === "checkIntegrity rows")) {
           const origAllocate = grant.allocate.bind(grant);
           vi.spyOn(grant, "allocate").mockImplementation((bytes) => {
             if (!refusedOnce && bytes === 4096) {
@@ -578,7 +660,7 @@ describe("logical index integrity verification and online reindex() self-healing
             return origAllocate(bytes);
           });
         }
-        return grant;
+        return grants;
       });
       try {
         const report = await owner.core.harness.path.checkIntegrity();
@@ -591,20 +673,22 @@ describe("logical index integrity verification and online reindex() self-healing
       }
 
       // Case 2: KeyBatch 4096-byte allocation stays refused and makeRoom returns false ->
-      // rethrows ReadDeniedError (not corrupt) and closes cursorGrant so usedBytes returns to 0.
-      const spyExhausted = vi.spyOn(gov, "admit").mockImplementation(async (req) => {
-        const grant = await origAdmit(req);
-        if (req.label === "checkIntegrity") {
+      // fails with the usual refusal (not corrupt) and closes cursorGrant so usedBytes returns to 0.
+      const spyExhausted = vi.spyOn(gov, "admitGroup").mockImplementation(async (req) => {
+        const grants = await origAdmitGroup(req);
+        for (const grant of grants.filter(({ label }) => label === "checkIntegrity rows")) {
           const origAllocate = grant.allocate.bind(grant);
           vi.spyOn(grant, "allocate").mockImplementation((bytes) =>
             bytes === 4096 ? false : origAllocate(bytes),
           );
           vi.spyOn(grant, "makeRoom").mockResolvedValue(false);
         }
-        return grant;
+        return grants;
       });
       try {
-        await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(ReadDeniedError);
+        await expect(owner.core.harness.path.checkIntegrity()).rejects.toThrow(
+          MemoryAdmissionError,
+        );
       } finally {
         spyExhausted.mockRestore();
       }
@@ -699,10 +783,10 @@ describe("shared storage-errors.ts leaf module single class identity", () => {
 });
 
 describe("B4b DEFAULT_MEMORY_LIMIT_BYTES in native-boot", () => {
-  it("defaults openNativeOwner memoryLimitBytes to DEFAULT_MEMORY_LIMIT_BYTES (256 MiB) when omitted", async () => {
-    expect(DEFAULT_MEMORY_LIMIT_BYTES).toBe(256 * 1024 * 1024);
+  it("defaults openOwner memoryLimitBytes to DEFAULT_MEMORY_LIMIT_BYTES (512 MiB) when omitted", async () => {
+    expect(DEFAULT_MEMORY_LIMIT_BYTES).toBe(512 * 1024 * 1024);
     const backend = new MemoryBackend();
-    const owner = await openNativeOwner({ backend });
+    const owner = await openOwner({ backend });
     const channel = new MessageChannel();
     const raw = new ProtocolClient();
     owner.accept(channel.port2);
@@ -728,9 +812,9 @@ describe("B4b DEFAULT_MEMORY_LIMIT_BYTES in native-boot", () => {
       const backend = new MemoryBackend();
       const acquire = vi.spyOn(backend, "acquire");
       try {
-        await expect(
-          openNativeOwner({ backend, memoryLimitBytes: value as number }),
-        ).rejects.toThrow(/memoryLimitBytes/u);
+        await expect(openOwner({ backend, memoryLimitBytes: value as number })).rejects.toThrow(
+          /memoryLimitBytes/u,
+        );
         expect(acquire).not.toHaveBeenCalled();
       } finally {
         acquire.mockRestore();

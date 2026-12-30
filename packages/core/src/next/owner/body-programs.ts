@@ -4,11 +4,15 @@ import type { CatalogView } from "../access/catalog.js";
 import type { TriggerBody } from "../access/trigger-def.js";
 import type { PhysicalPlan } from "../ir/ir.js";
 import type { ByteCharge } from "../vector/varlen.js";
+import type { Batch, FlatVector } from "../vector/vector.js";
+import type { SnapshotImpl } from "../write/view.js";
+import { BodyRowsProgram, bodyRowsTuning, type BodyRowsRequest } from "./body-rows.js";
 import {
   NativeInputProgram,
   nativeInputProgramBytes,
   NATIVE_INPUT_HANDLE_BYTES,
 } from "./native-input.js";
+import { mergeClauses } from "./native-merge.js";
 import type { RegistryImageTable } from "./registry-images.js";
 export interface NativeBodyPlan {
   readonly body: TriggerBody | null;
@@ -36,6 +40,10 @@ export function nativeBodyProgramMinimumBytes(plans: readonly NativeBodyPlan[]):
 }
 export class NativeBodyPrograms {
   #programs: NativeBodyProgram[] = [];
+  /** Bodies whose rows need no query; null for one that does. */
+  readonly #rows = new Map<NativeBodyProgram, BodyRowsProgram | null>();
+  /** Theirs is the memory of the one compiled query: `rows` ends them before a query runs. */
+  readonly #rowMemory: ByteCharge;
   #charge: ByteCharge | null;
   readonly #bytes: number;
   constructor(
@@ -52,13 +60,27 @@ export class NativeBodyPrograms {
       );
     if (!charge.allocate(this.#bytes)) throw new RangeError("Native body schemas must be admitted");
     this.#charge = charge;
+    const most =
+      nativeBodyProgramMinimumBytes(plans) - this.#bytes - NATIVE_INPUT_HANDLE_BYTES * plans.length;
+    let used = 0;
+    this.#rowMemory = {
+      allocate: (bytes) => {
+        if (used + bytes > most || !charge.allocate(bytes)) return false;
+        used += bytes;
+        return true;
+      },
+      free: (bytes) => {
+        used -= bytes;
+        charge.free(bytes);
+      },
+    };
     try {
       let id = Number.MAX_SAFE_INTEGER;
       for (const entry of plans) {
         const root = entry.plan.root;
         if (
           root.op !== "modify" ||
-          !["insert", "update", "delete"].includes(root.kind) ||
+          !(["insert", "update", "delete"].includes(root.kind) || mergeClauses(entry.plan)) ||
           root.onConflict ||
           root.returning ||
           entry.plan.columns.length
@@ -103,7 +125,43 @@ export class NativeBodyPrograms {
     if (!p) throw new TypeError("Foreign native body program");
     return p;
   }
+  /** The plan of a body this command can run; null for any other. */
+  planOf(body: TriggerBody): PhysicalPlan | null {
+    return this.#programs.find((p) => p.body === body)?.plan ?? null;
+  }
+  /** The rows of a body's query for one firing, or null where only the query can tell. */
+  async rows(
+    program: NativeBodyProgram,
+    values: readonly FlatVector[],
+    view: SnapshotImpl,
+    request: BodyRowsRequest,
+  ): Promise<readonly Batch[] | null> {
+    const { body, plan } = program;
+    if (body === null || !bodyRowsTuning.enabled) return null;
+    let rows = this.#rows.get(program);
+    if (rows === undefined) {
+      const compile = () => BodyRowsProgram.compile(body, plan, view, this.#rowMemory, request);
+      rows = compile();
+      if (rows === null && this.#closeRows()) rows = compile();
+      this.#rows.set(program, rows);
+    }
+    const batches = rows === null ? null : await rows.rows(values, view);
+    if (batches === null) this.#closeRows();
+    return batches;
+  }
+  /** Whether there were any to close. */
+  #closeRows(): boolean {
+    let closed = false;
+    for (const [program, rows] of this.#rows) {
+      if (rows === null) continue;
+      rows.close();
+      this.#rows.delete(program);
+      closed = true;
+    }
+    return closed;
+  }
   async close(): Promise<void> {
+    this.#closeRows();
     for (const p of this.#programs) await p.input.close();
     this.#programs = [];
     if (this.#charge) {

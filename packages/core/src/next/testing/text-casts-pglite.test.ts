@@ -6,24 +6,11 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReach, NUMBER_TEXT_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
-
-function sqlStateOf(error: unknown): string | null {
-  if (typeof error === "object" && error !== null) {
-    if ("sqlState" in error && typeof error.sqlState === "string") return error.sqlState;
-    if ("code" in error && typeof error.code === "string") return error.code;
-  }
-  return null;
-}
-
-function asText(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean")
-    return String(value);
-  return JSON.stringify(value);
-}
+import { asText, sqlStateOf } from "./sql-assert.test-support.js";
 
 describe("1.0 text input casts & timestamp->time vs PGlite", () => {
   let pg: PGlite;
@@ -205,5 +192,224 @@ describe("1.0 text input casts & timestamp->time vs PGlite", () => {
         { seed, numRuns: 20 },
       );
     },
+  );
+
+  /** Number text as people write it, at the limits of each type, and what no type takes. */
+  const digits = fc.oneof(
+    fc.integer({ min: 0, max: 99999 }).map(String),
+    fc.bigInt(0n, 10n ** 15n).map(String),
+    fc.constantFrom("0", "00", "007", "32767", "32768", "2147483647", "2147483648"),
+    fc.constantFrom("999999999999999", "9007199254740993", "9223372036854775807"),
+  );
+  const whole = fc.tuple(fc.constantFrom("", "", "", "-", "+"), digits).map((x) => x.join(""));
+  const fraction = fc
+    .tuple(whole, fc.stringMatching(/^\d{1,12}$/u))
+    .map(([integer, rest]) => `${integer}.${rest}`);
+  const spelled = fc.oneof(
+    fc.tuple(fc.constantFrom(" ", ""), whole, fc.constantFrom(" ", "\t")).map((x) => x.join("")),
+    fc.constantFrom("5.", ".5", "-.5", "1e3", "12E-2", "0x1F", "1_000", "NaN", "Infinity"),
+  );
+  const refused = fc.constantFrom(
+    "7.",
+    "",
+    "-",
+    ".",
+    "1.2.3",
+    "--1",
+    "1-",
+    "1 2",
+    "12a",
+    "é1",
+    "1:2",
+  );
+  const TYPES = ["SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION", "NUMERIC"] as const;
+  const DECIMALS = ["NUMERIC(9,2)", "NUMERIC(38,20)", "NUMERIC(5)", "NUMERIC(4,-2)"] as const;
+
+  it.each(seedsFor("number-text-pglite", [0xca57, 0xca58]))(
+    "reads a column of number text as PostgreSQL does (seed %i)",
+    async (seed) => {
+      const reach = createReach<string>("number text", NUMBER_TEXT_REACH);
+      const outcome = async (run: () => Promise<unknown>): Promise<unknown> => {
+        try {
+          return await run();
+        } catch (error) {
+          return sqlStateOf(error) ?? String(error);
+        }
+      };
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom(...TYPES, ...DECIMALS),
+          fc.array(
+            fc.oneof(
+              { weight: 12, arbitrary: whole },
+              { weight: 8, arbitrary: fraction },
+              { weight: 2, arbitrary: spelled },
+              { weight: 1, arbitrary: fc.constant(null) },
+            ),
+            { minLength: 1, maxLength: 40 },
+          ),
+          fc.option(refused, { freq: 8, nil: undefined }),
+          async (type, drawn, bad) => {
+            reach.beginHistory();
+            const integral = type.includes("INT");
+            // Mostly text the type takes: one refusal hides every other row.
+            const texts = drawn.map((text) =>
+              integral && text !== null && bad === undefined ? text.replace(/\..*$/u, "") : text,
+            );
+            if (bad !== undefined) texts.push(bad);
+            const rows = texts.map(
+              (text, id) => `(${String(id)},${text === null ? "NULL" : `'${text}'`})`,
+            );
+            for (const store of [pg, db]) {
+              const run = (sql: string): Promise<unknown> =>
+                store === pg ? pg.query(sql) : db.execute(sql);
+              await run("DELETE FROM raw_text");
+              await run(`INSERT INTO raw_text VALUES ${rows.join(",")}`);
+            }
+            // The double shows a zero's sign, which the types without one must not keep.
+            const cast = `CAST(val AS ${type})`;
+            const sql = `SELECT CAST(${cast} AS TEXT) v,CAST(CAST(${cast} AS DOUBLE PRECISION) AS TEXT) f FROM raw_text ORDER BY id`;
+            const expected = await outcome(async () => (await pg.query(sql)).rows);
+            const actual = await outcome(async () => (await db.query(sql)).rows());
+            expect(actual, `${sql} over ${JSON.stringify(texts)}`).toEqual(expected);
+            if (typeof expected === "string") {
+              reach.reach(`refused ${expected}`);
+              return;
+            }
+            reach.reach(
+              integral ? "integers" : type.startsWith("NUMERIC") ? "numeric" : "floating point",
+            );
+            const written = texts.filter((text) => text !== null);
+            if (written.some((text) => /^-?\d{1,15}$/u.test(text))) reach.reach("plain digits");
+            if (written.some((text) => /^\d{16,}$/u.test(text))) reach.reach("past 15 digits");
+            if (written.some((text) => /^-0+(?:\.0+)?$/u.test(text))) reach.reach("negative zero");
+            if (written.some((text) => /[^\d.-]/u.test(text))) reach.reach("another spelling");
+            if (DECIMALS.some((other) => other === type)) reach.reach("a declared scale");
+          },
+        ),
+        {
+          seed,
+          numRuns: 250,
+          examples: [
+            ["DOUBLE PRECISION", ["-0", "-0.00", "0.1", "123456.789"], undefined],
+            ["BIGINT", ["-0", "3"], undefined],
+            ["NUMERIC", ["-0", "-0.00"], undefined],
+            ["INTEGER", ["1", "2"], "7."],
+            ["BIGINT", ["1", "2"], "1.5"],
+            ["NUMERIC(5)", ["99999", "-99999"], undefined],
+            ["NUMERIC(5)", ["99999", "100000"], undefined],
+            // Rounded to a double first, each of these lands on a REAL's midpoint.
+            ["REAL", ["2.28268563747406", "3.12205708026886", "2.5"], undefined],
+            ["BIGINT", ["1", "9007199254740993", "-2", null], undefined],
+            ["NUMERIC", ["1", "-2.5", null, "9007199254740993", "3", "4"], undefined],
+            ["NUMERIC(9,2)", ["1", "9999999.99", "0.005", "-0.0"], undefined],
+          ],
+        },
+      );
+      reach.assertReached();
+    },
+    120000,
+  );
+
+  it.each(seedsFor("real-text-ties-pglite", [0xf321]))(
+    "matches PostgreSQL on REAL casts near float32 ties and scale boundaries (seed %i)",
+    async (seed) => {
+      const fixed: ReadonlyArray<string | null> = [
+        // Tie-adjacent values around float32 midpoints (both fast path s <= 12 and fallback s >= 13)
+        "2.00000525",
+        "2.00000548",
+        "-2.00000525",
+        "-2.00000548",
+        "2.000005364418",
+        "2.000005364419",
+        "2.0000053644180298",
+        "2.0000053644180297",
+        "2.0000053644180299",
+        // Actual double-rounding traps at scale 14 (15 digits) that must stay on strtof fallback
+        "1.00004643201828",
+        "1.00001460313797",
+        "-1.00004643201828",
+        "-1.00001460313797",
+        // Exact integer ties to even in float32 (2^24 + k, 2^25 + 2k)
+        "16777216",
+        "16777217",
+        "16777218",
+        "16777219",
+        "16777220",
+        "16777221",
+        "-16777217",
+        "-16777219",
+        "33554434",
+        "33554436",
+        "33554438",
+        // Exact float32 midpoints & scale boundaries (s = 0, 12, 13, 14)
+        "1.000000059604644775390625",
+        "1.000000178813934326171875",
+        "0.000000000001",
+        "0.0000000000001",
+        "0.00000000000001",
+        "999999999999999",
+        "-999999999999999",
+        "0",
+        "-0",
+        "-0.0",
+        "0.000000000000",
+        null,
+      ];
+      const rows = fixed.map((t, id) => `(${String(id)},${t === null ? "NULL" : `'${t}'`})`);
+      for (const store of [pg, db]) {
+        const run = (sql: string): Promise<unknown> =>
+          store === pg ? pg.query(sql) : db.execute(sql);
+        await run("DELETE FROM raw_text");
+        await run(`INSERT INTO raw_text VALUES ${rows.join(",")}`);
+      }
+      // Project both REAL::text and (REAL::double precision)::text so every float32 bit is checked.
+      await expectSameText(
+        "SELECT id, CAST(CAST(val AS REAL) AS TEXT) r, CAST(CAST(CAST(val AS REAL) AS DOUBLE PRECISION) AS TEXT) f FROM raw_text ORDER BY id",
+      );
+
+      // Randomized values near binary32 midpoints across scales 0..14.
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc
+              .tuple(
+                fc.integer({ min: 0, max: (1 << 23) - 1 }),
+                fc.integer({ min: -10, max: 14 }),
+                fc.integer({ min: 0, max: 14 }),
+                fc.integer({ min: -2, max: 2 }),
+                fc.boolean(),
+              )
+              .map(([offset, exp, scale, nudge, neg]) => {
+                const m = (1 << 23) + offset;
+                const mid = (2 * m + 1) * 2 ** (exp - 24);
+                const scaled = Math.round(mid * 10 ** scale) + nudge;
+                if (!Number.isFinite(scaled) || scaled <= 0 || scaled >= 1e15) return "1.5";
+                const raw = String(scaled).padStart(scale + 1, "0");
+                const dec =
+                  scale === 0
+                    ? raw
+                    : `${raw.slice(0, raw.length - scale)}.${raw.slice(raw.length - scale)}`;
+                return neg ? `-${dec}` : dec;
+              }),
+            { minLength: 10, maxLength: 50 },
+          ),
+          async (texts) => {
+            const batch = texts.map((t, id) => `(${String(id)},'${t}')`).join(",");
+            for (const store of [pg, db]) {
+              const run = (sql: string): Promise<unknown> =>
+                store === pg ? pg.query(sql) : db.execute(sql);
+              await run("DELETE FROM raw_text");
+              await run(`INSERT INTO raw_text VALUES ${batch}`);
+            }
+            await expectSameText(
+              "SELECT id, CAST(CAST(val AS REAL) AS TEXT) r, CAST(CAST(CAST(val AS REAL) AS DOUBLE PRECISION) AS TEXT) f FROM raw_text ORDER BY id",
+            );
+          },
+        ),
+        { seed, numRuns: 40 },
+      );
+    },
+    120000,
   );
 });

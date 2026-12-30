@@ -1,6 +1,6 @@
 /**
  * DDL statements to access/ `CatalogChange`s (lower/lowerer.ts `LoweredDdl`). Column types come
- * from declared names (lower/columns.ts, C5, R17.4); defaults, CHECKs and generated columns are
+ * from declared names (lower/columns.ts); defaults, CHECKs and generated columns are
  * stored as the front end's SQL text and type-checked here, against the table being defined, so
  * a bad default fails at CREATE time as in PostgreSQL. IF [NOT] EXISTS is decided against the
  * catalog version being lowered against: a no-op is `change: null`.
@@ -26,22 +26,17 @@ import {
 } from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
-import { compileNativeCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
+import { compileCheckExpression } from "../../engine/query.js";
 import { identityOptionsText } from "../../engine/catalog-ddl-sources.js";
 import { validateColumnDefault, type ColumnDefault } from "../../storage/types.js";
 import { dateMilliseconds } from "../../date-value.js";
-import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-source.js";
-import {
-  ENUM_LABEL_LIMIT,
-  ENUM_LABEL_BYTES,
-  applyDecimalTypmod,
-  decimalToFloat,
-  floatToDecimal,
-  type PhysicalType,
-  type SqlTypeDescriptor,
-} from "../types.js";
+import { defaultLiteralSql, sqlDefaultSourceOf } from "../access/catalog-default-source.js";
+import { type PhysicalType, type SqlTypeDescriptor } from "../types.js";
+import { applyDecimalTypmod, decimalToFloat, floatToDecimal } from "../numeric.js";
+import { ENUM_LABEL_LIMIT, ENUM_LABEL_BYTES } from "../catalog-grammar.js";
 import { alwaysIdentity, foreignKeyActions } from "../../engine/catalog-ddl-sources.js";
 import type { ScalarExpr } from "../ir/ir.js";
+import type { AddedDefault } from "./lowerer.js";
 import type { NativeStatement } from "./statements.js";
 import { builtInCatalogType } from "./catalog-type-names.js";
 import { utf8Length } from "../vector/varlen.js";
@@ -63,6 +58,7 @@ import {
   ruleDependencies,
   tableRowScope,
 } from "./rules.js";
+import { sqlAddedValue } from "../access/added-value.js";
 import { tableUsesObject } from "../access/catalog-dependencies.js";
 
 type CreateTable = Extract<CompiledStatement, { kind: "create-table" }>;
@@ -82,8 +78,7 @@ export interface TableDefinition {
   }>;
 }
 
-export function defaultSqlOf(value: ColumnDefault | undefined, _column: string): string | null {
-  void _column;
+export function defaultSqlOf(value: ColumnDefault | undefined): string | null {
   if (value === undefined) return null;
   if (value.kind === "autoincrement") return null; // The owned sequence is declared separately.
   return value.kind === "literal" ? defaultLiteralSql(value.value) : value.sql;
@@ -91,7 +86,7 @@ export function defaultSqlOf(value: ColumnDefault | undefined, _column: string):
 
 /**
  * The declared descriptor of a schema-DSL column, which names no SQL type: `column.integer()` is
- * INTEGER and `column.number()` DOUBLE PRECISION (R17.3).
+ * INTEGER and `column.number()` DOUBLE PRECISION.
  */
 function withSchemaWidths(column: FrontEndColumn): FrontEndColumn {
   if (
@@ -121,7 +116,7 @@ function checkColumns(
   name: string,
   columns: ReadonlyArray<{ readonly name: string }>,
 ): number[] {
-  const expression = compileWithDeclaredTypes(() => compileNativeCheckExpression(sql, name));
+  const expression = compileCheckExpression(sql, name);
   const names = [...new Set(ruleReferences(expression).map((reference) => reference.name))];
   return positionsOf(names, columns, `CHECK ${name}`);
 }
@@ -235,7 +230,7 @@ function tableDefinition(statement: CreateTable): TableDefinition {
 
 /**
  * A schema-DSL name reaches the catalog without SQL text, so it gets the tokenizer's refusal of
- * NUL here: no catalog name can then equal a name the engine mints (`mint`, #109).
+ * NUL here: no catalog name can then equal a name the engine mints (`mint`).
  */
 export function schemaName(name: string): string {
   if (name.includes(NUL))
@@ -307,6 +302,23 @@ function identityColumnSpec(
   };
 }
 
+/** One table's constraints have different names (42710). A schema may repeat a UNIQUE's name. */
+function requireDistinctConstraints(definition: TableDefinition, source: "sql" | "schema"): void {
+  const seen = new Set<string>();
+  for (const { name } of [
+    ...(definition.checks ?? []),
+    ...(definition.foreignKeys ?? []),
+    ...((source === "sql" ? definition.uniqueConstraints : undefined) ?? []),
+  ]) {
+    if (seen.has(name))
+      throw new PlanningError(
+        `constraint "${name}" for relation "${definition.name}" already exists`,
+        "42710",
+      );
+    seen.add(name);
+  }
+}
+
 /** A table definition as the next catalog's `TableInput`. */
 export function tableInput(
   definition: TableDefinition,
@@ -343,7 +355,7 @@ export function tableInput(
         front.defaultValue,
       );
     const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
-    const defaultSource = defaultSourceOf(front.defaultValue);
+    const defaultSource = sqlDefaultSourceOf(front.defaultValue, declared);
     const identitySpec = identityColumnSpec(
       front,
       type,
@@ -357,7 +369,7 @@ export function tableInput(
       type,
       declared,
       nullable: front.nullable === true,
-      defaultSql: defaultSqlOf(front.defaultValue, front.name),
+      defaultSql: defaultSqlOf(front.defaultValue),
       ...(defaultSource === undefined ? {} : { defaultSource }),
       generatedSql: front.generatedValue?.sql ?? null,
       identitySequence: null,
@@ -381,6 +393,7 @@ export function tableInput(
     const column = columns[position];
     if (column !== undefined) column.nullable = false;
   }
+  requireDistinctConstraints(definition, source);
   const input: TableInput = {
     name: definition.name,
     ...(definition.managed === undefined ? {} : { managed: definition.managed }),
@@ -440,7 +453,7 @@ export function validateRules(input: TableInput, catalog: CatalogView): TableInp
         "42601",
       );
   const loweredRules = lowerTableRules(provisional, catalog);
-  // PostgreSQL: a generation expression must be immutable (42P17; review finding 6): no volatile
+  // PostgreSQL: a generation expression must be immutable (SQLSTATE 42P17): no volatile
   // function, sequence or statement clock.
   const scope = tableRowScope(provisional);
   for (const column of provisional.columns) {
@@ -628,8 +641,8 @@ export function missingValue(
       "42601",
     );
   // Validation uses resolved enum labels; the front end leaves a named type's labels empty.
-  // Domain normalizers return the old engine's tagged representation, which is never a
-  // native literal. Keep the source spelling for native coercion after validating it.
+  // The domain normalizer only validates here: it returns the front end's tagged text, which is
+  // never a stored value, so the source spelling is what the engine coerces.
   if (type.kind !== "decimal") {
     const target =
       type.kind === "enum" && column.sqlDomain?.kind === "enum"
@@ -759,7 +772,7 @@ function foldNumericBackfill(expr: ScalarExpr): ScalarExpr {
   );
 }
 
-function storableMissingValue(missing: FlatVector): FlatVector {
+export function storableMissingValue(missing: FlatVector): FlatVector {
   // A NUMERIC past 128 bits (only a wide coefficient can be) has no stored form yet
   // (write/columns.ts): refused here, as the memtable refuses it, before any row reads it.
   const data = missing.data;
@@ -777,23 +790,44 @@ function storableMissingValue(missing: FlatVector): FlatVector {
 export interface DdlResult {
   readonly change: CatalogChange | null;
   readonly followUp: string | null;
+  readonly added?: AddedDefault;
 }
 
 const NO_OP: DdlResult = { change: null, followUp: null };
 
 function existingTable(catalog: CatalogView, name: string): TableDef {
   const table = catalog.tableByName(name);
-  if (table === undefined) throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  if (table === undefined) {
+    refuseOtherRelation(catalog, name, "table");
+    throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  }
   return table;
 }
 
+type RelationKind = "table" | "view" | "sequence" | "index";
+
+/** What `name` is. Tables, views, sequences and indexes share one set of names. */
+export function relationKind(catalog: CatalogView, name: string): RelationKind | undefined {
+  if (catalog.tableByName(name) !== undefined) return "table";
+  if (catalog.views.some((view) => view.name === name)) return "view";
+  if (catalog.sequences.some((sequence) => sequence.name === name)) return "sequence";
+  if (catalog.tables.some((table) => table.indexes.some((index) => index.name === name)))
+    return "index";
+  return undefined;
+}
+
+/** PostgreSQL's error for a statement on a `wanted` whose name is another kind of relation. */
+function refuseOtherRelation(catalog: CatalogView, name: string, wanted: RelationKind): void {
+  const kind = relationKind(catalog, name);
+  if (kind !== undefined && kind !== wanted)
+    throw new PlanningError(
+      `"${name}" is not ${wanted === "index" ? "an" : "a"} ${wanted}`,
+      "42809",
+    );
+}
+
 export function relationExists(catalog: CatalogView, name: string): boolean {
-  return (
-    catalog.tableByName(name) !== undefined ||
-    catalog.views.some((view) => view.name === name) ||
-    catalog.sequences.some((sequence) => sequence.name === name) ||
-    catalog.tables.some((table) => table.indexes.some((index) => index.name === name))
-  );
+  return relationKind(catalog, name) !== undefined;
 }
 
 /** One DDL statement (anything `classifyStatement` calls `ddl` except CREATE TABLE AS). */
@@ -802,6 +836,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     case "drop-sequence": {
       const sequence = catalog.sequences.find((sequence) => sequence.name === statement.name);
       if (!sequence) {
+        refuseOtherRelation(catalog, statement.name, "sequence");
         if (statement.ifExists) return NO_OP;
         throw new PlanningError(`sequence "${statement.name}" does not exist`, "42P01");
       }
@@ -873,7 +908,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       const { type, declared } = declaredColumnType(front, `${table.name}.${front.name}`, catalog);
       const { columns, input } = currentInput(table);
       const namedType = type.kind === "enum" ? catalog.typeByName(type.name) : undefined;
-      const defaultSource = defaultSourceOf(front.defaultValue);
+      const defaultSource = sqlDefaultSourceOf(front.defaultValue, declared);
       const quoted = identifierSource(statement)?.quoted;
       const identitySpec = identityColumnSpec(front, type, "sql", table.name, true, quoted?.[1]);
       const added = {
@@ -881,7 +916,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         type,
         declared,
         nullable: front.nullable === true,
-        defaultSql: defaultSqlOf(front.defaultValue, front.name),
+        defaultSql: defaultSqlOf(front.defaultValue),
         ...(defaultSource === undefined ? {} : { defaultSource }),
         generatedSql: null,
         identitySequence: null,
@@ -889,16 +924,29 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         ...backfillMetadata(front.backfill, type),
         ...(namedType === undefined ? {} : { typeId: namedType.id }),
       };
-      let missing: FlatVector | null;
-      if (type.kind === "decimal" && added.defaultSql !== null) {
-        const expr = foldNumericBackfill(defaultValue(added, rulesState(catalog)).expr);
-        missing =
-          expr.op === "literal" && !isNullLiteral(expr) ? storableMissingValue(expr.value) : null;
-      } else missing = missingValue(front, type, catalog);
+      const state = rulesState(catalog);
+      const { expr } = defaultValue(added, state);
+      // A literal is already the value existing rows read; anything else is computed once, when the
+      // statement runs. A serial or identity column has no default here (a NULL literal), and
+      // write/alter-validation.ts refuses it on a table with rows.
+      const missing =
+        expr.op === "literal" && !isNullLiteral(expr)
+          ? sqlAddedValue(storableMissingValue(expr.value))
+          : null;
       const next: TableInput = { ...input, columns: [...columns, { ...added, missing }] };
       return {
         change: { kind: "alterTable", tableId: table.id, table: validateRules(next, catalog) },
         followUp: null,
+        ...(expr.op === "literal"
+          ? {}
+          : {
+              added: {
+                column: columns.length,
+                name: front.name,
+                expr,
+                volatile: state.volatile || state.sequences || state.advancingClock === true,
+              },
+            }),
       };
     }
     case "rename-column": {
@@ -958,16 +1006,17 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       };
     }
     case "create-index": {
-      if (relationExists(catalog, statement.index)) {
-        if (statement.ifNotExists === true) return NO_OP;
-        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
-      }
       const table = existingTable(catalog, statement.table);
       const columnIds = positionsOf(
         statement.columns.map((column) => column.name),
         table.columns,
         `index ${statement.index}`,
       ).map((position) => table.columns[position]?.id ?? -1);
+      // PostgreSQL looks at the table and its columns first, with IF NOT EXISTS too.
+      if (relationExists(catalog, statement.index)) {
+        if (statement.ifNotExists === true) return NO_OP;
+        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
+      }
       return {
         change: {
           kind: "createIndex",
@@ -989,6 +1038,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         .flatMap((table) => table.indexes)
         .find((entry) => entry.name === statement.index);
       if (index === undefined) {
+        refuseOtherRelation(catalog, statement.index, "index");
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`index "${statement.index}" does not exist`, "42704");
       }
@@ -1003,7 +1053,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         );
       }
       // An index a foreign key references goes only with the key (2BP01). A key's support is
-      // the primary key's index or one next/ built under a name SQL cannot spell (write/catalog.ts).
+      // the primary key's index or one the engine built under a name SQL cannot spell (write/catalog.ts).
       if (
         catalog.tables.some((table) =>
           table.foreignKeys.some((key) => key.parentIndexId === index.id),
@@ -1018,6 +1068,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     case "drop-table": {
       const table = catalog.tableByName(statement.table);
       if (table === undefined) {
+        refuseOtherRelation(catalog, statement.table, "table");
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`table "${statement.table}" does not exist`, "42P01");
       }
@@ -1052,6 +1103,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     case "drop-view": {
       const view = catalog.views.find((entry) => entry.name === statement.view);
       if (view === undefined) {
+        refuseOtherRelation(catalog, statement.view, "view");
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`view "${statement.view}" does not exist`, "42P01");
       }
@@ -1209,6 +1261,29 @@ interface DdlToken {
   readonly end: number;
 }
 
+/**
+ * Where the string constant that starts at `start` ends (`'…'`, with `''` for a quote in it, or
+ * `$tag$…$tag$`): the end of the text when it is not closed, and the next character for a `$` that
+ * starts none.
+ */
+function constantEnd(sql: string, start: number): number {
+  if (sql[start] === "$") {
+    const tag = /\$(?:[A-Za-z_]\w*)?\$/uy;
+    tag.lastIndex = start;
+    const open = tag.exec(sql)?.[0];
+    if (open === undefined) return start + 1;
+    const close = sql.indexOf(open, start + open.length);
+    return close < 0 ? sql.length : close + open.length;
+  }
+  let at = start;
+  do {
+    at = sql.indexOf("'", at + 1);
+    if (at < 0) return sql.length;
+    at += 1;
+  } while (sql[at] === "'");
+  return at;
+}
+
 function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
   const tokens: DdlToken[] = [];
   let i = 0;
@@ -1221,7 +1296,7 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
     }
     if (ch === "-" && sql[i + 1] === "-") {
       i += 2;
-      while (i < n && sql[i] !== "\n") i += 1;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i += 1;
       continue;
     }
     if (ch === "/" && sql[i + 1] === "*") {
@@ -1239,6 +1314,13 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
         }
       }
       if (depth > 0) throw new PlanningError("Unterminated block comment", "42601");
+      continue;
+    }
+    // A constant is one token, whatever it holds: its marks are not the statement's.
+    if (ch === "'" || ch === "$") {
+      const start = i;
+      i = constantEnd(sql, start);
+      tokens.push({ kind: "other", text: sql.slice(start, i), quoted: false, start, end: i });
       continue;
     }
     if (ch === '"') {
@@ -1310,6 +1392,17 @@ function tokenizeNativeDdl(sql: string, stopAfterTokens?: number): DdlToken[] {
 function ddlKw(tokens: readonly DdlToken[], at: number, word: string): boolean {
   const t = tokens[at];
   return t?.kind === "ident" && !t.quoted && t.text.toUpperCase() === word;
+}
+
+/**
+ * The query of `CREATE TABLE [IF NOT EXISTS] name AS query`, as written: the compiled statement
+ * keeps no text of it, and its follow-up INSERT must lower it again at the new catalog version.
+ */
+export function ctasQueryText(text: string): string {
+  const tokens = tokenizeNativeDdl(text);
+  const as = tokens.findIndex((_, at) => ddlKw(tokens, at, "AS"));
+  if (as < 3) throw new PlanningError("Malformed CREATE TABLE AS", "42601");
+  return text.slice(tokens[as]?.end).trim();
 }
 
 function parseDdlInt64(
@@ -1469,19 +1562,17 @@ function lowerDropTrigger(
 }
 
 /**
- * Lowers 1.0-only DDL syntax (`CREATE SEQUENCE` with options, `DROP TRIGGER [IF EXISTS] ... [ON table]`)
- * directly in next/ without expanding the released 0.x `CompiledStatement` union or parser surface.
+ * Lowers the DDL the front end's `CompiledStatement` has no form for: `CREATE SEQUENCE` with
+ * options and `DROP TRIGGER [IF EXISTS] ... [ON table]`.
  */
 export function tryLowerNativeDdl(
   text: string,
   catalog: CatalogView,
 ): { readonly command: string; readonly change: CatalogChange | null } | null {
-  if (
-    !/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/|\s)*(?:CREATE\s+SEQUENCE|DROP\s+TRIGGER|ALTER\s+TABLE)\b/iu.test(
-      text,
-    )
-  )
-    return null;
+  // Most statements end here, at their first word (or after a comment, at their second).
+  if (!/^\s*(?:CREATE|DROP|ALTER|--|\/\*)/iu.test(text)) return null;
+  const head = tokenizeNativeDdl(text, 1);
+  if (!["CREATE", "DROP", "ALTER"].some((word) => ddlKw(head, 0, word))) return null;
   const prefix = tokenizeNativeDdl(text, 10);
   const pkw = (at: number, word: string): boolean => ddlKw(prefix, at, word);
   if (pkw(0, "ALTER") && pkw(1, "TABLE")) {
@@ -1531,9 +1622,9 @@ export function tryLowerNativeDdl(
         );
       let exprSql: string | null = null;
       if (isSet) {
+        // To its last word: a semicolon or a comment behind it is not the expression's.
         exprSql = text
-          .slice(prefix[idx + 1]?.end ?? text.length)
-          .replace(/;\s*$/u, "")
+          .slice(prefix[idx + 1]?.end ?? text.length, tokenizeNativeDdl(text).at(-1)?.end)
           .trim();
         if (exprSql.length === 0)
           throw new PlanningError("DEFAULT requires an expression", "42601");
@@ -1570,6 +1661,8 @@ export function tryLowerNativeDdl(
     }
     throw new PlanningError(`Expected DEFAULT or NOT NULL after ${verb}`, "42601");
   }
+  if (!(pkw(0, "CREATE") && pkw(1, "SEQUENCE")) && !(pkw(0, "DROP") && pkw(1, "TRIGGER")))
+    return null;
   const tokens = tokenizeNativeDdl(text);
   const kw = (at: number, word: string): boolean => ddlKw(tokens, at, word);
   const foldIdent = (t: DdlToken | undefined, message: string): string => {

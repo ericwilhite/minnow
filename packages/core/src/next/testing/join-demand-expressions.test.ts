@@ -139,8 +139,7 @@ async function same(sql: string): Promise<void> {
   expect(canonical(oracleRows(result), columns), sql).toEqual(canonical(expected.rows, columns));
 }
 
-// Reviewer repros: a build column read only inside a CASE arm, in the projection and as the
-// parent join's key.
+// Build column read only inside a CASE arm, in the projection and as the parent join's key.
 it("keeps a build column read only inside a CASE arm of the projection", async () => {
   await same(
     "SELECT CASE WHEN a.v > 0 THEN b.v ELSE -1 END AS x, a.id AS aid, b.id AS bid FROM a JOIN b ON a.k = b.k ORDER BY aid, bid",

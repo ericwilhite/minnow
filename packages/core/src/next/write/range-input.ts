@@ -143,20 +143,32 @@ export class DeltaRangeInput implements RangeInput {
  * lookups stay resident); longer sequential index scans fall back to one-pass pooled buffers. */
 const CACHE_RUN_BLOCKS = 8;
 
+const MAX_BLOCK_BYTES = 4096;
+const NO_BYTES: Uint8Array = new Uint8Array(0);
+const NO_VIEW: DataView = new DataView(new ArrayBuffer(0));
+
+/**
+ * Block buffers of closed cursors, for the next ones: a lookup of many keys opens a cursor for
+ * each, and one buffer of this size takes longer to allocate than to fill. An open cursor's budget
+ * pays for its buffer (`rangeRunBytes`); these few, 128 KiB at most, are nobody's.
+ */
+const spareBuffers: DataView[] = [];
+const MAX_SPARE_BUFFERS = 32;
+
 /** One decoded block and scalar navigation, independent of the number of blocks. */
 export function rangeRunBytes(_ref: RunRef, _direction: number): number {
   void _direction;
-  return 4096 + 512 + ((_ref.encoding ?? 1) === 2 ? overflowKeyBytes(_ref) : 0);
+  return MAX_BLOCK_BYTES + 512 + ((_ref.encoding ?? 1) === 2 ? overflowKeyBytes(_ref) : 0);
 }
 export class RunRangeInput implements RangeInput {
   readonly #directory: RangeDirectory;
   readonly #keys: OverflowKeys | null;
-  #keyBytes: Uint8Array = new Uint8Array(0);
+  #keyBytes: Uint8Array = NO_BYTES;
   #extended = false;
   pending = true;
-  #buffer = new Uint8Array(4096);
-  #bytes = this.#buffer.subarray(0, 0);
-  #view = new DataView(this.#buffer.buffer);
+  // A copy of the loaded block: the cache may drop it while the cursor waits.
+  #bytes = NO_BYTES;
+  #view = NO_VIEW;
   #walk: Generator<Promise<unknown> | true, void, unknown> | null = null;
   #block = 0;
   #blocksRead = 0;
@@ -316,6 +328,46 @@ export class RunRangeInput implements RangeInput {
    * Leave the generator at the last consumed ordinal; advance resumes at its successor.
    */
   skipBlock(max: number): number {
+    return this.#skipEntries(max, this.direction > 0 ? this.#count - 1 : 0);
+  }
+  /** Consumes the entries of the current block that come before `rival`'s (all, without one) and
+   * within the range, up to `max` puts, and returns how many are puts. The current entry must be
+   * one of them. As after `skipBlock`, advance resumes at the successor. */
+  skipBefore(max: number, rival: RangeInput | null): number {
+    const step = this.direction,
+      end = step > 0 ? this.#count : -1;
+    // Steps that double, then halve: a few entries cost a few comparisons.
+    let last = this.#ordinal,
+      width = 1;
+    while ((last + width * step - end) * step < 0 && this.#before(last + width * step, rival)) {
+      last += width * step;
+      width *= 2;
+    }
+    for (; width >= 1; width = width >>> 1)
+      if ((last + width * step - end) * step < 0 && this.#before(last + width * step, rival))
+        last += width * step;
+    return this.#skipEntries(max, last);
+  }
+  /** Whether the block's entry at `ordinal` is within the range and before `rival`'s entry. */
+  #before(ordinal: number, rival: RangeInput | null): boolean {
+    const view = this.#view,
+      bytes = this.#bytes,
+      end = ordinal + 1 < this.#count ? view.getUint16(4 + ordinal * 2, true) : bytes.length;
+    let at = view.getUint16(2 + ordinal * 2, true);
+    if (at < 2 + this.#count * 2 || end > bytes.length || end - at < 8)
+      throw new StoreCorruptionError("Invalid index entry bounds");
+    while ((bytes[at++] ?? 0) >= 128 && at < end - 7);
+    if (rangeSide(this.range, bytes, at, end - 7) * this.direction > 0) return false;
+    if (rival === null) return true;
+    const row = view.getUint32(end - 7, true) + view.getUint16(end - 3, true) * 2 ** 32;
+    return (
+      (compareBytes(bytes, at, end - 7, rival.bytes(), rival.keyStart(), rival.keyEnd()) ||
+        row - rival.rowId) *
+        this.direction <
+      0
+    );
+  }
+  #skipEntries(max: number, end: number): number {
     if (this.#keys !== null) throw new TypeError("Overflow runs require exact key iteration");
     const bytes = this.#bytes,
       view = this.#view;
@@ -323,13 +375,13 @@ export class RunRangeInput implements RangeInput {
       last = this.#ordinal,
       visible = -1;
     if (this.pure && this.limit === Infinity) {
-      count = Math.min(max, this.direction > 0 ? this.#count - this.#ordinal : this.#ordinal + 1);
+      count = Math.min(max, (end - this.#ordinal) * this.direction + 1);
       last = this.#ordinal + (count - 1) * this.direction;
       visible = last;
     } else
       for (
         let ordinal = this.#ordinal;
-        ordinal >= 0 && ordinal < this.#count && count < max;
+        (end - ordinal) * this.direction >= 0 && count < max;
         ordinal += this.direction
       ) {
         const start = view.getUint16(2 + ordinal * 2, true);
@@ -430,9 +482,11 @@ export class RunRangeInput implements RangeInput {
     return skipped;
   }
   #loaded(bytes: Uint8Array): void {
-    if (bytes.length > this.#buffer.length) throw new StoreCorruptionError("Oversized index block");
-    this.#buffer.set(bytes);
-    this.#bytes = this.#buffer.subarray(0, bytes.length);
+    if (bytes.length > MAX_BLOCK_BYTES) throw new StoreCorruptionError("Oversized index block");
+    if (this.#view === NO_VIEW)
+      this.#view = spareBuffers.pop() ?? new DataView(new Uint8Array(MAX_BLOCK_BYTES).buffer);
+    this.#bytes = new Uint8Array(this.#view.buffer, 0, bytes.length);
+    this.#bytes.set(bytes);
     const stored = bytes.length < 2 ? 0 : this.#view.getUint16(0, true);
     this.#extended = (stored & EXTENDED_KEY_BLOCK) !== 0;
     if (this.#extended && this.#keys === null)
@@ -495,9 +549,10 @@ export class RunRangeInput implements RangeInput {
   close(): void {
     this.#closed = true;
     this.#keys?.close();
-    this.#buffer = new Uint8Array(0);
-    this.#bytes = this.#keyBytes = this.#buffer;
-    this.#view = new DataView(this.#buffer.buffer);
+    this.#bytes = this.#keyBytes = NO_BYTES;
+    if (this.#view !== NO_VIEW && spareBuffers.length < MAX_SPARE_BUFFERS)
+      spareBuffers.push(this.#view);
+    this.#view = NO_VIEW;
     // Resume an in-flight read so its finally releases the lease. Otherwise discard the
     // suspended entry frame now, before the caller returns its workspace credit.
     if (!this.#waiting) {

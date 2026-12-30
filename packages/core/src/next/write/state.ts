@@ -32,8 +32,8 @@ export class GroupDeletes {
   /**
    * Pays for the marks while they live: a group's table charges each resize before it allocates
    * and frees everything when emptied, pruned (folded into the bitmaps every reader uses) or
-   * cleared. #70 round 11 review, P1: a replay of a million deletes kept 29.6 MB the governor never
-   * saw; round 12 review, P1: priced at 32 B a mark, `Map`s just past a growth point held 25 MB
+   * cleared. a replay of a million deletes kept 29.6 MB the governor never
+   * saw; priced at 32 B a mark, `Map`s just past a growth point held 25 MB
    * more than they paid for.
    */
   readonly #charge: Charge;
@@ -63,11 +63,42 @@ export class GroupDeletes {
   add(groupId: number, position: number, seq: number): void {
     let marks = this.byGroup.get(groupId);
     if (marks === undefined) {
-      marks = new MarkTable(this.#charge);
+      marks = new MarkTable(this.#charge, true);
       this.byGroup.set(groupId, marks);
     }
     try {
       marks.set(position, seq);
+    } catch (error) {
+      if (marks.size === 0) this.byGroup.delete(groupId);
+      throw error;
+    }
+  }
+
+  /** Marks `positions[from … to − 1]` of `groupId` at `seq`, updating `run.to` per mark. */
+  addRun(
+    groupId: number,
+    positions: Uint16Array,
+    from: number,
+    to: number,
+    seq: number,
+    run: { to: number },
+  ): MarkTable | undefined {
+    if (from >= to) return this.byGroup.get(groupId);
+    if (this.add !== defaultGroupDeletesAdd) {
+      for (let k = from; k < to; k++) {
+        this.add(groupId, positions[k] ?? 0, seq);
+        run.to = k + 1;
+      }
+      return this.byGroup.get(groupId);
+    }
+    let marks = this.byGroup.get(groupId);
+    if (marks === undefined) {
+      marks = new MarkTable(this.#charge, true);
+      this.byGroup.set(groupId, marks);
+    }
+    try {
+      marks.setRun(positions, from, to, seq, run);
+      return marks;
     } catch (error) {
       if (marks.size === 0) this.byGroup.delete(groupId);
       throw error;
@@ -91,6 +122,12 @@ export class GroupDeletes {
     if (marks?.has(position) === true) marks.set(position, seq);
   }
 
+  /** Restamps a run of one committing transaction's marks, or every pending one. Never allocates. */
+  restampRun(groupId: number, positions: Uint16Array, from: number, to: number, seq: number): void {
+    const marks = this.byGroup.get(groupId);
+    if (marks?.restampFew(positions, from, to, seq) === false) marks.restampAllPending(seq);
+  }
+
   /** Positions of `groupId` deleted with `after < seq ≤ bound`. */
   between(groupId: number, after: number, bound: number): number[] {
     const marks = this.byGroup.get(groupId);
@@ -111,6 +148,9 @@ export class GroupDeletes {
     return size;
   }
 }
+
+// eslint-disable-next-line @typescript-eslint/unbound-method -- identity reference for addRun fast path
+const defaultGroupDeletesAdd = GroupDeletes.prototype.add;
 
 export interface TableView {
   readonly tableId: number;
@@ -160,32 +200,69 @@ export function groupDeletions(view: TableView, groupId: number, bound: number):
   return out;
 }
 
+/** How many positions `groupDeletions` lists, without listing them. */
+export function groupDeletedCount(view: TableView, groupId: number, bound: number): number {
+  const after = view.foldedThrough;
+  return (
+    (view.groupDeletes.byGroup.get(groupId)?.countBetween(after, bound) ?? 0) +
+    (view.groupSources.get(groupId)?.deletions.countBetween(after, bound) ?? 0)
+  );
+}
+
+/** Whether `groupId` has any uncommitted or newer deletions with `seq > after`. */
+export function groupHasDeletesAfter(view: TableView, groupId: number, after: number): boolean {
+  const marks = view.groupDeletes.byGroup.get(groupId);
+  if (marks !== undefined) {
+    for (const seq of marks.values()) if (seq > after) return true;
+  }
+  const source = view.groupSources.get(groupId);
+  if (source !== undefined) {
+    for (const seq of source.deletions.values()) if (seq > after) return true;
+  }
+  return false;
+}
+
 export interface WriteState {
   readonly root: ManifestRoot;
   readonly tables: ReadonlyMap<number, TableView>;
 }
 
-/** Live readers, in pin order, so publication pins are released once older readers are gone. */
+/** A release that waits for every reader from `since` to `before` (not included). */
+interface Hold {
+  readonly since: number;
+  readonly before: number;
+  readonly release: () => void;
+  /** The bytes of memory its release returns, where known. */
+  readonly bytes: (() => number) | undefined;
+  /** Its figure moves only with the resident epoch (memoized), else it is read every time. */
+  readonly resident: boolean;
+  /** Its place among all holds: releases run in this order. */
+  readonly order: number;
+}
+
+/** Live readers, so what a publication replaced is released once no reader that holds it is left. */
 export class ReaderRegistry {
   #next = 1;
   /** Bumped on every change (a reader opened or closed, a hold added or run): `blockedBytes`'s
-   * memo is valid while it stays (#71 r8 perf: every waiter was re-read on every drain). */
+   * memo is valid while it stays (every waiter was re-read on every drain). */
   #version = 0;
-  #memo: { version: number; epoch: number; readonly bytes: Map<number, number> } = {
+  #memo: { version: number; epoch: number; readonly bytes: Map<string, number> } = {
     version: -1,
     epoch: -1,
     bytes: new Map(),
   };
   readonly #live = new Set<number>();
-  /** Re-point holds (a pin and retained deltas), each waiting for every reader older than `before`,
-   * with the bytes of memory its release returns (where known). */
-  readonly #pins: Array<{
-    readonly before: number;
-    readonly release: () => void;
-    readonly bytes: (() => number) | undefined;
-    /** Its figure moves only with the resident epoch (memoized), else it is read every time. */
-    readonly resident: boolean;
-  }> = [];
+  /** Re-point holds (a pin and retained deltas) whose release has not run, in the order they came. */
+  readonly #pins = new Set<Hold>();
+  #holds = 0;
+  /**
+   * The holds that wait, by the oldest live reader that each waits for: a close looks only at those
+   * of the reader that closed. Beside one long read thousands wait, and every statement closes a
+   * reader (0.13 ms each with 20,000 waiting, when a close looked at them all).
+   */
+  readonly #waiting = new Map<number, Hold[]>();
+  /** Holds that wait for no live reader and have not run yet, the first to run last. */
+  #due: Hold[] = [];
 
   /**
    * `changed` on any change (a reader opened or closed, a hold added); `released` when what live
@@ -203,6 +280,11 @@ export class ReaderRegistry {
     return this.#version;
   }
 
+  /** The id of the next reader to open. */
+  get next(): number {
+    return this.#next;
+  }
+
   open(): number {
     const id = this.#next++;
     this.#version++;
@@ -214,6 +296,9 @@ export class ReaderRegistry {
   close(id: number): void {
     if (!this.#live.delete(id)) return;
     this.#version++;
+    const holds = this.#waiting.get(id);
+    this.#waiting.delete(id);
+    if (holds !== undefined) this.#wait(holds, id + 1);
     const released = this.#drain();
     this.changed?.();
     // Only a close that released a hold changes what live readers keep from release.
@@ -224,62 +309,89 @@ export class ReaderRegistry {
     return this.#live.size;
   }
 
+  /** The live readers that opened before reader `id` (`next`: before now). */
+  countBefore(id: number): number {
+    let count = 0;
+    // Opened in the order of their ids, and a set keeps that order.
+    for (const live of this.#live) {
+      if (live >= id) break;
+      count++;
+    }
+    return count;
+  }
+
   /** Runs `release` once every reader opened before now is closed (at once if there is none).
    * `bytes` is the memory that release returns, as it stands (`blockedBytes`). `figure`:
    * `"resident"` when that figure changes only where the resident epoch moves (a memtable's charge,
    * open run readers, a state's metadata: write/resident-epoch.ts), so `blockedBytes` may keep it;
    * `"live"` (the default) when anything else can change it (a governor grant's held bytes), so it
-   * is read on every call (#71 r10 review P2: a grant grown behind a memoized figure left a request
-   * waiting for room that could not come back). */
+   * is read on every call (a grant grown behind a memoized figure left a request
+   * waiting for room that could not come back).
+   *
+   * `since` is the first reader that can hold what is released: a view never changes, so one
+   * opened before a memtable was made cannot read it. The release does not wait for that reader:
+   * beside one long read (`checkIntegrity`, an open cursor) the key deltas of every later memtable
+   * stayed, about 400 bytes for each insert, until the writer had no memory left. */
   holdUntilOlderClose(
     release: () => void,
     bytes?: () => number,
     figure: "resident" | "live" = "live",
+    since = 0,
   ): void {
     this.#version++;
-    this.#pins.push({ before: this.#next, release, bytes, resident: figure === "resident" });
+    const resident = figure === "resident";
+    const hold = { since, before: this.#next, release, bytes, resident, order: this.#holds++ };
+    this.#pins.add(hold);
+    this.#wait([hold], since);
     if (figure === "live" && bytes !== undefined) this.#liveFigures++;
     this.#drain();
     // Kept: what live readers block grew, so a waiting request's bound changed (it may now be
     // refused, or another request served); wake the owner as any change of holdings does.
-    if (this.#pins.length > 0) {
+    if (this.#pins.size > 0) {
       this.changed?.();
       this.released?.();
     }
   }
 
   /**
-   * The memory the live readers `ids` keep from release: every hold registered after the oldest
-   * of them opened, whichever other readers keep it too (a hold returns only once every reader
-   * older than it closes, so none of it returns while any of `ids` stays open). Each hold once.
+   * The memory the live readers `ids` keep from release: every hold that waits for one of them,
+   * whichever other readers keep it too (a hold returns only once every reader it waits for
+   * closes, so none of it returns while any of `ids` stays open). Each hold once.
    */
   blockedBytes(ids: Iterable<number>): number {
-    let oldest = Infinity;
-    for (const id of ids) if (this.#live.has(id) && id < oldest) oldest = id;
-    if (oldest === Infinity) return 0;
-    // Depends on the oldest live reader alone: memoized by it until anything changes. A hold's
-    // bytes are a live figure (a memtable's charge, open run readers, a state's metadata): the
-    // memo is kept under the resident epoch too, which each of those moves (resident-epoch.ts).
+    const open: number[] = [];
+    for (const id of ids) if (this.#live.has(id)) open.push(id);
+    if (open.length === 0) return 0;
+    // Depends on the live readers asked for alone: memoized by them until anything changes. A
+    // hold's bytes are a live figure (a memtable's charge, open run readers, a state's metadata):
+    // the memo is kept under the resident epoch too, which each of those moves (resident-epoch.ts).
     const epoch = residentEpoch();
     if (this.#memo.version !== this.#version || this.#memo.epoch !== epoch)
       this.#memo = { version: this.#version, epoch, bytes: new Map() };
+    const waits = (pin: { readonly since: number; readonly before: number }) =>
+      open.some((id) => id >= pin.since && id < pin.before);
     // Live figures are read every time, beside the memoized resident ones.
     let live = 0;
-    for (const pin of this.#pins)
-      if (pin.before > oldest && !pin.resident) live += pin.bytes?.() ?? 0;
-    const known = this.#memo.bytes.get(oldest);
+    if (this.#liveFigures > 0)
+      for (const pin of this.#pins) if (!pin.resident && waits(pin)) live += pin.bytes?.() ?? 0;
+    const key = open.join();
+    const known = this.#memo.bytes.get(key);
     if (known !== undefined && !VERIFY_CACHED_BYTES) return known + live;
     let bytes = 0;
-    for (const pin of this.#pins)
-      if (pin.before > oldest && pin.resident) bytes += pin.bytes?.() ?? 0;
+    for (const pin of this.#pins) if (pin.resident && waits(pin)) bytes += pin.bytes?.() ?? 0;
     // Test builds read it again on every hit: a memo kept past a change throws.
     if (known !== undefined) verifyUnion(known, bytes);
-    this.#memo.bytes.set(oldest, bytes);
+    this.#memo.bytes.set(key, bytes);
     return bytes + live;
   }
 
   get heldPins(): number {
-    return this.#pins.length;
+    return this.#pins.size;
+  }
+
+  /** The memory every hold returns (`blockedBytes` of all live readers: each hold waits for one). */
+  heldBytes(): number {
+    return this.blockedBytes(this.#live);
   }
 
   /** Holds whose figure is read live (`holdUntilOlderClose`'s `"live"`): while any is registered,
@@ -289,24 +401,43 @@ export class ReaderRegistry {
   }
   #liveFigures = 0;
 
-  /** Runs every hold no live reader is older than; returns how many ran. */
+  /**
+   * Puts `holds`, none of which waits for a live reader before `from`, with the oldest one from
+   * there on that each waits for, or with those that are due.
+   */
+  #wait(holds: readonly Hold[], from: number): void {
+    let oldest: number | undefined;
+    // In the order they opened.
+    for (const id of this.#live)
+      if (id >= from) {
+        oldest = id;
+        break;
+      }
+    const due: Hold[] = [];
+    for (const hold of holds) {
+      if (oldest === undefined || oldest >= hold.before) due.push(hold);
+      else {
+        const waiting = this.#waiting.get(oldest);
+        if (waiting === undefined) this.#waiting.set(oldest, [hold]);
+        else waiting.push(hold);
+      }
+    }
+    if (due.length > 0) this.#due = [...this.#due, ...due].sort((a, b) => b.order - a.order);
+  }
+
+  /** Runs every hold that waits for no live reader, in the order they came; returns how many. */
   #drain(): number {
     let ran = 0;
-    let oldest = Infinity;
-    for (const id of this.#live) {
-      oldest = id;
-      break;
-    }
-    while (this.#pins.length > 0) {
-      const first = this.#pins[0];
-      if (first === undefined || first.before > oldest) break;
-      this.#pins.shift();
+    for (;;) {
+      // Asked for again after each: a release may close readers.
+      const due = this.#due.pop();
+      if (due === undefined) return ran;
+      this.#pins.delete(due);
       this.#version++;
-      if (!first.resident && first.bytes !== undefined) this.#liveFigures--;
-      first.release();
+      if (!due.resident && due.bytes !== undefined) this.#liveFigures--;
+      due.release();
       ran += 1;
     }
-    return ran;
   }
 }
 
@@ -344,7 +475,7 @@ export class ViewPinSpace implements PinSpace {
    */
   #version(): number | null {
     // Three counters that only grow: their sum changes when any does.
-    // A hold whose figure is read live has no version (#71 r10 review P2).
+    // A hold whose figure is read live has no version.
     return this.stateVersion === undefined || this.readers.liveFigures > 0
       ? null
       : this.readers.version + this.stateVersion() + residentEpoch();
@@ -353,10 +484,10 @@ export class ViewPinSpace implements PinSpace {
   /**
    * `PinSpace.version`: changes whenever any union of this space may change: the reader
    * registry's holds and readers, which states are pinned or current, and the resident epoch,
-   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; #77 r2
-   * review P1: left out, the knot ledger kept a union a grown hold had changed, and a knot went
-   * unrefused). NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read
-   * live (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
+   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; without
+   * it the knot ledger would keep a union a grown hold had changed, and a knot would go unrefused).
+   * NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read live
+   * (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
    */
   version(): number {
     if (this.readers.liveFigures > 0) return NaN;
@@ -381,7 +512,7 @@ export class ViewPinSpace implements PinSpace {
   union(sets: readonly PinSet[]): number {
     const one = sets.length === 1 ? sets[0] : undefined;
     // One set of this space (a waiting statement's, read on every drain pass): memoized under the
-    // space's version (#71 r9 perf: the governor re-read every waiter's pins on every pass).
+    // space's version (the governor re-read every waiter's pins on every pass).
     if (one instanceof PinsOf && one.space === this) {
       const version = this.#version();
       if (version !== null && one.version === version) {

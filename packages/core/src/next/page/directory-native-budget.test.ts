@@ -1,4 +1,4 @@
-/** R5/R25: a parsed-directory hit cannot consume the workspace admitted for its next page.
+/** A parsed-directory hit cannot consume the workspace admitted for its next page.
  * Optional frozen-runtime replay checks historical candidates with the same generated law.
  */
 import fc from "fast-check";
@@ -82,7 +82,7 @@ for (const seed of seedsFor("next-directory-native-budget", [0xb327, 0xb328]))
             return handle;
           }, fullBlobKey);
           // A historical prepared-root implementation supplies its own directory cache.
-          // Otherwise exercise the existing R15.7 parsed cache; no history is skipped.
+          // Otherwise exercise the parsed-directory cache; no history is skipped.
           const prepared = roots as typeof roots & {
             reader?: (pages: ExtentReader) => ExtentReader;
             directories?: { readonly hits: number };

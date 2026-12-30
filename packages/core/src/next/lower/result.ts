@@ -1,14 +1,13 @@
 /**
  * What lowering says about each result column beyond the IR's `OutputColumn`: the SQL type name
- * PostgreSQL would print, and how row access renders int64 values (DECISIONS.md D2, ruling R16).
+ * PostgreSQL would print, and how row access renders int64 values.
  * The owner sends these once per statement (owner/protocol.ts `WireColumnMeta` is this shape).
  */
 import type { OutputColumn } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 
 /**
- * How row access renders a column's values in JavaScript, for the types where it is a choice
- * (DECISIONS.md D2, ruling R17.1–2):
+ * How row access renders a column's values in JavaScript, for the types where it is a choice:
  * - `"bigint"`: an int8 expression with a bigint-rendered operand (a BIGINT column, SUM over
  *   BIGINT, CAST AS BIGINT, a bigint parameter); and SUM over BIGINT itself, whose physical type
  *   is `decimal(null, 0)` (exact past 2^63, PostgreSQL's NUMERIC) rendered as a JS bigint.
@@ -25,7 +24,7 @@ export interface ResultColumn extends OutputColumn {
 }
 
 /**
- * The rendering rule. `big` is whether the expression renders bigint by R17.1 (lowering tracks
+ * The rendering rule. `big` is whether the expression renders bigint (lowering tracks
  * it through every expression: lower/coerce.ts `Typed.big`).
  */
 export function renderOf(type: PhysicalType, big: boolean): IntegerRender | null {
@@ -36,7 +35,7 @@ export function renderOf(type: PhysicalType, big: boolean): IntegerRender | null
 
 /**
  * PostgreSQL's printed name of a physical type (`format_type` with a type modifier). VARCHAR(n)
- * and CHAR(n) print their width (R17.4); TEXT and VARCHAR without one print `text`. Throws for
+ * and CHAR(n) print their width; TEXT and VARCHAR without one print `text`. Throws for
  * the internal `locator` type, which is never a result.
  */
 export function sqlTypeName(type: PhysicalType): string {

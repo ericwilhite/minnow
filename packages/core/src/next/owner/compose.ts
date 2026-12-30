@@ -1,32 +1,80 @@
 import { LiveRuntime } from "../live/runtime.js";
-import { attachConstEval } from "../lower/const-eval.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import { attachConstEval } from "../lower/active-const-eval.js";
 import { evalConstScalar } from "./const-eval.js";
+import { withAddedDefault } from "./added-default.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
-import { nativeTriggerFiringEnabled } from "./native-trigger-gate.js";
-import { executeNativeCommand } from "./native-command.js";
-import { inspectReply } from "./admin-reply.js";
+import {
+  checkPlan,
+  executeNativeCommand,
+  NativeRefusal,
+  rowHooksRefusal,
+} from "./native-command.js";
+import { triggerBatchPlan, type TriggerBatchPlan } from "./trigger-batch-plan.js";
+import {
+  BatchMemoryError,
+  LEAST_BATCH_ROWS,
+  ROW_BY_ROW_ROWS,
+  TriggerBatches,
+  type TriggerBatchOptions,
+  triggerBatchTuning,
+  triggerBatchWork,
+} from "./trigger-batches.js";
+import { EarlyInsertRefusal } from "../write/referential-order.js";
+import { ActionsTogetherError, StatementImpl, type RowLimit } from "../write/transaction.js";
+import { inspectReply, type OwnedAdminReply } from "./admin-reply.js";
+import { resolveKeys } from "./resolve-keys.js";
+import {
+  checkTarget,
+  mergeKeys,
+  referenceUpdates,
+  takeSource,
+  type MergedRows,
+  type MergeKeys,
+  type MergeUpdate,
+} from "./merge-keys.js";
+import {
+  followBatchKeys,
+  followKeys,
+  followKeysBytes,
+  keyLiteral,
+  type CurrentKey,
+} from "./follow-keys.js";
+import { batchInputMinimumBytes } from "../exec/batch-input.js";
+import { followedReferences, keyTypes, tablesInKeys } from "../write/key-forwards.js";
+import { need } from "../write/bytes.js";
+import {
+  constantUses,
+  followedBody,
+  keyUses,
+  rewritten,
+  rewrittenBody,
+  withViews,
+  type FollowedBodies,
+  type FollowedBody,
+  type KeyUse,
+  type KeyUses,
+} from "../lower/key-uses.js";
+import { forwardsOf, type KeyForwards } from "../access/key-forwards.js";
+import type { MaybePromise } from "../access/key-index.js";
+import type { KeyChangeView } from "../live/key-stream.js";
 import { describeCatalog, catalogDescriptionBytes } from "./catalog-description.js";
 import { describeExplain, explainDescriptionBytes } from "./explain-description.js";
 import { StatementRules } from "../exec/statement-rules.js";
-import { registerMergeHooks, type MergeTriggerHooks } from "../exec/modify-merge.js";
-import { scalarValue } from "./result-values.js";
-import {
-  copyFixedSlot,
-  flatOf,
-  isValidSlot,
-  setValidity,
-  slotIndex,
-  validAt,
-} from "../exec/kernels/vectors.js";
-import { allocateFlat, type Batch, type FlatVector, type Vector } from "../vector/vector.js";
+import { QueryCancelledError, UnsupportedPlanError } from "../exec/errors.js";
+import { registerRowHooks, rowHooksFor } from "../exec/row-hooks.js";
+import { RunningReads, startingOver, type StartingOver } from "./starting-over.js";
+import type { ModifyRel } from "../exec/modify-returning.js";
+import { withOldRow } from "./old-row.js";
+import { rowHooksTuning, rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
+import type { FlatVector } from "../vector/vector.js";
 import type { PhysicalType } from "../types.js";
-import type { TriggerDef, TriggerEvent } from "../access/trigger-def.js";
-import { StreamDictionaries, type WireDictionary } from "./frame.js";
+import { triggersNeedOldRow, type TriggerBody } from "../access/trigger-def.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
- * port (planner.ts, B6), the executor (exec/executor.ts, B4) and the write path
- * (access/write-path.ts, B3). The protocol server (server.ts) drives it; nothing here knows about
+ * port (planner.ts), the executor (exec/executor.ts) and the write path
+ * (access/write-path.ts). The protocol server (server.ts) drives it; nothing here knows about
  * ports, frames on the wire or the ledger's routing.
  *
  * ## What a statement does, by kind and session state
@@ -39,9 +87,9 @@ import { StreamDictionaries, type WireDictionary } from "./frame.js";
  * | SHOW / SET        | a one-row result / nothing                                  | same                                         |
  *
  * ## Session transaction state (PostgreSQL's)
- * - `idle` → BEGIN → `open`. A read-write BEGIN takes the writer slot at once (ruling R11.2);
- *   BEGIN READ ONLY takes no snapshot: its first statement that needs one pins it for the whole
- *   transaction, as PostgreSQL does (`#takeSnapshot`; `pinSnapshot` pins it at once).
+ * - `idle` → BEGIN → `open`. A read-write BEGIN takes the writer slot at once; BEGIN READ ONLY
+ *   takes no snapshot: its first statement that needs one pins it for the whole transaction, as
+ *   PostgreSQL does (`#takeSnapshot`; `pinSnapshot` pins it at once).
  * - A failing statement inside `open` → `failed` (25P02 for every later statement) until ROLLBACK,
  *   or ROLLBACK TO a savepoint, which reopens it. COMMIT of a failed transaction rolls back and
  *   reports `ROLLBACK`, as PostgreSQL does.
@@ -49,16 +97,18 @@ import { StreamDictionaries, type WireDictionary } from "./frame.js";
  *   `TransactionIdleTimeoutError` until ROLLBACK (succeeds) or COMMIT (fails, commits nothing);
  *   either ends it.
  *
- * ## The commit boundary (ruling R9)
+ * ## The commit boundary
  * `Run.reachedCommit` turns true just before `WriteTransaction.commit()` is called. Before it, the
  * run's signal aborts it (the execution cancels, the transaction rolls back); from it on the
- * signal is ignored.
+ * signal is ignored. If an autocommit commit is refused cleanly with `MemoryAdmissionError` before
+ * any WAL append or sequence side-effect and retries once after idle-writer reclaim, `reachedCommit`
+ * resets to false until the retry reaches commit.
  *
- * ## The synchronous point read (ruling R6)
+ * ## The synchronous point read
  * `runNow` serves a `pointRead` query in an idle session (or a read-only transaction) inside the
- * call: pin, bind, `execute`; when B4 reports `state === "executed"` on return and the delivery
- * rule needs no wait, it polls the frames, releases the pin and returns them. Otherwise the
- * started execution continues as an ordinary `Run`: nothing is executed twice.
+ * call: pin, bind, `execute`; when the executor reports `state === "executed"` on return and the
+ * delivery rule needs no wait, it polls the frames, releases the pin and returns them. Otherwise
+ * the started execution continues as an ordinary `Run`: nothing is executed twice.
  */
 import { ftsValue, FTS_WORKSPACE_BYTES } from "../exec/fts-value.js";
 import { ftsSemantics } from "../fts-config.js";
@@ -72,7 +122,14 @@ import {
 } from "../../engine/schema-wire.js";
 import { migrateCatalog, type MigrationOptions } from "./catalog-migration.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
-import type { Statement, TableRules } from "../access/modify.js";
+import {
+  ConstraintError,
+  RepeatedTargetError,
+  type ReferentialActions,
+  type Statement,
+  type StatementForwarding,
+  type TableRules,
+} from "../access/modify.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type {
   Savepoint,
@@ -93,6 +150,7 @@ import { PlanningError } from "../lower/errors.js";
 import { nullLiteral } from "../lower/literals.js";
 import { resultColumn } from "../lower/result.js";
 import { createExecutor } from "../exec/create.js";
+import { compileFastPoint } from "../exec/fast-point.js";
 import { bindParameter } from "../exec/parameters.js";
 import { compileTableRules } from "../exec/rules.js";
 import { ResultChannel, type ResultFrame, type ResultStream } from "../exec/result.js";
@@ -109,7 +167,7 @@ import {
   failedStatementTakesSnapshot,
 } from "../lower/snapshot-rule.js";
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
-import type { LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -121,8 +179,16 @@ import {
 } from "./transaction-modes.js";
 import { RuleCache } from "./rule-cache.js";
 import { PlanCache } from "./plan-cache.js";
+import {
+  bindLiveGate,
+  createLiveGateEvaluator,
+  type BoundLiveGate,
+  type CachedPlanGate,
+} from "../exec/live-gate-eval.js";
 import type {
   EngineSession,
+  LiveGateEvaluator,
+  LiveQueryGate,
   OwnerEngine,
   PlannedStatement,
   Run,
@@ -142,15 +208,19 @@ import type { WireInputColumn } from "./frame.js";
 import type { OwnerLedger } from "./outcomes.js";
 import type {
   LoweredModify,
+  LoweredQuery,
   LoweredStatement,
   StatementPlanner,
   PlannerContext,
 } from "./planner.js";
-import type {
-  TransactionState,
-  WireColumnMeta,
-  WireUpsertConflictWhere,
-  WireValue,
+import {
+  DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+  type TransactionState,
+  type BatchWrite,
+  type WireColumnMeta,
+  type WireUpsertConflictWhere,
+  type WireValue,
+  type ResolvedKeys,
 } from "./protocol.js";
 
 export interface ComposeOptions {
@@ -161,7 +231,7 @@ export interface ComposeOptions {
   readonly planner: StatementPlanner;
   /**
    * The planning statistics lowering costs plans with (lower/statistics.ts), read synchronously
-   * per table; the write path provides them (ruling R17.7). Default: reads `writePath.statistics`.
+   * per table from the write path. Default: reads `writePath.statistics`.
    */
   readonly statistics?: PlanningStatistics;
   /** The executor's per-row costs the cost model reads; default the executor's own. */
@@ -231,6 +301,110 @@ function emptyStream(): ResultStream {
   return channel;
 }
 
+/** A run whose beginning is still being prepared; it changes nothing itself. */
+function deferredRun(columns: readonly WireColumnMeta[], beginning: Promise<Run>): Run {
+  const stream = new DeferredStream(toOutputColumns(columns));
+  const run = makeRun(stream, false, columns);
+  run.done = beginning.then(
+    (begun) => {
+      if (begun.columns !== undefined) run.columns = begun.columns;
+      if (begun.catalogVersion !== undefined) run.catalogVersion = begun.catalogVersion;
+      stream.attach(begun.results);
+      return begun.done;
+    },
+    (error: unknown) => {
+      stream.fail(error);
+      throw error;
+    },
+  );
+  run.done.catch(() => undefined);
+  run.cleaned = beginning.then(
+    (begun) => begun.cleaned,
+    () => undefined,
+  );
+  return run;
+}
+
+/** A statement as it runs. */
+interface Bound<Lowered> {
+  readonly lowered: Lowered;
+  readonly params: readonly WireValue[];
+  /** True when at least one key named by this query resolved through a stored forward at its snapshot. */
+  readonly hasForwards?: boolean;
+  /** A batch write's rows, when they are not the caller's, and what gives back their memory. */
+  readonly input?: BatchInput;
+  readonly release?: () => void;
+}
+/**
+ * The statement with the current keys in place of the retired ones it names, at a read's snapshot
+ * or at a statement of the writing transaction; null when it can name none.
+ */
+type Follow<Lowered> = (view: Snapshot, writer: boolean) => Promise<Bound<Lowered>> | null;
+
+/** An autocommit write whose statement runs. */
+interface StartedWrite {
+  readonly executed: Promise<{
+    command: string;
+    rowCount: number | null;
+    counts: Record<string, number> | null;
+    tables: readonly number[];
+  }>;
+  readonly results?: ResultStream;
+  /** Updated output columns if the statement re-lowered against `tx.catalog`. */
+  readonly columns?: readonly WireColumnMeta[];
+  /** Catalog version the statement actually lowered against. */
+  readonly catalogVersion?: number;
+  readonly acknowledge: () => void;
+  readonly abort: (reason: unknown) => void;
+  /** The statement's execution has given back its resources (`Run.cleaned`). */
+  readonly settled?: () => Promise<void>;
+  /** Grants/pins held by the execution across `tx.commit()` (autocommit `atCommit` RETURNING). */
+  readonly holdings?: () => StatementHoldings;
+  /** True if the execution advanced/observed any non-transactional sequence LSN. */
+  readonly usedSequence?: () => boolean;
+  /** `NativeRun.refused`. */
+  readonly refused?: () => boolean;
+}
+
+/** What is left of a `mergeKey` once the source row is gone. */
+interface Merged {
+  readonly rows: MergedRows;
+  readonly updates: readonly MergeUpdate[];
+}
+
+interface Followed {
+  readonly statement: PlannedStatement;
+  readonly params: readonly WireValue[];
+  readonly hasForwards?: boolean;
+}
+const kindChanged = () => new PlanningError("Statement kind changed after catalog update", "0A000");
+function boundQuery({ statement, params, hasForwards }: Followed): Bound<LoweredQuery> {
+  const { lowered } = statement;
+  if (lowered.kind !== "query") throw kindChanged();
+  return {
+    lowered,
+    params: boundParameters(statement, params),
+    ...(hasForwards === true ? { hasForwards: true } : {}),
+  };
+}
+/** Tables whose key forwards can resolve any key comparison in `uses` (including FK parents). */
+function forwardedTablesOf(catalog: CatalogView, uses: readonly KeyUse[]): ReadonlySet<number> {
+  const roots: number[] = [];
+  for (const { tableId, columnIds } of uses) {
+    roots.push(tableId);
+    const table = catalog.table(tableId);
+    if (table !== undefined) {
+      for (const { parent } of followedReferences(catalog, table, columnIds)) roots.push(parent.id);
+    }
+  }
+  return tablesInKeys(catalog, roots);
+}
+function boundModify({ statement, params }: Followed): Bound<LoweredModify> {
+  const { lowered } = statement;
+  if (lowered.kind !== "modify") throw kindChanged();
+  return { lowered, params: boundParameters(statement, params) };
+}
+
 /** One frame of text values, for SHOW. */
 function oneTextRow(column: WireColumnMeta, value: string): ResultStream {
   const channel = new ResultChannel(toOutputColumns([column]));
@@ -256,28 +430,48 @@ function oneTextRow(column: WireColumnMeta, value: string): ResultStream {
  * A result stream available before its execution exists (a write waits for the writer slot
  * first): it forwards to the execution's stream once attached.
  */
-class DeferredStream implements ResultStream {
-  readonly columns: readonly OutputColumn[];
+export class DeferredStream implements ResultStream {
+  columns: readonly OutputColumn[];
   #target: ResultStream | null = null;
   #failure: unknown = null;
   #failed = false;
   #cancelled: { reason: unknown } | null = null;
+  #onCancel: ((reason: unknown) => void) | null = null;
+  #paced = false;
   #waiting: Array<() => void> = [];
 
   constructor(columns: readonly OutputColumn[]) {
     this.columns = columns;
   }
 
+  /** Updates column metadata when an autocommit statement re-lowers against a newer catalog. */
+  setColumns(columns: readonly OutputColumn[]): void {
+    if (this.#target === null) this.columns = columns;
+  }
+
   /** Attaches the stream once; later calls are ignored. */
   attach(target: ResultStream): void {
     if (this.#target !== null || this.#failed) return;
     this.#target = target;
+    this.#onCancel = null;
+    if (this.#paced) target.pacedByCaller?.();
     if (this.#cancelled !== null) target.cancel(this.#cancelled.reason);
     this.#wake();
   }
 
+  /** Forwards pre-attachment cancellations to the active attempt (`#autocommit`). */
+  setCancelHook(hook: ((reason: unknown) => void) | null): void {
+    this.#onCancel = hook;
+    if (this.#cancelled !== null && hook !== null) hook(this.#cancelled.reason);
+  }
+
+  get isCancelled(): boolean {
+    return this.#cancelled !== null;
+  }
+
   fail(error: unknown): void {
     if (this.#target !== null) return;
+    this.#onCancel = null;
     this.#failed = true;
     this.#failure = error;
     this.#wake();
@@ -302,7 +496,15 @@ class DeferredStream implements ResultStream {
 
   cancel(reason?: unknown): void {
     if (this.#target !== null) this.#target.cancel(reason);
-    else this.#cancelled ??= { reason };
+    else {
+      this.#cancelled ??= { reason };
+      this.#onCancel?.(reason);
+    }
+  }
+
+  pacedByCaller(): void {
+    if (this.#target !== null) this.#target.pacedByCaller?.();
+    else this.#paced = true;
   }
 }
 
@@ -488,6 +690,8 @@ class ComposedEngine implements CatalogOwnerEngine {
   readonly #now: () => number;
   readonly #plans: PlanCache<CachedPlan>;
   readonly #sessionPlans = new Set<PlanCache<PlannedStatement>>();
+  /** Of the statements that ran while a key was retired. */
+  readonly #keyUses: PlanCache<{ readonly uses: KeyUses | null }>;
   #statistics: PlanningStatistics;
   /** Compiled table rules for the committed catalog (rule-cache.ts). */
   readonly #rules: RuleCache;
@@ -495,6 +699,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   readonly #commitListeners = new Set<(tables: readonly number[]) => void>();
   #queryId = 0;
   #sessionId = 0;
+  readonly runningReads = new RunningReads();
 
   constructor(options: ComposeOptions) {
     attachConstEval(options.planner, evalConstScalar);
@@ -504,12 +709,14 @@ class ComposedEngine implements CatalogOwnerEngine {
       render: ftsValue,
     });
     this.#options = { ...options, executor: options.executor ?? createExecutor() };
-    this.#now = options.now ?? Date.now;
+    // Read at each call: a test may put another clock in place once the database is open.
+    this.#now = options.now ?? (() => Date.now());
     this.#statistics = options.statistics ?? {
       table: (tableId) => this.#options.writePath.statistics(tableId),
     };
     this.#rules = new RuleCache(options.governor);
     this.#plans = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
+    this.#keyUses = new PlanCache(options.governor, options.planCacheSize, options.planCacheBytes);
   }
 
   get snapshots(): OwnerSnapshotOperations | undefined {
@@ -518,6 +725,7 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   installWritePath(path: WritePath): void {
     this.#plans.clear();
+    this.#keyUses.clear();
     this.#rules.clear();
     for (const cache of this.#sessionPlans) cache.close();
     this.#sessionPlans.clear();
@@ -595,17 +803,126 @@ class ComposedEngine implements CatalogOwnerEngine {
     return ++this.#queryId;
   }
 
+  /** Per plan, for the catalog it last ran against; the stored bodies' plans, per catalog. */
+  readonly #triggerBatches = new WeakMap<
+    PhysicalPlan,
+    { readonly catalog: CatalogView; readonly plan: TriggerBatchPlan | null }
+  >();
+  readonly #triggerBodies = new WeakMap<CatalogView, Map<TriggerBody, PhysicalPlan | null>>();
+  readonly #liveGates = new WeakMap<PhysicalPlan, CachedPlanGate>();
+
+  /** Derives or retrieves the skip gate for `plan` and binds `params`. */
+  liveGate(
+    plan: PhysicalPlan,
+    reads: readonly number[],
+    catalog: CatalogView,
+    params: readonly WireValue[],
+  ): LiveQueryGate | null {
+    return bindLiveGate(plan, reads, catalog, params, this.#liveGates);
+  }
+
+  /** Per-dispatch evaluator for live-query skip gates. */
+  createGateEvaluator(
+    maxRows: number,
+    charge: { allocate(bytes: number): boolean; free(bytes: number): void },
+  ): LiveGateEvaluator {
+    const evaluator = createLiveGateEvaluator(maxRows, charge);
+    return {
+      canSkip: (gate, event) => evaluator.canSkip(gate as BoundLiveGate, event),
+      close: () => evaluator.close(),
+    };
+  }
+
+  /** How the row triggers of `plan` run in batches, or null when it runs row by row. */
+  triggerBatchPlan(
+    plan: PhysicalPlan,
+    catalog: CatalogView,
+    rules: (tableId: number) => TableRules,
+    bodies: FollowedBodies | null = null,
+  ): TriggerBatchPlan | null {
+    if (!triggerBatchTuning.enabled) return null;
+    // Its plan is good for this statement only.
+    if (bodies !== null) return this.#planTriggerBatches(plan, catalog, rules, bodies);
+    const known = this.#triggerBatches.get(plan);
+    if (known?.catalog === catalog) return known.plan;
+    const batches = this.#planTriggerBatches(plan, catalog, rules);
+    this.#triggerBatches.set(plan, { catalog, plan: batches });
+    return batches;
+  }
+
+  #planTriggerBatches(
+    plan: PhysicalPlan,
+    catalog: CatalogView,
+    rules: (tableId: number) => TableRules,
+    followed: FollowedBodies | null = null,
+  ): TriggerBatchPlan | null {
+    let plans = this.#triggerBodies.get(catalog);
+    if (plans === undefined || followed !== null) {
+      plans = new Map<TriggerBody, PhysicalPlan | null>(plans);
+      if (followed === null) this.#triggerBodies.set(catalog, plans);
+      else for (const body of followed.keys()) plans.delete(body);
+    }
+    const known = plans;
+    try {
+      return triggerBatchPlan(plan, {
+        catalog,
+        rules,
+        defaults: (table) => this.#options.planner.lowerTableRules(table, catalog).defaults ?? [],
+        lower: (body) => {
+          let lowered = known.get(body);
+          if (lowered === undefined) {
+            const { sql, catalog: read } = followedBody(followed, body, catalog);
+            const result = this.#options.planner.lower(sql, {
+              ...this.#context(read),
+              parameterTypes: body.bindings.map((binding) => binding.type),
+            });
+            lowered = result.kind === "modify" ? result.plan : null;
+            if (lowered !== null) checkPlan(lowered);
+            known.set(body, lowered);
+          }
+          return lowered;
+        },
+      });
+    } catch {
+      return null; // Whatever it is, the row path meets it again and says so.
+    }
+  }
+
   nextSessionId(): number {
     return ++this.#sessionId;
   }
 
-  #context(catalog: CatalogView): PlannerContext {
-    return { catalog, statistics: this.#statistics, costs: this.#options.costs ?? EXECUTOR_COSTS };
+  #context(catalog: CatalogView, parameterTypes?: readonly PhysicalType[]): PlannerContext {
+    return {
+      catalog,
+      statistics: this.#statistics,
+      costs: this.#options.costs ?? EXECUTOR_COSTS,
+      capBytes: this.#options.governor.capBytes,
+      ...(parameterTypes === undefined ? {} : { parameterTypes }),
+    };
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */
-  lower(text: string, catalog: CatalogView): PlannedStatement {
-    return toPlanned(this.#options.planner.lower(text, this.#context(catalog)));
+  lower(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    return toPlanned(this.#options.planner.lower(text, this.#context(catalog, parameterTypes)));
+  }
+
+  /** Where a planned statement compares keys with constants (lower/key-uses.ts). */
+  keyUses(statement: PlannedStatement, catalog: CatalogView): KeyUses | null {
+    const read = () => keyUses(statement.text, catalog, statement.parameters);
+    // Another catalog of the same version is a transaction's own.
+    if (catalog !== this.#options.writePath.catalog) return read();
+    const key = `${String(catalog.version)}\u0000${statement.text}`;
+    let known = this.#keyUses.get(key);
+    if (known === undefined) {
+      known = { uses: read() };
+      this.#keyUses.set(key, known);
+    }
+    return known.uses;
   }
 
   #drifted(statement: LoweredStatement): boolean {
@@ -617,8 +934,12 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
-  plan(text: string, catalog: CatalogView = this.#options.writePath.catalog): PlannedStatement {
-    const context = this.#context(catalog);
+  plan(
+    text: string,
+    catalog: CatalogView = this.#options.writePath.catalog,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    const context = this.#context(catalog, parameterTypes);
     const paramTypes =
       context.parameterTypes === undefined ? "[]" : JSON.stringify(context.parameterTypes);
     const prefix = `${String(catalog.version)}\u0000${paramTypes}\u0000`;
@@ -633,35 +954,38 @@ class ComposedEngine implements CatalogOwnerEngine {
       !this.#drifted(exact.lowered)
     )
       return exact;
-    const parameterized = this.#options.planner.parameterize(text);
-    if (parameterized !== null) {
-      const key = `${prefix}normalized\u0000${parameterized.key}`;
-      let cached = this.#plans.get(key);
-      if (cached?.kind === "parameterized" && this.#drifted(cached.template.statement)) {
-        this.#plans.delete(key);
-        cached = undefined;
+    for (let dml = true; ; dml = false) {
+      const parameterized = this.#options.planner.parameterize(text, dml);
+      if (parameterized !== null) {
+        const key = `${prefix}normalized\u0000${parameterized.key}`;
+        let cached = this.#plans.get(key);
+        if (cached?.kind === "parameterized" && this.#drifted(cached.template.statement)) {
+          this.#plans.delete(key);
+          cached = undefined;
+        }
+        if (
+          cached === undefined ||
+          (cached.kind !== "parameterized" && cached.kind !== "notParameterizable")
+        ) {
+          const result = this.#options.planner.lowerParameterized(parameterized, context);
+          cached =
+            result.kind === "notParameterizable"
+              ? result
+              : {
+                  kind: "parameterized",
+                  template: result,
+                  planned: toPlanned(result.statement),
+                };
+          this.#plans.set(key, cached);
+        }
+        if (cached.kind === "parameterized")
+          return {
+            ...cached.planned,
+            text,
+            parameterization: { template: cached.template, text: parameterized },
+          };
       }
-      if (
-        cached === undefined ||
-        (cached.kind !== "parameterized" && cached.kind !== "notParameterizable")
-      ) {
-        const result = this.#options.planner.lowerParameterized(parameterized, context);
-        cached =
-          result.kind === "notParameterizable"
-            ? result
-            : {
-                kind: "parameterized",
-                template: result,
-                planned: toPlanned(result.statement),
-              };
-        this.#plans.set(key, cached);
-      }
-      if (cached.kind === "parameterized")
-        return {
-          ...cached.planned,
-          text,
-          parameterization: { template: cached.template, text: parameterized },
-        };
+      if (!dml || parameterized?.dmlSlots === undefined) break;
     }
     if (exact !== undefined) this.#plans.delete(textKey);
     const planned = toPlanned(this.#options.planner.lower(text, context));
@@ -676,6 +1000,18 @@ class ComposedEngine implements CatalogOwnerEngine {
       this.#prepared.set(plan, prepared);
     }
     return prepared;
+  }
+
+  keyChanges(): KeyChangeView {
+    const path = this.#options.writePath;
+    const pin = path.pin({ label: "key changes" });
+    return {
+      last: () => path.keyChanges.last(pin),
+      after: (ordinal, options) => path.keyChanges.after(pin, ordinal, options),
+      release: () => {
+        pin.release();
+      },
+    };
   }
 
   durable(lsn: number): Promise<void> | null {
@@ -714,9 +1050,40 @@ class ComposedEngine implements CatalogOwnerEngine {
     this.#sessionPlans.delete(cache);
   }
 
+  readonly #bodyUses = new WeakMap<CatalogView, ReadonlyMap<TriggerBody, KeyUses>>();
+
+  /** Where the trigger bodies of `catalog` compare keys with constants that no row binds. */
+  bodyKeyUses(catalog: CatalogView): ReadonlyMap<TriggerBody, KeyUses> {
+    let known = this.#bodyUses.get(catalog);
+    if (known === undefined) {
+      const named = new Map<TriggerBody, KeyUses>();
+      for (const { statements } of catalog.triggers)
+        for (const body of statements) {
+          const types = body.bindings.map(({ type }) => type);
+          const uses = keyUses(body.sql, catalog, types);
+          const constant = uses === null ? null : constantUses(uses);
+          if (constant !== null) named.set(body, constant);
+        }
+      this.#bodyUses.set(catalog, (known = named));
+    }
+    return known;
+  }
+
+  tableRows(tableId: number): number {
+    return this.#statistics.table(tableId)?.rowCount ?? 0;
+  }
+
   readSet(statement: PlannedStatement): readonly number[] {
     const lowered = statement.lowered;
-    return lowered.kind === "query" || lowered.kind === "modify" ? lowered.reads : [];
+    if (lowered.kind !== "query" && lowered.kind !== "modify") return [];
+    const { catalog, followsKeys } = this.#options.writePath;
+    // (A statement of an older catalog runs again anyway.)
+    if (!followsKeys || catalog.version !== statement.catalogVersion) return lowered.reads;
+    const uses = this.keyUses(statement, catalog)?.uses ?? [];
+    if (uses.length === 0) return lowered.reads;
+    // Also before there is a forward: the first one may concern it.
+    const named = forwardedTablesOf(catalog, uses);
+    return [...lowered.reads, ...[...named].map(forwardsOf)];
   }
 
   #live: LiveRuntime | null = null;
@@ -775,6 +1142,14 @@ class ComposedEngine implements CatalogOwnerEngine {
     context?: RunContext,
     session?: EngineSession,
   ): Promise<unknown> {
+    if (op === "resolveKeys") {
+      const [table, keys] = args;
+      if (args.length !== 2 || typeof table !== "string" || !Array.isArray(keys))
+        return Promise.reject(new TypeError("Invalid resolveKeys arguments"));
+      if (session?.resolveKeys === undefined || context === undefined)
+        return Promise.reject(new TypeError("resolveKeys requires a SQL session"));
+      return session.resolveKeys(table, keys as readonly WireValue[], context);
+    }
     if (op === "describeCatalog" || op === "explain") {
       if (
         op === "describeCatalog"
@@ -910,6 +1285,18 @@ class ComposedEngine implements CatalogOwnerEngine {
           return report;
         });
     }
+    if (op === "compact") {
+      if (args.length > 1) return Promise.reject(new TypeError("Invalid compact arguments"));
+      const rawTable = args[0] ?? null;
+      if (rawTable !== null && typeof rawTable !== "string")
+        return Promise.reject(new TypeError("Invalid compact arguments"));
+      if (this.#options.writePath.compact === undefined)
+        return Promise.reject(new TypeError("Compaction is unavailable on this write path"));
+      return this.#options.writePath.compact({
+        ...(rawTable === null ? {} : { tableName: rawTable }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+      });
+    }
     if (op === "migrate") {
       if (args.length !== 5) return Promise.reject(new TypeError("Invalid migrate arguments"));
       const [schemaJson, rawLiterals, allowDestructive, schemaOwnsDatabase, expectedVersion] = args;
@@ -967,6 +1354,7 @@ class ComposedEngine implements CatalogOwnerEngine {
       // The committed catalog's rules go with the engine, whether or not the write path closed.
       this.#rules.close();
       this.#plans.close();
+      this.#keyUses.close();
       for (const cache of this.#sessionPlans) cache.close();
       this.#sessionPlans.clear();
       await this.#options.closeStorage?.();
@@ -984,15 +1372,15 @@ function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
 function isSyncEligibleQuery(lowered: LoweredStatement): boolean {
   if (lowered.kind !== "query") return false;
   if (lowered.pointRead) return true;
+  if (lowered.plan.volatile || lowered.plan.hasRowLocking === true) return false;
   if (
-    lowered.plan.volatile ||
-    lowered.reads.length !== 0 ||
-    lowered.plan.initPlans.length !== 0 ||
-    lowered.plan.hasRowLocking === true
+    lowered.reads.length === 0 &&
+    lowered.plan.initPlans.length === 0 &&
+    (lowered.plan.root.op === "values" ||
+      (lowered.plan.root.op === "project" && lowered.plan.root.input.op === "values"))
   )
-    return false;
-  const root = lowered.plan.root;
-  return root.op === "values" || (root.op === "project" && root.input.op === "values");
+    return true;
+  return compileFastPoint(lowered.plan) !== null;
 }
 
 function toPlanned(lowered: LoweredStatement): PlannedStatement {
@@ -1017,6 +1405,8 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
 
 /** A `Run` whose `reachedCommit` the composition sets as it crosses the boundary. */
 interface MutableRun extends Run {
+  columns?: readonly WireColumnMeta[];
+  catalogVersion?: number;
   done: Promise<RunOutcome>;
   cleaned?: Promise<void> | undefined;
   reachedCommit: boolean;
@@ -1026,10 +1416,12 @@ function makeRun(
   results: ResultStream,
   commits: boolean,
   columns?: readonly WireColumnMeta[],
+  catalogVersion?: number,
 ): MutableRun {
   return {
     results,
     ...(columns === undefined ? {} : { columns }),
+    ...(catalogVersion === undefined ? {} : { catalogVersion }),
     done: Promise.resolve({ command: "", rowCount: null, counts: null, lsn: null }),
     reachedCommit: false,
     commits,
@@ -1040,6 +1432,39 @@ function failedRun(error: unknown): Run {
   const done = Promise.reject(error instanceof Error ? error : new Error(String(error)));
   done.catch(() => undefined);
   return { results: emptyStream(), done, reachedCommit: false, commits: false };
+}
+
+/** A query its caller closed early (`RunContext.closedEarly`): no rows counted, no commit. */
+function closedEarlyOutcome(command: string): RunOutcome {
+  return { command, rowCount: null, counts: null, lsn: null };
+}
+
+/**
+ * A query's failure, unless its caller closed it early: then the cancellation the close caused
+ * ends the query normally (PostgreSQL `CLOSE`), so it fails no transaction it runs in.
+ */
+function closedEarlyOr(error: unknown, context: RunContext, command: string): RunOutcome {
+  if (context.closedEarly?.() === true) return closedEarlyOutcome(command);
+  throw error;
+}
+
+/** What a statement on the trigger path (`#executeNativeOnTx`) leaves its caller. */
+interface NativeRun {
+  readonly returning: "atExecuted" | "atCommit";
+  /** The execution that wrote the statement, with its RETURNING rows; null on the row path. */
+  execution: Execution | null;
+  /** Batches were refused memory after the writer gave back what it kept idle: running the whole
+   * statement once more would only repeat that. */
+  refused?: boolean;
+}
+
+/** Resolves once the execution that wrote a statement has given back its resources. */
+async function retiredWith(
+  executed: Promise<unknown>,
+  run: Pick<NativeRun, "execution">,
+): Promise<void> {
+  await executed.catch(() => undefined);
+  await (run.execution?.settled?.() ?? run.execution?.delivered);
 }
 
 class ComposedSession implements EngineSession {
@@ -1058,7 +1483,19 @@ class ComposedSession implements EngineSession {
   #tx: WriteTransaction | null = null;
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
-  #lastCommitLsn: number | null = null;
+  readonly #runTimes = new WeakMap<RunContext, number>();
+  /** Per run, for the transaction of its last attempt (`#followBodies`). */
+  readonly #bodiesOf = new WeakMap<
+    RunContext,
+    { readonly tx: WriteTransaction; readonly bodies: FollowedBodies | null }
+  >();
+  /** Runs of `mergeKey`, whose references get their keys from its target. */
+  readonly #merging = new WeakSet<RunContext>();
+  /**
+   * The last LSN an answer of this session rested on: its own commits, and what its writes saw of
+   * others, which strict durability may not have stored yet. No later read sees less.
+   */
+  #seenLsn = 0;
   /**
    * Savepoints, oldest first. Names may repeat: the newest shadows older ones, and RELEASE or
    * ROLLBACK TO name the newest (PostgreSQL). A pinned read-only transaction's entries carry
@@ -1107,13 +1544,11 @@ class ComposedSession implements EngineSession {
     return this.#modes.readOnly;
   }
 
-  get lastCommitLsn(): number | null {
-    return this.#lastCommitLsn;
-  }
-
   /** The catalog this session's statements see. */
   #catalog(): CatalogView {
-    return this.#tx?.catalog ?? this.#readPin?.catalog ?? this.#writePath().catalog;
+    return (
+      this.#tx?.catalog ?? this.#readPin?.catalog ?? this.#writePath().catalogFor(this.#seenLsn)
+    );
   }
 
   waitHoldings(): StatementHoldings | null {
@@ -1121,8 +1556,8 @@ class ComposedSession implements EngineSession {
     if (this.#tx !== null) return { grants: [], lent: this.#writePath().writerHoldings() };
     const pin = this.#readPin;
     if (pin === null) return null;
-    // By identity, as every engine statement reports its snapshots (#77 r3 review finding 2: as a
-    // figure, two sessions keeping one hold counted it twice, a false 53200).
+    // Track by identity, as every engine statement reports its snapshots, so two sessions sharing
+    // one hold do not double-count it.
     const pinSet = pin.pinSet?.bind(pin);
     return pinSet === undefined ? { grants: [] } : { grants: [], pins: pinSet };
   }
@@ -1137,17 +1572,30 @@ class ComposedSession implements EngineSession {
 
   /** Plans only: a statement takes the snapshot when it runs (`#guard`, `statementFailed`). */
   plan(text: string): PlannedStatement {
-    const catalog = this.#catalog();
+    return this.#planAt(text, this.#catalog());
+  }
+
+  #planAt(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
     // A transaction whose DDL moved its catalog past the committed one plans privately: another
     // transaction could reach the same version number with different contents.
-    if (this.#tx === null || catalog.version === this.#writePath().catalog.version)
-      return this.#engine.plan(text, catalog);
+    if (
+      this.#tx === null ||
+      catalog !== this.#tx.catalog ||
+      catalog.version === this.#writePath().catalog.version
+    )
+      return this.#engine.plan(text, catalog, parameterTypes);
     const cache = (this.#privatePlans ??= this.#engine.privatePlans());
-    const cached = cache.get(text);
+    const key =
+      parameterTypes === undefined ? text : `${JSON.stringify(parameterTypes)}\u0000${text}`;
+    const cached = cache.get(key);
     if (cached?.catalogVersion === catalog.version) return cached;
-    if (cached !== undefined) cache.delete(text);
-    const planned = this.#engine.lower(text, catalog);
-    cache.set(text, planned);
+    if (cached !== undefined) cache.delete(key);
+    const planned = this.#engine.lower(text, catalog, parameterTypes);
+    cache.set(key, planned);
     return planned;
   }
 
@@ -1157,8 +1605,23 @@ class ComposedSession implements EngineSession {
     return this.#engine.writePath;
   }
 
-  #statementTime(): bigint {
-    return statementTimeOf(this.#startedAtMs ?? this.#engine.now());
+  /** When a run began (epoch ms): one for all its attempts and the trigger bodies it fires. */
+  #runTime(context: RunContext): number {
+    let time = this.#runTimes.get(context);
+    if (time === undefined) {
+      time = this.#engine.now();
+      this.#runTimes.set(context, time);
+    }
+    return time;
+  }
+
+  #forwarding(context: RunContext): StatementForwarding {
+    return { now: this.#runTime(context), takesBack: this.#merging.has(context) };
+  }
+
+  /** The time of a run's statement; a transaction's statements have the time it began. */
+  #statementTime(context: RunContext): bigint {
+    return statementTimeOf(this.#startedAtMs ?? this.#runTime(context));
   }
 
   /**
@@ -1181,6 +1644,11 @@ class ComposedSession implements EngineSession {
     if (this.#state !== "open") return;
     this.#snapshotTaken = true;
     if (this.#modes.readOnly && this.#tx === null) this.#transactionPin();
+  }
+
+  lastKeyChange(): MaybePromise<number> {
+    const pin = this.#readPin;
+    return pin === null ? 0 : this.#writePath().keyChanges.last(pin);
   }
 
   pinSnapshot(): void {
@@ -1208,8 +1676,14 @@ class ComposedSession implements EngineSession {
     if (takes) this.#takeSnapshot();
   }
 
+  async #beginWrite(options: Parameters<WritePath["begin"]>[0]): Promise<WriteTransaction> {
+    const tx = await this.#writePath().begin(options);
+    this.#seenLsn = Math.max(this.#seenLsn, tx.baseLsn);
+    return tx;
+  }
+
   #pinOptions() {
-    return this.#lastCommitLsn === null ? EMPTY_PIN_OPTIONS : { atLeastLsn: this.#lastCommitLsn };
+    return this.#seenLsn === 0 ? EMPTY_PIN_OPTIONS : { atLeastLsn: this.#seenLsn };
   }
 
   #rules(catalog: () => CatalogView) {
@@ -1231,6 +1705,7 @@ class ComposedSession implements EngineSession {
           readonly snapshot: Snapshot;
           readonly statement: null;
           readonly writerHoldings?: () => LentHoldings | null;
+          readonly outerGrants?: () => readonly Grant[];
         }
       | {
           readonly snapshot: null;
@@ -1243,13 +1718,27 @@ class ComposedSession implements EngineSession {
     const prepared = this.#engine.prepare(plan);
     const options = this.#engine.options;
     const statementTime =
-      plan.clockSlot === null && plan.initPlans.length === 0 ? 0n : this.#statementTime();
+      plan.clockSlot === null && plan.initPlans.length === 0 && plan.ctePlans === undefined
+        ? 0n
+        : this.#statementTime(context);
+    let execution: Execution | undefined;
+    // A read outside the writing transaction: while its nextval() waits for that transaction to
+    // end, the transaction must not wait for what the read holds.
+    const reportHeld = (sequenceId: number) =>
+      this.#tx === null && options.writePath.sequences.waitsForTransaction?.(sequenceId) === true
+        ? options.governor.waitForCaller?.(() => execution?.callerHoldings?.() ?? { grants: [] })
+        : undefined;
     const sequences =
       context.queryOnly === true
         ? this.#readSequences
-        : guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal);
+        : guardedSequences(
+            this.#sequenceAccess,
+            () => this.#modes.readOnly,
+            context.signal,
+            reportHeld,
+          );
     if (target.statement === null) {
-      return prepared.execute({
+      execution = prepared.execute({
         parameters: params,
         statementTime,
         reads: options.reads,
@@ -1263,10 +1752,16 @@ class ComposedSession implements EngineSession {
         resultFrameRows: context.frameRows,
         ...(context.outputBuffers !== undefined ? { outputBuffers: context.outputBuffers } : {}),
         returning,
+        ...(context.pacedByCaller !== true && !prepared.usesSequences
+          ? { endsByItself: true }
+          : {}),
+        ...(context.resultRoom === undefined ? {} : { resultRoom: context.resultRoom }),
         snapshot: target.snapshot,
         statement: null,
         ...(target.writerHoldings !== undefined ? { writerHoldings: target.writerHoldings } : {}),
+        ...(target.outerGrants !== undefined ? { outerGrants: target.outerGrants } : {}),
       });
+      return execution;
     }
     return prepared.execute({
       parameters: params,
@@ -1313,7 +1808,9 @@ class ComposedSession implements EngineSession {
         (lowered.action === "rollbackTo" && this.#state === "failed"));
     if (this.#state === "failed" && !ends) return new InFailedTransactionError();
     if (this.#state === "timedOut" && !ends)
-      return new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0);
+      return new TransactionIdleTimeoutError(
+        this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+      );
     // The planned kind decides, as PostgreSQL's does: a query or data statement takes the
     // snapshot at its analysis (`analyze_requires_snapshot`), a schema change when it runs
     // (`PlannedStmtRequiresSnapshot`, utility.c); transaction control, SET, RESET and SHOW take
@@ -1330,7 +1827,15 @@ class ComposedSession implements EngineSession {
     return null;
   }
 
-  /** Inside an open transaction a failure aborts it (PostgreSQL 25P02 afterwards). */
+  /** Refuses every call but its end on a transaction that failed or timed out. */
+  #checkUsable(): void {
+    if (this.#state === "failed") throw new InFailedTransactionError();
+    if (this.#state === "timedOut")
+      throw new TransactionIdleTimeoutError(
+        this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+      );
+  }
+
   /**
    * Fails the transaction a statement belonged to when the statement fails. `owner` is that
    * transaction (its epoch), captured when the statement starts: "opens" for transaction control
@@ -1377,6 +1882,21 @@ class ComposedSession implements EngineSession {
     const releasePin = () => {
       if (!inReadOnly) pin.release();
     };
+    // If a concurrent DDL commit advanced the in-memory catalog ahead of the pinned durable
+    // snapshot, fall back to `#query` which re-lowers against `pin.catalog`.
+    if (pin.catalog.version !== lowered.plan.catalogVersion) {
+      releasePin();
+      return null;
+    }
+    const uses =
+      this.#writePath().keyForwards(pin) === null
+        ? null
+        : this.#engine.keyUses(statement, pin.catalog);
+    // A row found by its primary key has that key now. When there is none, the key may be old.
+    if (uses !== null && !this.#findsByKey(lowered, uses, pin.catalog)) {
+      releasePin();
+      return null;
+    }
     let execution: Execution;
     try {
       execution = this.#execute(
@@ -1392,6 +1912,18 @@ class ComposedSession implements EngineSession {
       throw error;
     }
     const summary = execution.summary;
+    if (uses !== null && execution.state === "executed" && summary?.rowCount === 0) {
+      for (let frame = execution.results.poll(); frame; frame = execution.results.poll())
+        frame.release();
+      releasePin();
+      return null;
+    }
+    if (uses !== null && execution.state !== "executed") {
+      execution.executed.catch(() => undefined);
+      execution.cancel(new QueryCancelledError("The key is looked up as an old one"));
+      void retiredWith(execution.executed, { execution }).finally(releasePin);
+      return null;
+    }
     const durability =
       execution.state === "executed" && summary !== null
         ? this.#engine.durable(summary.requiresLsn)
@@ -1411,12 +1943,15 @@ class ComposedSession implements EngineSession {
       };
     }
     const done = execution.executed
-      .then((result) => ({
-        command: lowered.command,
-        rowCount: result.rowCount,
-        counts: null,
-        lsn: null,
-      }))
+      .then(
+        (result) => ({
+          command: lowered.command,
+          rowCount: result.rowCount,
+          counts: null,
+          lsn: null,
+        }),
+        (error: unknown) => closedEarlyOr(error, context, lowered.command),
+      )
       .finally(releasePin);
     const guarded = inReadOnly ? this.#abortOnFailure(done) : done;
     guarded.catch(() => undefined);
@@ -1447,6 +1982,12 @@ class ComposedSession implements EngineSession {
     done.catch(() => undefined);
     return {
       results: run.results,
+      get columns() {
+        return run.columns;
+      },
+      get catalogVersion() {
+        return run.catalogVersion;
+      },
       done,
       get cleaned() {
         return run.cleaned;
@@ -1467,11 +2008,28 @@ class ComposedSession implements EngineSession {
       this.#hasWrites = true;
     switch (lowered.kind) {
       case "query":
-        return this.#query(lowered, boundParameters(statement, params), context);
+        return this.#query(
+          lowered,
+          boundParameters(statement, params),
+          context,
+          (catalog) =>
+            boundQuery({ statement: this.#relowerStatement(statement.text, catalog), params }),
+          (view, writer) =>
+            this.#followed(statement, params, view, writer, context)?.then(boundQuery) ?? null,
+        );
       case "modify":
-        return this.#modify(lowered, boundParameters(statement, params), context);
+        return this.#modify(
+          lowered,
+          boundParameters(statement, params),
+          context,
+          undefined,
+          (catalog) =>
+            boundModify({ statement: this.#relowerStatement(statement.text, catalog), params }),
+          (view, writer) =>
+            this.#followed(statement, params, view, writer, context)?.then(boundModify) ?? null,
+        );
       case "ddl":
-        return this.#ddl(lowered, context);
+        return this.#ddl(statement, lowered, context);
       case "transactionControl":
         return this.#control(lowered, context);
       case "utility":
@@ -1497,24 +2055,250 @@ class ComposedSession implements EngineSession {
     }
   }
 
+  #relowerStatement(text: string, catalog: CatalogView): PlannedStatement {
+    return this.#planAt(text, catalog);
+  }
+
+  // ---- Statements that name a row by an old key (docs: sql/changing-keys) ----
+
+  /** Whether the only key a query names is the primary key it looks its row up by. */
+  #findsByKey({ plan }: LoweredQuery, { uses }: KeyUses, catalog: CatalogView): boolean {
+    const [use] = uses;
+    if (use === undefined || uses.length > 1 || this.#engine.prepare(plan).usesSequences)
+      return false;
+    let { root: rel } = plan;
+    while (rel.op === "project" || rel.op === "filter") rel = rel.input;
+    return (
+      rel.op === "keyLookup" &&
+      rel.tableId === use.tableId &&
+      rel.arrayKeys === undefined &&
+      rel.keys.length === 1 &&
+      rel.indexId === catalog.table(rel.tableId)?.primaryKey &&
+      use.columnIds.length === rel.keys[0]?.length
+    );
+  }
+
+  /** Null when `statement` can name no retired key at `view`. */
+  #followed(
+    statement: PlannedStatement,
+    params: readonly WireValue[],
+    view: Snapshot,
+    writer: boolean,
+    context: RunContext,
+  ): Promise<Followed> | null {
+    const forwards = this.#writePath().keyForwards(view);
+    if (forwards === null) return null;
+    const planned =
+      statement.catalogVersion === view.catalog.version
+        ? statement
+        : this.#planAt(statement.text, view.catalog);
+    const uses = this.#engine.keyUses(planned, view.catalog);
+    // Another number of values is an error of the statement.
+    if (uses === null || params.length !== planned.parameters.length) return null;
+    return this.#follow({ statement: planned, params }, uses, forwards, view, writer, context);
+  }
+
+  async #follow(
+    { statement, params }: Followed,
+    uses: KeyUses,
+    forwards: KeyForwards,
+    view: Snapshot,
+    writer: boolean,
+    context: RunContext,
+  ): Promise<Followed> {
+    const replaced = await this.#currentKeys(uses, params, forwards, view, writer, context);
+    if (replaced.size === 0) return { statement, params };
+    const { text, parameters, views } = rewritten(
+      uses,
+      new Map(
+        [...replaced].map(([at, key]) => [
+          at,
+          uses.constants[at]?.view == null ? "" : keyLiteral(key),
+        ]),
+      ),
+    );
+    const slots = parameters.map((slot) => {
+      if ("constant" in slot) return need(replaced.get(slot.constant));
+      return {
+        type: need(uses.parameterTypes[slot.parameter]),
+        value: params[slot.parameter] ?? null,
+      };
+    });
+    const types = slots.map(({ type }) => type);
+    return {
+      statement:
+        views.size === 0
+          ? this.#planAt(text, view.catalog, types)
+          : this.#engine.lower(text, withViews(view.catalog, views), types),
+      params: slots.map(({ value }) => value),
+      hasForwards: true,
+    };
+  }
+
+  /** The current keys for the retired ones among the constants of `uses` (follow-keys.ts). */
+  async #currentKeys(
+    uses: KeyUses,
+    params: readonly WireValue[],
+    forwards: KeyForwards,
+    view: Snapshot,
+    writer: boolean,
+    context: RunContext,
+  ): Promise<ReadonlyMap<number, CurrentKey>> {
+    const { governor } = this.#engine.options;
+    const { signal } = context;
+    const grant = await this.#followingGrant(followKeysBytes(uses), view, writer, signal);
+    try {
+      const replaced = await followKeys({
+        uses,
+        params,
+        forwards,
+        catalog: view.catalog,
+        now: this.#runTime(context),
+        statementTime: this.#statementTime(context),
+        governor,
+        grant,
+        signal,
+      });
+      signal.throwIfAborted();
+      return replaced;
+    } finally {
+      grant.close();
+    }
+  }
+
+  #followingGrant(
+    minimumBytes: number,
+    view: Snapshot,
+    writer: boolean,
+    signal: AbortSignal,
+  ): Promise<Grant> {
+    const pins = view.pinSet?.bind(view);
+    const held = (): StatementHoldings =>
+      writer
+        ? { grants: [], lent: this.#writePath().writerHoldings() }
+        : { grants: [], ...(pins === undefined ? {} : { pins }) };
+    const { governor } = this.#engine.options;
+    const options = {
+      label: "followed keys",
+      minimumBytes,
+      spillable: true,
+      holdings: () => this.waitHoldings() ?? held(),
+    };
+    const now = governor.tryAdmit(options);
+    return now === null ? governor.admit({ ...options, signal }) : Promise.resolve(now);
+  }
+
+  /** What `#followBodies` found for a statement; null when its bodies run as they are. */
+  #bodies(context: RunContext): FollowedBodies | null {
+    return this.#bodiesOf.get(context)?.bodies ?? null;
+  }
+
+  /**
+   * Has the trigger bodies that `root` fires name current keys: those that they compare with an old
+   * key as they were written, by the forwards there are before the statement. Null when there is
+   * nothing to do, or it is done.
+   */
+  #followBodies(
+    tx: WriteTransaction,
+    { root }: PhysicalPlan,
+    context: RunContext,
+  ): Promise<void> | null {
+    if (root.op !== "modify" || this.#bodiesOf.get(context)?.tx === tx) return null;
+    if (!this.#writePath().hasKeyForwards) return null;
+    const named = this.#engine.bodyKeyUses(tx.catalog);
+    if (named.size === 0 || !statementRuleReach(tx.catalog, root.tableId, root).triggers)
+      return null;
+    const followed = this.#atTransaction(tx, context, (view) => {
+      const forwards = this.#writePath().keyForwards(view);
+      if (forwards === null) return null;
+      return (async () => {
+        const bodies = new Map<TriggerBody, FollowedBody>();
+        for (const [body, uses] of named) {
+          const params = body.bindings.map(() => null);
+          const replaced = await this.#currentKeys(uses, params, forwards, view, true, context);
+          if (replaced.size > 0)
+            bodies.set(
+              body,
+              rewrittenBody(uses, new Map([...replaced].map(([at, key]) => [at, keyLiteral(key)]))),
+            );
+        }
+        return bodies.size === 0 ? null : bodies;
+      })();
+    });
+    return followed?.then((bodies) => void this.#bodiesOf.set(context, { tx, bodies })) ?? null;
+  }
+
+  /** What `follow` gives at the state the open transaction is in; null when it gives nothing. */
+  #atTransaction<T>(
+    tx: WriteTransaction,
+    context: RunContext,
+    follow: (view: Snapshot, writer: boolean) => Promise<T> | null,
+  ): Promise<T> | null {
+    if (!this.#writePath().hasKeyForwards) return null;
+    const statement = tx.statement({
+      forwarding: this.#forwarding(context),
+      readOnly: true,
+      rules: this.#rules(() => statement.catalog),
+      signal: context.signal,
+    });
+    let followed: Promise<T> | null;
+    try {
+      followed = follow(statement.view, true);
+    } catch (error) {
+      statement.rollback();
+      throw error;
+    }
+    if (followed === null) {
+      statement.rollback();
+      return null;
+    }
+    return followed.then(
+      async (value) => {
+        await statement.end();
+        return value;
+      },
+      (error: unknown) => {
+        statement.rollback();
+        throw error;
+      },
+    );
+  }
+
   #query(
-    lowered: Extract<LoweredStatement, { kind: "query" }>,
+    lowered: LoweredQuery,
     params: readonly WireValue[],
     context: RunContext,
+    relower?: (catalog: CatalogView) => Bound<LoweredQuery>,
+    follow?: Follow<LoweredQuery>,
   ): Run {
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
+      if (follow !== undefined) {
+        const followed = this.#atTransaction(tx, context, follow);
+        if (followed !== null)
+          return deferredRun(
+            lowered.columns,
+            followed.then((active) => this.#query(active.lowered, active.params, context)),
+          );
+      }
       const statement = tx.statement({
+        forwarding: this.#forwarding(context),
         readOnly: true,
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
       });
       let execution: Execution;
+      let activeLowered = lowered;
       try {
+        const active =
+          relower !== undefined && statement.view.catalog.version !== lowered.plan.catalogVersion
+            ? relower(statement.view.catalog)
+            : { lowered, params };
+        activeLowered = active.lowered;
         // It holds the writer turn: the writer's holdings stay while it waits.
         execution = this.#execute(
-          lowered.plan,
-          params,
+          active.lowered.plan,
+          active.params,
           context,
           {
             snapshot: statement.view,
@@ -1531,15 +2315,33 @@ class ComposedSession implements EngineSession {
       const done = execution.executed.then(
         async (summary) => {
           await statement.end();
-          return { command: lowered.command, rowCount: summary.rowCount, counts: null, lsn: null };
+          return {
+            command: activeLowered.command,
+            rowCount: summary.rowCount,
+            counts: null,
+            lsn: null,
+          };
         },
-        (error: unknown) => {
+        async (error: unknown) => {
+          if (context.closedEarly?.() === true) {
+            // Closed by its caller (PostgreSQL `CLOSE`): the statement ends as it would have,
+            // keeping what it did (the row locks it took), and the transaction goes on.
+            try {
+              await statement.end();
+            } catch {
+              statement.rollback();
+              throw error;
+            }
+            return closedEarlyOutcome(activeLowered.command);
+          }
           statement.rollback();
           throw error;
         },
       );
       return {
         results: execution.results,
+        columns: activeLowered.columns,
+        catalogVersion: activeLowered.plan.catalogVersion,
         get cleaned() {
           return execution.settled?.() ?? execution.delivered;
         },
@@ -1549,36 +2351,125 @@ class ComposedSession implements EngineSession {
       };
     }
     const inReadOnly = this.#state === "open" && this.#modes.readOnly;
-    const pin = inReadOnly ? this.#transactionPin() : this.#writePath().pin(this.#pinOptions());
+    const takePin = () =>
+      inReadOnly ? this.#transactionPin() : this.#writePath().pin(this.#pinOptions());
+    let pin = takePin();
+    let resting = false;
     const releasePin = () => {
-      if (!inReadOnly) pin.release();
+      if (!inReadOnly && !resting) pin.release();
     };
-    let execution: Execution;
-    try {
-      execution = this.#execute(
-        lowered.plan,
-        params,
+    const bound = (): Bound<LoweredQuery> =>
+      relower !== undefined && pin.catalog.version !== lowered.plan.catalogVersion
+        ? relower(pin.catalog)
+        : { lowered, params };
+    const executed = (active: Bound<LoweredQuery>): Execution =>
+      this.#execute(
+        active.lowered.plan,
+        active.params,
         context,
         { snapshot: pin, statement: null },
         "atExecuted",
+      );
+    const begin = (active: Bound<LoweredQuery>): Run => {
+      let execution: Execution | StartingOver;
+      let activeBound = active;
+      const { plan } = active.lowered;
+      try {
+        execution = executed(active);
+        // A sequence's numbers are not taken twice.
+        if (execution.state === "running" && !this.#engine.prepare(plan).usesSequences)
+          execution = startingOver(execution, {
+            start: () => {
+              if (resting) pin = takePin();
+              resting = false;
+              if (pin.catalog.version !== plan.catalogVersion) return null;
+              const nextFollowed = follow?.(pin, false);
+              if (nextFollowed != null)
+                return nextFollowed.then((next) => {
+                  activeBound = next;
+                  return executed(next);
+                });
+              activeBound = bound();
+              return executed(activeBound);
+            },
+            rest: () => {
+              releasePin();
+              resting = true;
+            },
+            signal: context.signal,
+            running: this.#engine.runningReads,
+            endsByItself: context.pacedByCaller !== true,
+          });
+      } catch (error) {
+        releasePin();
+        if (inReadOnly) this.#state = "failed";
+        return failedRun(error);
+      }
+      const onExecuted =
+        context.onLiveGate === undefined
+          ? undefined
+          : () => {
+              context.onLiveGate?.(
+                activeBound.hasForwards === true
+                  ? null
+                  : this.#engine.liveGate(
+                      activeBound.lowered.plan,
+                      activeBound.lowered.reads,
+                      pin.catalog,
+                      activeBound.params,
+                    ),
+              );
+            };
+      return this.#runOf(execution, active.lowered, context, releasePin, inReadOnly, onExecuted);
+    };
+    try {
+      const followed = follow?.(pin, false) ?? null;
+      if (followed === null) return begin(bound());
+      return deferredRun(
+        lowered.columns,
+        followed.then(begin, (error: unknown) => {
+          releasePin();
+          throw error;
+        }),
       );
     } catch (error) {
       releasePin();
       if (inReadOnly) this.#state = "failed";
       return failedRun(error);
     }
+  }
+
+  /** The run of a read outside the writing transaction; `release` gives back its snapshot. */
+  #runOf(
+    execution: Execution | StartingOver,
+    lowered: LoweredQuery,
+    context: RunContext,
+    release: () => void,
+    inReadOnly: boolean,
+    onExecuted?: () => void,
+  ): Run {
     const done = execution.executed
-      .then((summary) => ({
-        command: lowered.command,
-        rowCount: summary.rowCount,
-        counts: null,
-        lsn: null,
-      }))
-      .finally(releasePin);
+      .then(
+        (summary) => {
+          onExecuted?.();
+          return {
+            command: lowered.command,
+            rowCount: summary.rowCount,
+            counts: null,
+            lsn: null,
+          };
+        },
+        (error: unknown) => closedEarlyOr(error, context, lowered.command),
+      )
+      .finally(release);
     return {
       results: execution.results,
+      columns: lowered.columns,
+      catalogVersion: lowered.plan.catalogVersion,
       get cleaned() {
-        return execution.settled?.() ?? execution.delivered;
+        return "delivered" in execution
+          ? (execution.settled?.() ?? execution.delivered)
+          : execution.settled();
       },
       done: inReadOnly ? this.#abortOnFailure(done) : done,
       reachedCommit: false,
@@ -1591,156 +2482,497 @@ class ComposedSession implements EngineSession {
     params: readonly WireValue[],
     context: RunContext,
     batchInput?: BatchInput,
-    relower?: (catalog: CatalogView) => LoweredModify,
+    relower?: (catalog: CatalogView) => Bound<LoweredModify>,
+    follow?: Follow<LoweredModify>,
   ): Run {
-    const root = lowered.plan.root;
-    if (root.op === "modify" && nativeTriggerFiringEnabled()) {
-      const catalog = this.#tx?.catalog ?? this.#writePath().catalog;
-      if (!(root.kind === "merge" && this.#canUseMergeTriggerHooks(catalog, root))) {
-        const reach = statementRuleReach(catalog, root.tableId, root);
-        if (reach.triggers || reach.unsupportedReferentialActions)
-          return this.#nativeModify(lowered, params, context, batchInput, relower);
-      }
-    }
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
-      const openRoot = lowered.plan.root;
-      if (openRoot.op !== "modify") throw new TypeError("Missing modification root");
-      const rowRules = new StatementRules(
-        tx.catalog,
-        openRoot.tableId,
-        this.#rules(() => tx.catalog),
-        openRoot,
-      );
-      const statement = tx.statement({
-        rules: (id) => rowRules.table(id),
-        targets: rowRules.targets,
-        signal: context.signal,
-      });
-      if (openRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, openRoot)) {
-        registerMergeHooks(
-          statement,
-          this.#mergeTriggerHooks(statement, openRoot.tableId, context),
-        );
+      if (follow !== undefined) {
+        const followed = this.#atTransaction(tx, context, follow);
+        if (followed !== null)
+          return deferredRun(
+            lowered.columns,
+            followed.then(({ lowered: active, params: values, input = batchInput, release }) => {
+              const run = this.#modify(active, values, context, input);
+              if (release !== undefined)
+                void Promise.allSettled([run.done, run.cleaned]).then(release);
+              return run;
+            }),
+          );
       }
-      let execution: Execution;
-      try {
-        execution = this.#execute(
-          lowered.plan,
-          params,
-          context,
-          { snapshot: null, statement, rowRules },
-          "atExecuted",
-          batchInput,
+      const bodies = this.#followBodies(tx, lowered.plan, context);
+      if (bodies !== null)
+        return deferredRun(
+          lowered.columns,
+          bodies.then(() => this.#modify(lowered, params, context, batchInput, relower)),
         );
+      let active: LoweredModify;
+      let activeParams: readonly WireValue[];
+      let openRoot: Extract<PhysicalPlan["root"], { op: "modify" }>;
+      try {
+        const resolved =
+          relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
+            ? relower(tx.catalog)
+            : { lowered, params };
+        active = resolved.lowered;
+        activeParams = resolved.params;
+        if (active.plan.root.op !== "modify") throw new TypeError("Missing modification root");
+        openRoot = active.plan.root;
       } catch (error) {
-        statement.rollback();
         this.#state = "failed";
         return failedRun(error);
       }
-      const done = execution.executed.then((summary) => {
-        const counts = countsOf(summary, lowered, statement.catalog);
-        for (const [table, rows] of Object.entries(counts))
-          this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-        return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
-      });
+      const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
+      if (reach.triggers || reach.unsupportedReferentialActions)
+        return this.#nativeModify(active, activeParams, context, batchInput);
+      const writePath = this.#writePath();
+      const canRetryClean =
+        Object.values(this.#txCounts).every((n) => n === 0) &&
+        tx.isClean === true &&
+        writePath.hasReclaimableIdleState?.() === true;
+      const startAttempt = (): {
+        readonly execution: Execution;
+        readonly statement: Statement;
+      } => {
+        const rowRules = new StatementRules(
+          tx.catalog,
+          openRoot.tableId,
+          this.#rules(() => tx.catalog),
+          openRoot,
+        );
+        const statement = tx.statement({
+          forwarding: this.#forwarding(context),
+          rules: (id) => rowRules.table(id),
+          targets: rowRules.targets,
+          signal: context.signal,
+        });
+        try {
+          const execution = this.#execute(
+            active.plan,
+            activeParams,
+            context,
+            { snapshot: null, statement, rowRules },
+            "atExecuted",
+            batchInput,
+          );
+          return { execution, statement };
+        } catch (error) {
+          rowHooksFor(statement)?.close();
+          statement.rollback();
+          throw error;
+        }
+      };
+      if (!canRetryClean) {
+        let started: { readonly execution: Execution; readonly statement: Statement };
+        try {
+          started = startAttempt();
+        } catch (error) {
+          this.#state = "failed";
+          return failedRun(error);
+        }
+        const { execution, statement } = started;
+        const done = execution.executed.then((summary) => {
+          const counts = countsOf(summary, active, statement.catalog);
+          for (const [table, rows] of Object.entries(counts))
+            this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+          return { command: active.command, rowCount: summary.rowCount, counts, lsn: null };
+        });
+        return {
+          results: execution.results,
+          columns: active.columns,
+          catalogVersion: active.plan.catalogVersion,
+          done: this.#abortOnFailure(done),
+          get cleaned() {
+            return execution.settled?.() ?? execution.delivered;
+          },
+          reachedCommit: false,
+          commits: false,
+        };
+      }
+      // First statement of an explicit transaction while idle writer forecasts/memtables exist:
+      // defer attaching results until `executed` succeeds so a pre-write 53200 can flush idle
+      // writer state while keeping this transaction's writer slot and retry once cleanly.
+      const stream = new DeferredStream(toOutputColumns(active.columns));
+      let retired: Promise<void> | undefined;
+      const runDone = (async (): Promise<RunOutcome> => {
+        for (let attempt = 0; ; attempt++) {
+          const startLsn = writePath.appliedLsn;
+          let current: { readonly execution: Execution; readonly statement: Statement } | null =
+            null;
+          try {
+            current = startAttempt();
+            const { execution, statement } = current;
+            retired = execution.settled?.() ?? execution.delivered;
+            stream.setCancelHook((reason) => execution.cancel(reason));
+            const summary = await execution.executed;
+            stream.attach(execution.results);
+            const counts = countsOf(summary, active, statement.catalog);
+            for (const [table, rows] of Object.entries(counts))
+              this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+            return { command: active.command, rowCount: summary.rowCount, counts, lsn: null };
+          } catch (error) {
+            stream.setCancelHook(null);
+            const touchedSequence =
+              writePath.appliedLsn !== startLsn || current?.execution.usedSequence?.() === true;
+            current?.execution.cancel(error);
+            await retired?.catch(() => undefined);
+            const cancelled = () => context.signal.aborted || stream.isCancelled;
+            if (
+              attempt === 0 &&
+              error instanceof MemoryAdmissionError &&
+              !cancelled() &&
+              !touchedSequence &&
+              tx.isClean === true &&
+              writePath.hasReclaimableIdleState?.() === true
+            ) {
+              retired = undefined;
+              const reclaimAbort = new AbortController();
+              const onAbort = () => reclaimAbort.abort(context.signal.reason);
+              context.signal.addEventListener("abort", onAbort, { once: true });
+              stream.setCancelHook((reason) => reclaimAbort.abort(reason));
+              let reclaimed: boolean;
+              try {
+                reclaimed =
+                  (await writePath
+                    .reclaimIdleForRetry?.(reclaimAbort.signal, tx)
+                    .catch(() => false)) ?? false;
+              } finally {
+                stream.setCancelHook(null);
+                context.signal.removeEventListener("abort", onAbort);
+              }
+              if (reclaimed && !cancelled()) continue;
+            }
+            stream.fail(error);
+            throw error;
+          }
+        }
+      })();
+      const tracked = this.#abortOnFailure(runDone);
       return {
-        results: execution.results,
-        columns: lowered.columns,
-        done: this.#abortOnFailure(done),
+        results: stream,
+        columns: active.columns,
+        catalogVersion: active.plan.catalogVersion,
+        done: tracked,
         get cleaned() {
-          return execution.settled?.() ?? execution.delivered;
+          return tracked.then(
+            () => retired,
+            () => retired,
+          );
         },
         reachedCommit: false,
         commits: false,
       };
     }
+    const start = (
+      tx: WriteTransaction,
+      bound: Bound<LoweredModify>,
+    ): StartedWrite | Promise<StartedWrite> => {
+      const begin = () =>
+        this.#startModify(
+          tx,
+          batchInput === undefined ? bound : { input: batchInput, ...bound },
+          context,
+        );
+      return this.#followBodies(tx, bound.lowered.plan, context)?.then(begin) ?? begin();
+    };
     return this.#autocommit(
       lowered.columns,
-      (tx, stream) => {
-        const active =
+      (tx) => {
+        const followed = follow === undefined ? null : this.#atTransaction(tx, context, follow);
+        if (followed !== null)
+          return followed.then(async (active) => {
+            const { release } = active;
+            if (release === undefined) return start(tx, active);
+            try {
+              const started = await start(tx, active);
+              void Promise.allSettled([started.executed, started.settled?.()]).then(release);
+              return started;
+            } catch (error) {
+              release();
+              throw error;
+            }
+          });
+        return start(
+          tx,
           relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
             ? relower(tx.catalog)
-            : lowered;
-        const activeRoot = active.plan.root;
-        if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
-        if (
-          nativeTriggerFiringEnabled() &&
-          !(activeRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, activeRoot))
-        ) {
-          const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
-          if (reach.triggers || reach.unsupportedReferentialActions)
-            return {
-              executed: this.#executeNativeOnTx(active, params, context, tx, batchInput),
-              acknowledge: () => undefined,
-              abort: () => undefined,
-            };
-        }
-        const rowRules = new StatementRules(
-          tx.catalog,
-          activeRoot.tableId,
-          this.#rules(() => tx.catalog),
-          activeRoot,
+            : { lowered, params },
         );
-        const statement = tx.statement({
-          rules: (id) => rowRules.table(id),
-          targets: rowRules.targets,
-          signal: context.signal,
-        });
-        if (activeRoot.kind === "merge" && this.#canUseMergeTriggerHooks(tx.catalog, activeRoot)) {
-          registerMergeHooks(
-            statement,
-            this.#mergeTriggerHooks(statement, activeRoot.tableId, context),
-          );
-        }
-        let execution: Execution;
-        try {
-          execution = this.#execute(
-            active.plan,
-            params,
-            context,
-            { snapshot: null, statement, rowRules },
-            "atCommit",
-            batchInput,
-          );
-        } catch (error) {
-          statement.rollback();
-          throw error;
-        }
-        stream.attach(execution.results);
-        return {
-          executed: execution.executed.then((summary) => ({
-            command: active.command,
-            rowCount: summary.rowCount,
-            counts: countsOf(summary, active, statement.catalog),
-            tables: active.writes,
-          })),
-          acknowledge: () => {
-            execution.acknowledgeCommit();
-          },
-          abort: (reason: unknown) => {
-            execution.cancel(reason);
-          },
-          settled: () => execution.settled?.() ?? execution.delivered,
-        };
       },
       context,
     );
   }
 
-  async #executeNativeOnTx(
-    lowered: LoweredModify,
+  /** Starts a modification of an autocommit transaction, on the path its triggers and rules need. */
+  #startModify(
+    tx: WriteTransaction,
+    { lowered: active, params: activeParams, input }: Bound<LoweredModify>,
+    context: RunContext,
+    firesTriggers = true,
+  ): StartedWrite {
+    const activeRoot = active.plan.root;
+    if (activeRoot.op !== "modify") throw new TypeError("Missing modification root");
+    if (firesTriggers) {
+      const reach = statementRuleReach(tx.catalog, activeRoot.tableId, activeRoot);
+      if (reach.triggers || reach.unsupportedReferentialActions)
+        return this.#startNative(active, activeParams, context, tx, input);
+    }
+    const rowRules = new StatementRules(
+      tx.catalog,
+      activeRoot.tableId,
+      this.#rules(() => tx.catalog),
+      activeRoot,
+    );
+    const statement = tx.statement({
+      forwarding: this.#forwarding(context),
+      rules: (id) => rowRules.table(id),
+      targets: rowRules.targets,
+      signal: context.signal,
+      ...(firesTriggers ? {} : { skipsTriggers: true }),
+    });
+    let execution: Execution;
+    try {
+      execution = this.#execute(
+        active.plan,
+        activeParams,
+        context,
+        { snapshot: null, statement, rowRules },
+        "atCommit",
+        input,
+      );
+    } catch (error) {
+      rowHooksFor(statement)?.close();
+      statement.rollback();
+      throw error;
+    }
+    return {
+      executed: execution.executed.then((summary) => ({
+        command: active.command,
+        rowCount: summary.rowCount,
+        counts: countsOf(summary, active, statement.catalog),
+        tables: active.writes,
+      })),
+      results: execution.results,
+      columns: active.columns,
+      catalogVersion: active.plan.catalogVersion,
+      acknowledge: () => {
+        execution.acknowledgeCommit();
+      },
+      holdings: () => execution.waitingHoldings?.() ?? { grants: [] },
+      usedSequence: () => execution.usedSequence?.() === true,
+      abort: (reason: unknown) => {
+        execution.cancel(reason);
+      },
+      settled: () => execution.settled?.() ?? execution.delivered,
+    };
+  }
+
+  /** `#executeNativeOnTx` as an autocommit statement (`#autocommit`). */
+  #startNative(
+    active: LoweredModify,
     params: readonly WireValue[],
     context: RunContext,
     tx: WriteTransaction,
     batchInput?: BatchInput,
   ) {
+    const run: NativeRun = { returning: "atCommit", execution: null };
+    const executed = this.#executeNativeOnTx(active, params, context, tx, run, batchInput);
+    return {
+      executed,
+      get results() {
+        return run.execution?.results ?? emptyStream();
+      },
+      columns: active.columns,
+      catalogVersion: active.plan.catalogVersion,
+      acknowledge: () => run.execution?.acknowledgeCommit(),
+      abort: (reason: unknown) => run.execution?.cancel(reason),
+      settled: () => retiredWith(executed, run),
+      holdings: () => run.execution?.waitingHoldings?.() ?? { grants: [] },
+      usedSequence: () => run.execution?.usedSequence?.() === true,
+      refused: () => run.refused === true,
+    };
+  }
+
+  /** Has the statement fire the table's row triggers as it writes each row. */
+  #fireRowTriggers(
+    statement: Statement,
+    rules: StatementRules,
+    plan: PhysicalPlan,
+    context: RunContext,
+  ): void {
+    if (!(statement instanceof StatementImpl))
+      throw new TypeError("Row triggers need the native statement");
+    const { options } = this.#engine;
+    const bodies = this.#bodies(context);
+    registerRowHooks(
+      statement,
+      rowTriggerHooks({
+        plan,
+        statement,
+        rules,
+        governor: options.governor,
+        label: `trigger rows#${String(this.#engine.nextQueryId())}`,
+        signal: context.signal,
+        statementTime: this.#statementTime(context),
+        sequences: guardedSequences(
+          this.#sequenceAccess,
+          () => this.#modes.readOnly,
+          context.signal,
+        ),
+        sequenceSession: this.sequences,
+        lower: (body) => {
+          const { sql, catalog } = followedBody(bodies, body, statement.catalog);
+          const lowered = options.planner.lower(sql, {
+            catalog,
+            statistics: this.#engine.statistics,
+            costs: options.costs ?? EXECUTOR_COSTS,
+            parameterTypes: body.bindings.map((b) => b.type),
+          });
+          if (lowered.kind !== "modify") throw new TypeError("A trigger body must write");
+          return lowered.plan;
+        },
+        execute: (body, values, view, outerGrants) =>
+          this.#execute(
+            body,
+            values,
+            context,
+            {
+              snapshot: view,
+              statement: null,
+              writerHoldings: () => this.#writePath().writerHoldings(),
+              outerGrants,
+            },
+            "atExecuted",
+          ),
+      }),
+    );
+  }
+
+  /**
+   * A statement whose rows fire triggers or explicit foreign-key actions, by the first of these
+   * that takes it: many rows at a time (`#executeTriggerBatches`); one row at a time on the ordinary
+   * writer (`#executeOnWriter`), where nothing its bodies and actions write has triggers too; one row
+   * at a time by native-command.ts, which also nests, and keeps on disk what AFTER triggers need.
+   * What that refuses (`NativeRefusal`) goes to the ordinary writer too. Each computes the statement
+   * anew, and only the one that succeeds shows its values: `run.execution` has the rows of RETURNING.
+   */
+  async #executeNativeOnTx(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    run: NativeRun,
+    batchInput?: BatchInput,
+  ) {
+    const { root } = lowered.plan;
+    const batches = this.#engine.triggerBatchPlan(
+      lowered.plan,
+      tx.catalog,
+      this.#rules(() => tx.catalog),
+      this.#bodies(context),
+    );
+    let rowLimit: RowLimit | null = null;
+    /** What stopped the batches. */
+    let stopped: unknown = null;
+    if (batches !== null && root.op === "modify") {
+      const batched = await this.#executeTriggerBatches(
+        lowered,
+        params,
+        context,
+        tx,
+        batches,
+        run,
+        batchInput,
+      );
+      if (!("stopped" in batched)) return batched;
+      stopped = batched.stopped;
+      if (stopped instanceof MemoryAdmissionError)
+        rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: stopped };
+      // No trigger fires: the writer finds the rule to name without going row by row.
+      const isNamed =
+        batches.events.length === 0 &&
+        (stopped instanceof ConstraintError ||
+          (stopped instanceof ActionsTogetherError && stopped.isRefused));
+      for (let tries = 0; isNamed && tries < 2; tries++) {
+        try {
+          return await this.#executeOnWriter(
+            lowered,
+            params,
+            context,
+            tx,
+            batches.tables,
+            run,
+            { rowLimit: null, actions: batches.actions, refusal: stopped as Error },
+            batchInput,
+          );
+        } catch (error) {
+          context.signal.throwIfAborted();
+          if (error !== stopped && !(error instanceof MemoryAdmissionError)) throw error;
+          await run.execution?.settled?.().catch(() => undefined);
+          run.execution = null;
+          if (error === stopped) break;
+          if (tries === 0 && (await this.#reclaimIdle(tx, context.signal))) continue;
+          // The batches met a broken rule, if not the first: no reason to run for minutes.
+          if (stopped instanceof ConstraintError)
+            rowLimit = { rows: ROW_BY_ROW_ROWS, refusal: stopped };
+          break;
+        }
+      }
+    }
+    // Only the writer of a table with rules goes row by row.
+    const byRow = (tables: readonly number[], modify: ModifyRel, plan = lowered.plan) =>
+      this.#executeOnWriter(
+        { ...lowered, plan: { ...plan, root: { ...modify, usesRules: true } } },
+        params,
+        context,
+        tx,
+        tables,
+        run,
+        { rowLimit, actions: batches?.actions ?? null, refusal: null },
+        batchInput,
+      );
+    const hookTables =
+      root.op === "modify" ? rowHookTables(tx.catalog, root, batches?.actions != null) : null;
+    if (root.op === "modify" && hookTables !== null) {
+      if (root.returning !== null || root.onConflict !== null) return byRow(hookTables, root);
+      const table = tx.catalog.table(root.tableId);
+      // (MERGE reads the whole row anyway.)
+      const plan =
+        table === undefined || root.kind === "merge"
+          ? lowered.plan
+          : withOldRow(lowered.plan, table);
+      if (plan?.root.op === "modify" && rowHooksTuning.enabled) {
+        try {
+          return await byRow(hookTables, plan.root, plan);
+        } catch (error) {
+          // It keeps what AFTER triggers need in memory; the path below writes it out. That can also
+          // insert the rows of a MERGE after the ones whose keys they take.
+          context.signal.throwIfAborted();
+          const isElsewhere =
+            error instanceof MemoryAdmissionError
+              ? error !== rowLimit?.refusal
+              : error instanceof EarlyInsertRefusal;
+          if (!isElsewhere) throw error;
+          await run.execution?.settled?.().catch(() => undefined);
+          run.execution = null;
+        }
+      }
+    }
+    // RETURNING that only batches can serve: run without it, the statement gives the error that
+    // stopped the batches. Should it succeed, it is undone and refused below.
+    const unreturned =
+      batches !== null &&
+      root.op === "modify" &&
+      root.returning !== null &&
+      root.onConflict === null;
     const options = this.#engine.options,
       queryId = this.#engine.nextQueryId();
     const result = await executeNativeCommand({
       transaction: tx,
       rootId: queryId,
-      plan: lowered.plan,
+      plan: unreturned
+        ? { ...lowered.plan, columns: [], root: { ...root, returning: null, output: [] } }
+        : lowered.plan,
       parameters: params,
       planner: options.planner,
       context: {
@@ -1750,11 +2982,14 @@ class ComposedSession implements EngineSession {
       },
       governor: options.governor,
       signal: context.signal,
+      forwarding: this.#forwarding(context),
+      rowLimit,
+      bodies: this.#bodies(context),
       execution: {
         reads: options.reads,
         spill: options.spill,
         queryId,
-        statementTime: this.#statementTime(),
+        statementTime: this.#statementTime(context),
         sequences: guardedSequences(
           tx.sequences ?? this.#engine.writePath.sequences,
           () => this.#modes.readOnly,
@@ -1764,12 +2999,241 @@ class ComposedSession implements EngineSession {
         returning: "atExecuted",
         ...(batchInput === undefined ? {} : { input: batchInput }),
       },
+    }).catch((error: unknown) => {
+      if (error instanceof NativeRefusal) return error;
+      throw error;
     });
+    if (result instanceof NativeRefusal) {
+      if (root.op !== "modify" || hookTables === null) {
+        // Only batches can run it: what stopped them is its error, if it is one of SQL.
+        const { sqlState } = (stopped ?? {}) as { readonly sqlState?: unknown };
+        throw typeof sqlState === "string" ? stopped : result;
+      }
+      return byRow(hookTables, root);
+    }
+    if (unreturned) throw new UnsupportedPlanError(rowHooksRefusal("RETURNING"));
     return {
       command: lowered.command,
       rowCount: result.rowCount,
       counts: countsOf(result, lowered, tx.catalog),
       tables: result.tables,
+    };
+  }
+
+  /**
+   * Row by row takes milliseconds for each row, so what the writer keeps idle goes first: its
+   * committed rows not flushed yet, and memory set aside for its next steps. A statement may start
+   * beside those and still be refused later: it is then rolled back and tried once more.
+   */
+  async #reclaimIdle(tx: WriteTransaction, signal: AbortSignal): Promise<boolean> {
+    const { writePath } = this.#engine;
+    if (writePath.hasReclaimableIdleState?.() !== true) return false;
+    const freed = await writePath.reclaimIdleForRetry?.(signal, tx).catch(() => false);
+    signal.throwIfAborted();
+    return freed === true;
+  }
+
+  /**
+   * The statement on the ordinary write path, with its row triggers run for many rows at a time
+   * (trigger-batches.ts), or what stopped it: it left nothing behind, and `#executeNativeOnTx` runs
+   * the statement row by row, which decides its result or its error. Refused memory, it is tried
+   * again without what the writer keeps idle, then in smaller batches; once too many rows were
+   * changed for row by row (`ROW_BY_ROW_ROWS`), the refusal is the result.
+   */
+  async #executeTriggerBatches(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    plan: TriggerBatchPlan,
+    run: NativeRun,
+    batchInput?: BatchInput,
+  ) {
+    const { root } = lowered.plan;
+    if (root.op !== "modify") throw new TypeError("Missing modification root");
+    let rows = triggerBatchTuning.rows;
+    const options = (): TriggerBatchOptions => ({
+      plan,
+      rows,
+      governor: this.#engine.options.governor,
+      label: `triggers#${String(this.#engine.nextQueryId())}`,
+      statementTime: this.#statementTime(context),
+      sequences: guardedSequences(this.#sequenceAccess, () => this.#modes.readOnly, context.signal),
+      sequenceSession: this.sequences,
+      signal: context.signal,
+      memoryComing: () => {
+        const { writePath, options } = this.#engine;
+        return (
+          writePath.maintenanceRunning?.() === true ||
+          options.governor.otherWorkHeldBytes?.({
+            grants: [],
+            lent: writePath.writerHoldings(),
+          }) === 0
+        );
+      },
+    });
+    const { writePath } = this.#engine;
+    // Not after a refusal: a transaction's COMMIT may be refused, and then nothing is tried again.
+    if (this.#tx === tx)
+      await writePath.flushCommittedRows?.(context.signal).catch((error: unknown) => {
+        context.signal.throwIfAborted();
+        if (!(error instanceof MemoryAdmissionError)) throw error;
+      });
+    let reclaimed = false;
+    /** The last refusal of a try, and the most rows a refused try had changed. */
+    let refusal: MemoryAdmissionError | null = null;
+    let changed = 0;
+    for (;;) {
+      let triggers = TriggerBatches.start(options(), reclaimed);
+      if (triggers === null && !reclaimed) {
+        reclaimed = true;
+        await this.#reclaimIdle(tx, context.signal);
+        triggers = TriggerBatches.start(options(), true);
+      }
+      if (triggers === null) {
+        if (refusal !== null) break;
+        try {
+          triggers = await TriggerBatches.startLater(options(), () => writePath.writerHoldings());
+        } catch (error) {
+          context.signal.throwIfAborted();
+          if (!(error instanceof MemoryAdmissionError)) throw error;
+          refusal = error;
+          run.refused = true;
+          break;
+        }
+      }
+      const rowRules = new StatementRules(
+        tx.catalog,
+        root.tableId,
+        this.#rules(() => tx.catalog),
+        root,
+      );
+      const statement = tx.statement({
+        forwarding: this.#forwarding(context),
+        rules: (id) => rowRules.table(id),
+        targets: rowRules.targets,
+        signal: context.signal,
+        triggers,
+        actions: plan.actions,
+      });
+      if (!(statement instanceof StatementImpl))
+        throw new TypeError("Trigger batches need the native statement");
+      let execution: Execution | null = null;
+      try {
+        statement.stepRows = Math.min(statement.stepRows, rows);
+        triggers.attach(statement);
+        execution = this.#execute(
+          lowered.plan,
+          params,
+          context,
+          { snapshot: null, statement, rowRules },
+          run.returning,
+          batchInput,
+        );
+        run.execution = execution;
+        const summary = await execution.executed;
+        return {
+          command: lowered.command,
+          rowCount: summary.rowCount,
+          counts: countsOf(summary, lowered, tx.catalog),
+          tables: plan.tables,
+        };
+      } catch (error) {
+        run.execution = null;
+        execution?.cancel(error);
+        statement.rollback();
+        await execution?.settled?.().catch(() => undefined);
+        context.signal.throwIfAborted();
+        if (!(error instanceof MemoryAdmissionError)) {
+          triggerBatchWork.fallbacks++;
+          return { stopped: error };
+        }
+        refusal = error;
+        changed = Math.max(changed, statement.changedRows);
+        run.refused = true;
+      } finally {
+        await triggers.close();
+      }
+      if (!reclaimed) {
+        reclaimed = true;
+        if (await this.#reclaimIdle(tx, context.signal)) continue;
+      }
+      if (refusal instanceof BatchMemoryError && rows > LEAST_BATCH_ROWS) {
+        rows = Math.max(LEAST_BATCH_ROWS, rows >>> 2);
+        continue;
+      }
+      break;
+    }
+    if (changed > ROW_BY_ROW_ROWS) throw refusal;
+    triggerBatchWork.fallbacks++;
+    return { stopped: refusal };
+  }
+
+  /**
+   * On the ordinary write path: one row at a time with its triggers between the rows, or with
+   * `refusal`, where none fires, to find the rule that refuses the statement
+   * (`StatementImpl.refusal`).
+   */
+  async #executeOnWriter(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    tables: readonly number[],
+    run: NativeRun,
+    {
+      rowLimit,
+      actions,
+      refusal,
+    }: {
+      readonly rowLimit: RowLimit | null;
+      readonly actions: ReferentialActions | null;
+      readonly refusal: Error | null;
+    },
+    batchInput?: BatchInput,
+  ) {
+    const { root } = lowered.plan;
+    if (root.op !== "modify") throw new TypeError("Missing modification root");
+    const rowRules = new StatementRules(
+      tx.catalog,
+      root.tableId,
+      this.#rules(() => tx.catalog),
+      root,
+    );
+    const statement = tx.statement({
+      forwarding: this.#forwarding(context),
+      rules: (id) => rowRules.table(id),
+      targets: rowRules.targets,
+      signal: context.signal,
+      actions,
+    });
+    let execution: Execution;
+    try {
+      if (statement instanceof StatementImpl) {
+        statement.rowLimit = rowLimit;
+        statement.refusal = refusal;
+      }
+      if (refusal === null) this.#fireRowTriggers(statement, rowRules, lowered.plan, context);
+      execution = this.#execute(
+        lowered.plan,
+        params,
+        context,
+        { snapshot: null, statement, rowRules },
+        run.returning,
+        batchInput,
+      );
+    } catch (error) {
+      rowHooksFor(statement)?.close();
+      statement.rollback();
+      throw error;
+    }
+    run.execution = execution;
+    const summary = await execution.executed;
+    return {
+      command: lowered.command,
+      rowCount: summary.rowCount,
+      counts: countsOf(summary, lowered, tx.catalog),
+      tables,
     };
   }
 
@@ -1779,24 +3243,47 @@ class ComposedSession implements EngineSession {
     params: readonly WireValue[],
     context: RunContext,
     batchInput?: BatchInput,
-    relower?: (catalog: CatalogView) => LoweredModify,
+    relower?: (catalog: CatalogView) => {
+      readonly lowered: LoweredModify;
+      readonly params: readonly WireValue[];
+    },
   ): Run {
-    const execute = async (tx: WriteTransaction) => {
-      const active =
-        relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
-          ? relower(tx.catalog)
-          : lowered;
-      return this.#executeNativeOnTx(active, params, context, tx, batchInput);
-    };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = execute(this.#tx).then(({ command, rowCount, counts }) => {
-        for (const [table, rows] of Object.entries(counts))
-          this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-        return { command, rowCount, counts, lsn: null };
-      });
+      const tx = this.#tx;
+      let active = lowered;
+      let activeParams = params;
+      try {
+        if (relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion) {
+          const resolved = relower(tx.catalog);
+          active = resolved.lowered;
+          activeParams = resolved.params;
+        }
+      } catch (error) {
+        this.#state = "failed";
+        return failedRun(error);
+      }
+      const run: NativeRun = { returning: "atExecuted", execution: null };
+      const stream = new DeferredStream(toOutputColumns(active.columns));
+      stream.setCancelHook((reason) => run.execution?.cancel(reason));
+      const done = this.#executeNativeOnTx(active, activeParams, context, tx, run, batchInput).then(
+        ({ command, rowCount, counts }) => {
+          stream.attach(run.execution?.results ?? emptyStream());
+          for (const [table, rows] of Object.entries(counts))
+            this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+          return { command, rowCount, counts, lsn: null };
+        },
+        (error: unknown) => {
+          stream.fail(error);
+          throw error;
+        },
+      );
       return {
-        results: emptyStream(),
-        columns: lowered.columns,
+        results: stream,
+        get cleaned() {
+          return retiredWith(done, run);
+        },
+        columns: active.columns,
+        catalogVersion: active.plan.catalogVersion,
         done: this.#abortOnFailure(done),
         reachedCommit: false,
         commits: false,
@@ -1804,11 +3291,13 @@ class ComposedSession implements EngineSession {
     }
     return this.#autocommit(
       lowered.columns,
-      (tx) => ({
-        executed: execute(tx),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
+      (tx) => {
+        const resolved =
+          relower !== undefined && tx.catalog.version !== lowered.plan.catalogVersion
+            ? relower(tx.catalog)
+            : { lowered, params };
+        return this.#startNative(resolved.lowered, resolved.params, context, tx, batchInput);
+      },
       context,
     );
   }
@@ -1819,21 +3308,7 @@ class ComposedSession implements EngineSession {
    */
   #autocommit(
     columns: readonly WireColumnMeta[],
-    body: (
-      tx: WriteTransaction,
-      stream: DeferredStream,
-    ) => {
-      readonly executed: Promise<{
-        command: string;
-        rowCount: number | null;
-        counts: Record<string, number> | null;
-        tables: readonly number[];
-      }>;
-      readonly acknowledge: () => void;
-      readonly abort: (reason: unknown) => void;
-      /** The statement's execution has given back its resources (`Run.cleaned`). */
-      readonly settled?: () => Promise<void>;
-    },
+    body: (tx: WriteTransaction) => StartedWrite | Promise<StartedWrite>,
     context: RunContext,
   ): Run {
     const stream = new DeferredStream(toOutputColumns(columns));
@@ -1841,52 +3316,101 @@ class ComposedSession implements EngineSession {
     const writePath = this.#writePath();
     let retired: Promise<void> | undefined;
     run.done = (async (): Promise<RunOutcome> => {
-      let tx: WriteTransaction;
-      try {
-        tx = await writePath.begin({ signal: context.signal });
-      } catch (error) {
-        stream.fail(error);
-        throw error;
-      }
-      let started: ReturnType<typeof body> | null = null;
-      try {
-        started = body(tx, stream);
-        retired = started.settled?.();
-        const executed = await started.executed;
-        context.signal.throwIfAborted();
-        run.reachedCommit = true;
-        const receipt = await tx.commit(
-          context.request === null
-            ? null
-            : {
-                ...context.request,
-                counts: executed.counts ?? {},
-                // Its RETURNING columns: the ledger keeps whether rows were returned (#replay).
-                returning: columns.length > 0,
-                command: executed.command,
-              },
-        );
-        if (writePath.durability === "strict") await receipt.durable;
-        started.acknowledge();
-        // A body without rows (DDL) never attached a stream: the result is empty.
-        stream.attach(emptyStream());
-        if (receipt.wrote) {
-          this.#lastCommitLsn = receipt.lsn;
-          this.#engine.committed(executed.tables);
+      for (let attempt = 0; ; attempt++) {
+        let tx: WriteTransaction;
+        try {
+          tx = await this.#beginWrite({ signal: context.signal });
+        } catch (error) {
+          stream.fail(error);
+          throw error;
         }
-        return {
-          command: executed.command,
-          rowCount: executed.rowCount,
-          counts: executed.counts,
-          lsn: receipt.wrote ? receipt.lsn : null,
-        };
-      } catch (error) {
-        // The run's stream ends with the error either way: a spool behind a failed commit (or a
-        // failed durability wait past the boundary) is discarded, never delivered.
-        started?.abort(error);
-        if (!run.reachedCommit) tx.rollback();
-        stream.fail(error);
-        throw error;
+        const startLsn = writePath.appliedLsn;
+        let started: StartedWrite | null = null;
+        try {
+          const begun = body(tx);
+          started = begun instanceof Promise ? await begun : begun;
+          const activeColumns = started.columns ?? columns;
+          if (started.columns !== undefined) {
+            run.columns = started.columns;
+            stream.setColumns(toOutputColumns(started.columns));
+          }
+          if (started.catalogVersion !== undefined) run.catalogVersion = started.catalogVersion;
+          retired = started.settled?.();
+          stream.setCancelHook((reason) => started?.abort(reason));
+          const executed = await started.executed;
+          context.signal.throwIfAborted();
+          run.reachedCommit = true;
+          const receipt = await tx.commit(
+            context.request === null
+              ? null
+              : {
+                  ...context.request,
+                  counts: executed.counts ?? {},
+                  // Its RETURNING columns: the ledger keeps whether rows were returned (#replay).
+                  returning: activeColumns.length > 0,
+                  command: executed.command,
+                },
+            started.holdings,
+          );
+          if (writePath.durability === "strict") await receipt.durable;
+          stream.attach(started.results ?? emptyStream());
+          started.acknowledge();
+          if (receipt.wrote) {
+            this.#seenLsn = receipt.lsn;
+            this.#engine.committed(executed.tables);
+          }
+          return {
+            command: executed.command,
+            rowCount: executed.rowCount,
+            counts: executed.counts,
+            lsn: receipt.wrote ? receipt.lsn : null,
+          };
+        } catch (error) {
+          stream.setCancelHook(null);
+          const touchedSequence =
+            writePath.appliedLsn !== startLsn || started?.usedSequence?.() === true;
+          started?.abort(error);
+          if (!run.reachedCommit) {
+            if (tx.rollbackAsync !== undefined) await tx.rollbackAsync();
+            else tx.rollback();
+          }
+          // If an autocommit statement hit 53200 before touching any non-transactional sequence
+          // while idle writer forecasts or committed unflushed memtables remain reclaimable,
+          // retire the aborted attempt, flush the idle writer state once, and re-run cleanly.
+          // Feasible statements then succeed on the first call, and truly over-cap statements
+          // refuse deterministically without flipping on subsequent retries.
+          const cancelled = () => context.signal.aborted || stream.isCancelled;
+          if (
+            attempt === 0 &&
+            error instanceof MemoryAdmissionError &&
+            started?.refused?.() !== true &&
+            !cancelled() &&
+            !touchedSequence &&
+            writePath.hasReclaimableIdleState?.() === true
+          ) {
+            await retired?.catch(() => undefined);
+            run.reachedCommit = false;
+            retired = undefined;
+            const reclaimAbort = new AbortController();
+            const onAbort = () => reclaimAbort.abort(context.signal.reason);
+            context.signal.addEventListener("abort", onAbort, { once: true });
+            stream.setCancelHook((reason) => reclaimAbort.abort(reason));
+            let reclaimed: boolean;
+            try {
+              reclaimed =
+                (await writePath.reclaimIdleForRetry?.(reclaimAbort.signal).catch(() => false)) ??
+                false;
+            } finally {
+              stream.setCancelHook(null);
+              context.signal.removeEventListener("abort", onAbort);
+            }
+            if (reclaimed && !cancelled()) continue;
+          }
+          // The run's stream ends with the error either way: a spool behind a failed commit (or a
+          // failed durability wait past the boundary) is discarded, never delivered.
+          stream.fail(error);
+          throw error;
+        }
       }
     })();
     run.done.catch(() => undefined);
@@ -1900,349 +3424,56 @@ class ComposedSession implements EngineSession {
   }
 
   /**
-   * MERGE hooks only fire the target table's own triggers. Allow them only when no FK-cascaded
-   * descendant table and no table written by any trigger body has triggers or unsupported
-   * referential actions; otherwise refuse cleanly via `requireModifyRuntime` (0A000).
+   * PostgreSQL looks names up again once it has waited for a lock (`RangeVarGetRelidExtended`), so
+   * DDL runs on what the statement it waited for left. Here it waits for the writer's turn, and is
+   * planned again when the catalog has moved since: a planned change names ids, and an ALTER's
+   * holds the whole table definition, so one planned before another tab's ALTER would undo it.
    */
-  #canUseMergeTriggerHooks(catalog: CatalogView, root: Extract<Rel, { op: "modify" }>): boolean {
-    const tableId = root.tableId;
-    const actions = root.merge?.actions ?? [];
-    const events = new Set<TriggerEvent>();
-    if (actions.some((a) => a.action.kind === "insert")) events.add("insert");
-    if (actions.some((a) => a.action.kind === "update")) events.add("update");
-    if (actions.some((a) => a.action.kind === "delete")) events.add("delete");
-    const direct = catalog.triggers.filter((t) => t.tableId === tableId && events.has(t.event));
-    if (direct.length === 0) return false;
-    const visited = new Set<string>();
-    const queue: Array<{ readonly id: number; readonly event: "update" | "delete" }> = [];
-    if (events.has("delete")) queue.push({ id: tableId, event: "delete" });
-    if (events.has("update")) queue.push({ id: tableId, event: "update" });
-    while (queue.length > 0) {
-      const cur = queue.pop();
-      if (!cur) break;
-      const key = `${String(cur.id)}:${cur.event}`;
-      if (visited.has(key)) continue;
-      visited.add(key);
-      for (const child of catalog.tables) {
-        for (const fk of child.foreignKeys) {
-          if (fk.parentTableId !== cur.id || !fk.enforced) continue;
-          if (cur.event === "delete") {
-            if (fk.onDelete === "setDefault") return false;
-            const childEvent =
-              fk.onDelete === "cascade" ? "delete" : fk.onDelete === "setNull" ? "update" : null;
-            if (childEvent !== null) {
-              if (catalog.triggers.some((t) => t.tableId === child.id && t.event === childEvent))
-                return false;
-              queue.push({ id: child.id, event: childEvent });
-            }
-          } else if (fk.onUpdate !== "follow") {
-            return false;
-          } else {
-            if (catalog.triggers.some((t) => t.tableId === child.id && t.event === "update"))
-              return false;
-            queue.push({ id: child.id, event: "update" });
-          }
-        }
-      }
-    }
-    for (const trigger of direct) {
-      for (const body of trigger.statements) {
-        const bodyReach = statementRuleReach(catalog, body.targetTableId, {
-          ...root,
-          kind: body.kind,
-          tableId: body.targetTableId,
-          assigned: body.kind === "update" ? body.assignedColumnIds : [],
-        });
-        if (bodyReach.triggers || bodyReach.unsupportedReferentialActions) return false;
-      }
-    }
-    return true;
-  }
-
-  #mergeTriggerHooks(
-    statement: Statement,
-    tableId: number,
+  #ddl(
+    planned: PlannedStatement,
+    first: Extract<LoweredStatement, { kind: "ddl" }>,
     context: RunContext,
-  ): MergeTriggerHooks {
-    const compareNames = (a: string, b: string): number => {
-      let i = 0;
-      let j = 0;
-      while (i < a.length && j < b.length) {
-        const x = a.codePointAt(i) ?? 0;
-        const y = b.codePointAt(j) ?? 0;
-        if (x !== y) return x - y;
-        i += x > 65535 ? 2 : 1;
-        j += y > 65535 ? 2 : 1;
-      }
-      return a.length - i - (b.length - j);
-    };
-    const triggersFor = (
-      targetTableId: number,
-      event: "insert" | "update" | "delete",
-      timing: "before" | "after",
-    ): TriggerDef[] =>
-      statement.catalog.triggers
-        .filter((t) => t.tableId === targetTableId && t.event === event && t.timing === timing)
-        .sort((a, b) => compareNames(a.name, b.name) || a.id - b.id);
-
-    const readBinding = (
-      table: TableDef,
-      row: readonly Vector[] | null,
-      columnId: number,
-    ): WireValue => {
-      if (row === null) return null;
-      const position = table.columns.findIndex((c) => c.id === columnId);
-      const col = table.columns[position];
-      const vec = row[position];
-      if (!col || !vec) return null;
-      if (!isValidSlot(vec, 0)) return null;
-      const flat = flatOf(vec);
-      const slot = slotIndex(vec, 0);
-      return scalarValue(
-        resultColumn(
-          { name: col.name, type: col.type, nullable: col.nullable },
-          col.type.kind === "int64",
-        ),
-        flat.data,
-        slot,
-      );
-    };
-
-    const runBody = async (
-      body: TriggerDef["statements"][number],
-      values: readonly WireValue[],
-    ): Promise<void> => {
-      context.signal.throwIfAborted();
-      const options = this.#engine.options;
-      const lowered = options.planner.lower(body.sql, {
-        catalog: statement.catalog,
-        statistics: this.#engine.statistics,
-        costs: options.costs ?? EXECUTOR_COSTS,
-        parameterTypes: body.bindings.map((b) => b.type),
-      });
-      if (lowered.kind !== "modify" || lowered.plan.root.op !== "modify")
-        throw new TypeError("Trigger body must be a modification");
-      const root = lowered.plan.root;
-      if (root.kind !== "insert" && root.kind !== "update" && root.kind !== "delete")
-        throw new TypeError("Unsupported trigger body kind");
-      const inputPlan: PhysicalPlan = {
-        root: root.input,
-        columns: root.input.output,
-        parameters: lowered.plan.parameters,
-        placeholderCount: lowered.plan.placeholderCount,
-        clockSlot: lowered.plan.clockSlot,
-        initPlans: lowered.plan.initPlans,
-        catalogVersion: lowered.plan.catalogVersion,
-        volatile: lowered.plan.volatile,
-      };
-      const ownView = statement.readOwn();
-      const frames: ResultFrame[] = [];
-      const dictionaries = new StreamDictionaries();
-      const materializeDictionaryColumn = (
-        wire: WireDictionary,
-        type: PhysicalType,
-      ): FlatVector => {
-        const len = wire.length;
-        let totalVarlen = 0;
-        let isVarlen = false;
-        for (let r = 0; r < len; r++) {
-          if (!validAt(wire.validity, r)) continue;
-          const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
-          if (!validAt(entries.validity, index)) continue;
-          if (entries.data.layout === "varlen") {
-            isVarlen = true;
-            totalVarlen +=
-              (entries.data.offsets[index + 1] ?? 0) - (entries.data.offsets[index] ?? 0);
-          }
-        }
-        const out = allocateFlat(type, len);
-        out.length = len;
-        if (isVarlen && out.data.layout === "varlen") {
-          const bytes = new Uint8Array(totalVarlen);
-          const offsets = new Int32Array(len + 1);
-          const validity = new Uint32Array(Math.ceil(len / 32));
-          let cursor = 0;
-          let hasNull = false;
-          for (let r = 0; r < len; r++) {
-            offsets[r] = cursor;
-            if (!validAt(wire.validity, r)) {
-              hasNull = true;
-              continue;
-            }
-            const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
-            if (!validAt(entries.validity, index) || entries.data.layout !== "varlen") {
-              hasNull = true;
-              continue;
-            }
-            const start = entries.data.offsets[index] ?? 0;
-            const end = entries.data.offsets[index + 1] ?? start;
-            bytes.set(entries.data.bytes.subarray(start, end), cursor);
-            cursor += end - start;
-            setValidity(validity, r, true);
-          }
-          offsets[len] = cursor;
-          return {
-            form: "flat",
-            type,
-            length: len,
-            validity: hasNull ? validity : null,
-            data: { layout: "varlen", offsets, bytes },
-          };
-        }
-        const validity = new Uint32Array(Math.ceil(len / 32));
-        let hasNull = false;
-        for (let r = 0; r < len; r++) {
-          if (!validAt(wire.validity, r)) {
-            hasNull = true;
-            continue;
-          }
-          const { entries, index } = dictionaries.locate(wire.dictionary, wire.codes[r] ?? 0);
-          if (!validAt(entries.validity, index)) {
-            hasNull = true;
-            continue;
-          }
-          copyFixedSlot(entries.data, index, out.data, r);
-          setValidity(validity, r, true);
-        }
-        return {
-          form: "flat",
-          type,
-          length: len,
-          validity: hasNull ? validity : null,
-          data: out.data,
-        };
-      };
-      try {
-        const exec = this.#execute(
-          inputPlan,
-          values,
-          context,
-          {
-            snapshot: ownView,
-            statement: null,
-            writerHoldings: () => this.#writePath().writerHoldings(),
-          },
-          "atExecuted",
-        );
-        for (;;) {
-          const frame = await exec.results.next();
-          if (frame === null) break;
-          frames.push(frame);
-        }
-        await exec.executed;
-        const writer = statement.table(body.targetTableId, {
-          inputView: ownView,
-          assigned: root.assigned,
-          onRepeat: root.onRepeat,
-        });
-        const types = root.input.output.map((c) => c.type);
-        for (const frame of frames) {
-          context.signal.throwIfAborted();
-          dictionaries.apply(frame.payload);
-          if (frame.payload.rowCount === 0) continue;
-          const columns: Vector[] = frame.payload.columns.map((wire, index): Vector => {
-            const type = types[index];
-            if (!type) throw new TypeError("Missing trigger body input column type");
-            if (wire.form === "flat") {
-              return {
-                form: "flat",
-                type,
-                length: wire.length,
-                validity: wire.validity,
-                data: wire.data,
-              };
-            }
-            if (wire.form === "constant") {
-              return {
-                form: "constant",
-                type,
-                length: wire.length,
-                value: {
-                  form: "flat",
-                  type,
-                  length: wire.value.length,
-                  validity: wire.value.validity,
-                  data: wire.value.data,
-                },
-              };
-            }
-            return materializeDictionaryColumn(wire, type);
-          });
-          const batch: Batch = {
-            length: frame.payload.rowCount,
-            selection: null,
-            columns,
-          };
-          const count = await writer[root.kind](batch, null);
-          if (count > 0 && root.kind !== "insert")
-            statement.noteFtsMutation(body.targetTableId, root.kind);
-        }
-      } finally {
-        for (const frame of frames) frame.release();
-        ownView.release();
-      }
-    };
-
-    const afterQueue: Array<{
-      readonly body: TriggerDef["statements"][number];
-      readonly values: readonly WireValue[];
-    }> = [];
-    const table = statement.catalog.table(tableId);
-    if (!table) throw new TypeError("Missing MERGE target table");
-
-    return {
-      before: async (event, oldRow, newRow) => {
-        for (const trigger of triggersFor(tableId, event, "before")) {
-          for (const body of trigger.statements) {
-            const values = body.bindings.map((binding) =>
-              readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
-            );
-            await runBody(body, values);
-          }
-        }
-      },
-      after: (event, oldRow, newRow) => {
-        for (const trigger of triggersFor(tableId, event, "after")) {
-          for (const body of trigger.statements) {
-            const values = body.bindings.map((binding) =>
-              readBinding(table, binding.source === "old" ? oldRow : newRow, binding.columnId),
-            );
-            afterQueue.push({ body, values });
-          }
-        }
-        return Promise.resolve();
-      },
-      flushAfter: async () => {
-        while (afterQueue.length > 0) {
-          const entry = afterQueue.shift();
-          if (!entry) break;
-          await runBody(entry.body, entry.values);
-        }
-      },
-      close: () => {
-        afterQueue.length = 0;
-      },
-    };
-  }
-
-  #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
+  ): Run {
     const apply = async (
       tx: WriteTransaction,
     ): Promise<{ readonly tables: readonly number[]; readonly rowCount: number | null }> => {
+      let lowered = first;
+      if (tx.catalog.version !== planned.catalogVersion) {
+        const fresh = this.#relowerStatement(planned.text, tx.catalog).lowered;
+        if (fresh.kind !== "ddl") throw kindChanged();
+        lowered = fresh;
+      }
       const statement = tx.statement({
+        forwarding: this.#forwarding(context),
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
       });
       try {
-        if (lowered.change !== null) await statement.changeCatalog(lowered.change);
+        if (lowered.change !== null)
+          await statement.changeCatalog(
+            lowered.added === undefined
+              ? lowered.change
+              : await withAddedDefault(lowered.change, lowered.added, {
+                  statement,
+                  holderChain: tx.holderChain,
+                  governor: this.#engine.options.governor,
+                  statementTime: this.#statementTime(context),
+                  signal: context.signal,
+                }),
+          );
         await statement.end();
       } catch (error) {
         statement.rollback();
         throw error;
       }
       if (lowered.followUp !== null) {
-        const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog);
-        const followUp = plannedFollowUp.lowered;
+        const written = this.#engine.lower(lowered.followUp, tx.catalog);
+        const { statement: planned, params } = (await this.#atTransaction(
+          tx,
+          context,
+          (view, writer) => this.#followed(written, [], view, writer, context),
+        )) ?? { statement: written, params: [] };
+        const followUp = planned.lowered;
         if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
         if (followUp.plan.root.op !== "modify")
           throw new TypeError("Missing follow-up modification");
@@ -2253,13 +3484,14 @@ class ComposedSession implements EngineSession {
           followUp.plan.root,
         );
         const next = tx.statement({
+          forwarding: this.#forwarding(context),
           rules: (id) => rowRules.table(id),
           targets: rowRules.targets,
           signal: context.signal,
         });
         const execution = this.#execute(
           followUp.plan,
-          boundParameters(plannedFollowUp, []),
+          boundParameters(planned, params),
           context,
           { snapshot: null, statement: next, rowRules },
           "atExecuted",
@@ -2273,7 +3505,7 @@ class ComposedSession implements EngineSession {
       }
       return { tables: [], rowCount: null };
     };
-    const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    const outcome = { command: first.command, rowCount: null, counts: null, lsn: null };
     if (this.#state === "open" && this.#tx !== null) {
       const done = this.#abortOnFailure(
         apply(this.#tx).then(({ rowCount }) => ({ ...outcome, rowCount })),
@@ -2324,8 +3556,17 @@ class ComposedSession implements EngineSession {
       case "commit":
         return this.commit(context);
       case "rollback":
-        this.rollback();
-        return done("ROLLBACK");
+        return {
+          results: emptyStream(),
+          done: this.rollbackAsync().then(() => ({
+            command: "ROLLBACK",
+            rowCount: null,
+            counts: null,
+            lsn: null,
+          })),
+          reachedCommit: false,
+          commits: false,
+        };
       case "savepoint": {
         if (this.#state === "idle") return failedRun(new NoActiveTransactionError(lowered.command));
         this.#savepoints.push({
@@ -2349,15 +3590,8 @@ class ComposedSession implements EngineSession {
           // Releases it and every savepoint after it.
           if (entry.savepoint !== null) this.#tx?.release(entry.savepoint);
           this.#savepoints.length = index;
-        } else {
-          // Undoes everything after it; it stays, later ones go; counts as they were then.
-          if (entry.savepoint !== null) this.#tx?.rollbackTo(entry.savepoint);
-          this.#savepoints.length = index + 1;
-          this.#txCounts = countMap(entry.counts);
-          this.#hasWrites = entry.hasWrites;
-          this.#privatePlans?.clear();
-          this.#txRules?.clear();
-          if (this.#state === "failed") this.#state = "open";
+          if (entry.modes.readOnly === this.#modes.readOnly) return done(lowered.command);
+          // READ ONLY set below a savepoint ends with it.
           const restored = this.#applyModes(entry.modes, context.signal).then(() => ({
             command: lowered.command,
             rowCount: null,
@@ -2365,8 +3599,37 @@ class ComposedSession implements EngineSession {
             lsn: null,
           }));
           return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
+        } else {
+          // Undoes everything after it; it stays, later ones go; counts as they were then.
+          const tx = this.#tx;
+          const restored = (async () => {
+            if (entry.savepoint !== null && tx !== null) {
+              if (tx.rollbackToAsync !== undefined) await tx.rollbackToAsync(entry.savepoint);
+              else tx.rollbackTo(entry.savepoint);
+              if (this.#tx !== tx)
+                return {
+                  command: lowered.command,
+                  rowCount: null,
+                  counts: null,
+                  lsn: null,
+                };
+            }
+            this.#savepoints.length = index + 1;
+            this.#txCounts = countMap(entry.counts);
+            this.#hasWrites = entry.hasWrites;
+            this.#privatePlans?.clear();
+            this.#txRules?.clear();
+            if (this.#state === "failed") this.#state = "open";
+            await this.#applyModes(entry.modes, context.signal);
+            return {
+              command: lowered.command,
+              rowCount: null,
+              counts: null,
+              lsn: null,
+            };
+          })();
+          return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
         }
-        return done(lowered.command);
       }
       case "setTransaction": {
         // Outside BEGIN this has no effect (PostgreSQL warns; this wire has no notices).
@@ -2393,7 +3656,7 @@ class ComposedSession implements EngineSession {
     }
   }
 
-  /** Switch resources before publishing modes, including restoration after ROLLBACK TO. */
+  /** Switch resources before publishing modes, including restoration by RELEASE and ROLLBACK TO. */
   async #applyModes(modes: TransactionModes, signal: AbortSignal): Promise<void> {
     const readOnly = modes.readOnly ?? this.#modes.readOnly;
     if (readOnly !== this.#modes.readOnly) {
@@ -2408,7 +3671,7 @@ class ComposedSession implements EngineSession {
         this.#savepoints = this.#savepoints.map((entry) => ({ ...entry, savepoint: null }));
       } else if (!readOnly && this.#tx === null) {
         // It holds the read pin while it waits for the turn (released once it has it).
-        const tx = await this.#writePath().begin({ signal, holdsCredit: this.#readPin !== null });
+        const tx = await this.#beginWrite({ signal, holdsCredit: this.#readPin !== null });
         this.#tx = tx;
         this.#readPin?.release();
         this.#readPin = null;
@@ -2426,22 +3689,13 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run {
+  write(input: BatchWrite, context: RunContext): Run {
     const owner = this.#owner();
     const run = this.#write(input, context);
-    const done = this.#abortOnFailure(run.done, owner);
+    const outcome = run.done.catch((error: unknown) => {
+      throw repeatedKeyRefusal(error, input);
+    });
+    const done = this.#abortOnFailure(outcome, owner);
     done.catch(() => undefined);
     return {
       results: run.results,
@@ -2457,57 +3711,296 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  #write(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    context: RunContext,
-  ): Run {
-    if (this.#state === "failed") return failedRun(new InFailedTransactionError());
-    if (this.#state === "timedOut")
-      return failedRun(
-        new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0),
-      );
+  #write(input: BatchWrite, context: RunContext): Run {
+    try {
+      this.#checkUsable();
+    } catch (error) {
+      return failedRun(error);
+    }
     this.#takeSnapshot();
     const command = batchWriteCommand(input);
     if (this.#modes.readOnly) return failedRun(new ReadOnlyTransactionError(command));
     let lowered: LoweredModify;
     try {
       validateBatchWriteInput(input);
+      if (input.op === "merge") return this.#merge(input, context);
       lowered = this.#lowerBatchWrite(input, this.#catalog());
     } catch (error) {
       return failedRun(error);
     }
     if (this.#state === "open") this.#hasWrites = true;
-    const batchInput: BatchInput = { columns: input.columns, rowCount: input.rowCount };
-    return this.#modify(lowered, [], context, batchInput, (catalog) =>
-      this.#lowerBatchWrite(input, catalog),
+    const batchInput: BatchInput = { columns: inputColumns(input), rowCount: input.rowCount };
+    return this.#modify(
+      lowered,
+      [],
+      context,
+      batchInput,
+      (catalog) => ({ lowered: this.#lowerBatchWrite(input, catalog), params: [] }),
+      // An insert names no row, and an upsert's writer finds its rows.
+      input.op === "insert" || input.op === "upsert"
+        ? undefined
+        : (view) => this.#followedBatch(input, view, context),
     );
   }
 
-  #lowerBatchWrite(
-    input: {
-      readonly table: string;
-      readonly op: "insert" | "upsert" | "update" | "delete";
-      readonly names: readonly string[];
-      readonly columns: readonly WireInputColumn[];
-      readonly rowCount: number;
-      readonly ignoreConflicts: boolean;
-      readonly conflictWhere?: WireUpsertConflictWhere | null;
-      readonly returning: readonly string[] | null;
-    },
-    catalog: CatalogView,
-  ): LoweredModify {
-    const table = catalog.tableByName(input.table);
-    if (table === undefined)
-      throw new PlanningError(`relation "${input.table}" does not exist`, "42P01");
+  /** A batch update or delete by its rows' current keys; null when it can name no retired one. */
+  #followedBatch(
+    input: BatchWrite,
+    view: Snapshot,
+    context: RunContext,
+  ): Promise<Bound<LoweredModify>> | null {
+    const forwards = this.#writePath().keyForwards(view);
+    if (forwards === null) return null;
+    const { catalog } = view;
+    const table = tableNamed(catalog, input.table);
+    const primary = table.indexes.find(({ id }) => id === table.primaryKey);
+    const positions =
+      input.keys?.map((_, k) => input.names.length + k) ??
+      (primary?.columnIds ?? []).map((id) =>
+        input.names.indexOf(need(table.columns.find((column) => column.id === id)).name),
+      );
+    // Without its key the write is refused, or has no rows.
+    if (positions.length === 0 || positions.includes(-1)) return null;
+    const follow = async (): Promise<Bound<LoweredModify>> => {
+      const { governor } = this.#engine.options;
+      const { signal } = context;
+      const bytes = batchInputMinimumBytes(keyTypes(table));
+      const grant = await this.#followingGrant(bytes, view, true, signal);
+      let kept = false;
+      try {
+        const given = inputColumns(input);
+        const keys = await followBatchKeys({
+          table,
+          keys: {
+            columns: positions.map((at) => need(given[at])),
+            rowCount: input.rowCount,
+          },
+          forwards,
+          now: this.#runTime(context),
+          governor,
+          grant,
+          signal,
+        });
+        const columns = given.map((column, at) => keys?.[positions.indexOf(at)] ?? column);
+        const written = input.names.length;
+        const lowered = this.#lowerBatchWrite(
+          {
+            ...input,
+            columns: columns.slice(0, written),
+            ...(input.keys === undefined ? {} : { keys: columns.slice(written) }),
+          },
+          catalog,
+        );
+        if (keys === null) return { lowered, params: [] };
+        kept = true;
+        return {
+          lowered,
+          params: [],
+          input: { columns, rowCount: input.rowCount },
+          release: () => {
+            grant.close();
+          },
+        };
+      } finally {
+        if (!kept) grant.close();
+      }
+    };
+    return follow();
+  }
+
+  /** `mergeKey` (merge-keys.ts). */
+  #merge(input: BatchWrite, context: RunContext): Run {
+    this.#merging.add(context);
+    const start = (tx: WriteTransaction): StartedWrite => {
+      let running: StartedWrite | null = null;
+      let usedSequence = false;
+      const run = async (update: MergeUpdate) => {
+        context.signal.throwIfAborted();
+        const lowered = this.#engine.options.planner.lower(update.sql, {
+          catalog: tx.catalog,
+          statistics: this.#engine.statistics,
+          costs: this.#engine.options.costs ?? EXECUTOR_COSTS,
+          parameterTypes: update.types,
+        });
+        if (lowered.kind !== "modify") throw kindChanged();
+        const bodies = this.#followBodies(tx, lowered.plan, context);
+        if (bodies !== null) await bodies;
+        const started = this.#startModify(
+          tx,
+          { lowered, params: update.params },
+          context,
+          !update.ofTarget,
+        );
+        running = started;
+        const done = await started.executed;
+        started.acknowledge();
+        await started.settled?.();
+        usedSequence ||= started.usedSequence?.() === true;
+        running = null;
+        return done;
+      };
+      const merge = async () => {
+        const table = tableNamed(tx.catalog, input.table);
+        const counts: Record<string, number> = {};
+        const tables = new Set<number>();
+        const merged = await this.#takeMergeSource(tx, table, input, context);
+        if (merged !== null) {
+          counts[table.name] = 1;
+          tables.add(table.id);
+          for (const update of merged.updates) {
+            const done = await run(update);
+            for (const [name, count] of Object.entries(done.counts ?? {}))
+              counts[name] = (counts[name] ?? 0) + count;
+            for (const id of done.tables) tables.add(id);
+          }
+          await this.#atStatement(tx, context, (statement) =>
+            checkTarget(statement, table, merged.rows),
+          );
+        }
+        return { command: "MERGE", rowCount: null, counts, tables: [...tables] };
+      };
+      return {
+        executed: merge(),
+        acknowledge: () => undefined,
+        abort: (reason) => running?.abort(reason),
+        settled: () => running?.settled?.() ?? Promise.resolve(),
+        usedSequence: () => usedSequence || running?.usedSequence?.() === true,
+      };
+    };
+    if (this.#state !== "open" || this.#tx === null) return this.#autocommit([], start, context);
+    this.#hasWrites = true;
+    const started = start(this.#tx);
+    const done = started.executed.then(({ command, counts }) => {
+      for (const [table, rows] of Object.entries(counts ?? {}))
+        this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+      return { command, rowCount: null, counts, lsn: null };
+    });
+    return {
+      results: emptyStream(),
+      done: this.#abortOnFailure(done),
+      reachedCommit: false,
+      commits: false,
+    };
+  }
+
+  /** `work` as a statement of `tx`. */
+  async #atStatement<T>(
+    tx: WriteTransaction,
+    context: RunContext,
+    work: (statement: StatementImpl) => Promise<T>,
+  ): Promise<T> {
+    const statement = tx.statement({
+      forwarding: this.#forwarding(context),
+      rules: this.#rules(() => statement.catalog),
+      signal: context.signal,
+    });
+    try {
+      if (!(statement instanceof StatementImpl))
+        throw new TypeError("mergeKey needs the native statement");
+      const done = await work(statement);
+      await statement.end();
+      return done;
+    } catch (error) {
+      statement.rollback();
+      throw error;
+    }
+  }
+
+  async #takeMergeSource(
+    tx: WriteTransaction,
+    table: TableDef,
+    input: BatchWrite,
+    context: RunContext,
+  ): Promise<Merged | null> {
+    const { signal } = context;
+    const types = keyTypes(table);
+    const columns = need(input.keys);
+    checkKeyWidth(table, columns.length);
+    return this.#atStatement(tx, context, async (statement) => {
+      const { view } = statement;
+      const grant = await this.#followingGrant(batchInputMinimumBytes(types), view, true, signal);
+      let keys: MergeKeys;
+      try {
+        keys = await mergeKeys({
+          table,
+          keys: { columns, rowCount: input.rowCount },
+          forwards: this.#writePath().keyForwards(view),
+          now: this.#runTime(context),
+          governor: this.#engine.options.governor,
+          grant,
+          signal,
+        });
+      } finally {
+        grant.close();
+      }
+      const rows = await takeSource(statement, table, keys);
+      if (rows === null) return null;
+      return { rows, updates: referenceUpdates(statement.catalog, table, rows) };
+    });
+  }
+
+  resolveKeys(
+    table: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>> {
+    return this.#abortOnFailure(this.#resolveKeys(table, keys, context));
+  }
+
+  async #resolveKeys(
+    name: string,
+    keys: readonly WireValue[],
+    context: RunContext,
+  ): Promise<OwnedAdminReply<ResolvedKeys>> {
+    this.#checkUsable();
+    this.#takeSnapshot();
+    const { signal } = context;
+    const now = this.#runTime(context);
+    const at = async (view: Snapshot): Promise<OwnedAdminReply<ResolvedKeys>> => {
+      const reply = await resolveKeys({
+        table: tableNamed(view.catalog, name),
+        keys,
+        forwards: this.#writePath().keyForwards(view),
+        now,
+        governor: this.#engine.options.governor,
+        holdings: () => this.waitHoldings(),
+        signal,
+      });
+      try {
+        await this.#engine.durable(view.observedLsn);
+        return reply;
+      } catch (error) {
+        reply.close();
+        throw error;
+      }
+    };
+    if (this.#state === "open" && this.#tx !== null) {
+      const statement = this.#tx.statement({
+        forwarding: { now },
+        readOnly: true,
+        rules: this.#rules(() => statement.catalog),
+        signal,
+      });
+      try {
+        const reply = await at(statement.view);
+        await statement.end();
+        return reply;
+      } catch (error) {
+        statement.rollback();
+        throw error;
+      }
+    }
+    if (this.#state === "open") return at(this.#transactionPin());
+    const pin = this.#writePath().pin(this.#pinOptions());
+    try {
+      return await at(pin);
+    } finally {
+      pin.release();
+    }
+  }
+
+  #lowerBatchWrite(input: BatchWrite, catalog: CatalogView): LoweredModify {
+    const table = tableNamed(catalog, input.table);
     const returning = resolveBatchReturning(table, input.returning);
     if (input.op === "insert" || input.op === "upsert") {
       const options = this.#engine.options;
@@ -2572,7 +4065,7 @@ class ComposedSession implements EngineSession {
     if (this.#state !== "idle")
       throw new TypeError("A transaction is already open in this session");
     // A read-only transaction takes its snapshot at its first statement (`#transactionPin`).
-    if (!readOnly) this.#tx = await this.#writePath().begin({ signal });
+    if (!readOnly) this.#tx = await this.#beginWrite({ signal });
     this.#modes = { ...DEFAULT_TRANSACTION_MODES, readOnly };
     this.#snapshotTaken = false;
     this.#hasWrites = false;
@@ -2593,14 +4086,20 @@ class ComposedSession implements EngineSession {
     if (state === "timedOut") {
       this.#state = "idle";
       return failedRun(
-        new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0),
+        new TransactionIdleTimeoutError(
+          this.#engine.options.transactionIdleTimeoutMs ?? DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
+        ),
       );
     }
     if (state === "failed") {
-      this.rollback();
       return {
         results: emptyStream(),
-        done: Promise.resolve({ command: "ROLLBACK", rowCount: null, counts: null, lsn: null }),
+        done: this.rollbackAsync().then(() => ({
+          command: "ROLLBACK",
+          rowCount: null,
+          counts: null,
+          lsn: null,
+        })),
         reachedCommit: false,
         commits: false,
       };
@@ -2628,7 +4127,7 @@ class ComposedSession implements EngineSession {
             : { ...context.request, counts, returning: false, command: "COMMIT" },
         );
         if (writePath.durability === "strict") await receipt.durable;
-        if (receipt.wrote) this.#lastCommitLsn = receipt.lsn;
+        if (receipt.wrote) this.#seenLsn = receipt.lsn;
         return {
           command: "COMMIT",
           rowCount: null,
@@ -2646,6 +4145,17 @@ class ComposedSession implements EngineSession {
 
   rollback(): void {
     this.#tx?.rollback();
+    this.#endTransaction();
+    this.#state = "idle";
+  }
+
+  async rollbackAsync(): Promise<void> {
+    const tx = this.#tx;
+    if (tx !== null) {
+      if (tx.rollbackAsync !== undefined) await tx.rollbackAsync();
+      else tx.rollback();
+      if (this.#tx !== tx) return;
+    }
     this.#endTransaction();
     this.#state = "idle";
   }
@@ -2672,20 +4182,17 @@ class ComposedSession implements EngineSession {
   }
 }
 
-interface BatchWritePayload {
-  readonly table: string;
-  readonly op: "insert" | "upsert" | "update" | "delete";
-  readonly names: readonly string[];
-  readonly columns: readonly WireInputColumn[];
-  readonly rowCount: number;
-  readonly ignoreConflicts: boolean;
-  readonly conflictWhere?: WireUpsertConflictWhere | null;
-  readonly returning: readonly string[] | null;
+function tableNamed(catalog: CatalogView, name: string): TableDef {
+  const table = catalog.tableByName(name);
+  if (table === undefined) throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  return table;
 }
 
 const BATCH_CONFLICT_OPERATORS = new Set<string>(["=", "<>", "<", "<=", ">", ">=", "is", "is not"]);
 
-function isBatchWireValue(value: unknown): value is WireValue {
+const MAX_BATCH_WIRE_VALUE_DEPTH = 32;
+
+function isBatchWireValue(value: unknown, depth = 0): value is WireValue {
   if (
     value === null ||
     typeof value === "boolean" ||
@@ -2696,7 +4203,13 @@ function isBatchWireValue(value: unknown): value is WireValue {
     value instanceof Uint8Array
   )
     return true;
-  if (Array.isArray(value)) return value.every(isBatchWireValue);
+  if (Array.isArray(value)) {
+    if (depth >= MAX_BATCH_WIRE_VALUE_DEPTH) return false;
+    for (const item of value) {
+      if (!isBatchWireValue(item, depth + 1)) return false;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -2781,13 +4294,38 @@ function resolveBatchConflictWhere(
   };
 }
 
-function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" {
+/** A `db.update()` with two rows for one stored row fails as `typedTable().update()` does. */
+function repeatedKeyRefusal(error: unknown, input: Pick<BatchWrite, "op" | "table">): unknown {
+  return error instanceof RepeatedTargetError && input.op === "update"
+    ? new TypeError(`Duplicate key in update: two rows address the same row of ${input.table}`)
+    : error;
+}
+
+/** A batch write's columns as its plan reads them: the keys apart follow those of `names`. */
+const inputColumns = ({ columns, keys = [] }: BatchWrite): readonly WireInputColumn[] => [
+  ...columns,
+  ...keys,
+];
+
+/** Refuses keys that have another number of values than the table's primary key. */
+function checkKeyWidth(table: TableDef, width: number): void {
+  const primary = table.indexes.find(({ id }) => id === table.primaryKey);
+  if (primary === undefined)
+    throw new PlanningError(`table "${table.name}" has no primary key`, "42P10");
+  if (primary.columnIds.length !== width)
+    throw new TypeError(
+      `The primary key of "${table.name}" has ${String(primary.columnIds.length)} columns, not ${String(width)}`,
+    );
+}
+
+function batchWriteCommand(raw: unknown): "INSERT" | "UPDATE" | "DELETE" | "MERGE" {
   if (typeof raw !== "object" || raw === null) return "INSERT";
   const op = (raw as { op?: unknown }).op;
+  if (op === "merge") return "MERGE";
   return op === "delete" ? "DELETE" : op === "update" ? "UPDATE" : "INSERT";
 }
 
-function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload {
+function validateBatchWriteInput(raw: unknown): asserts raw is BatchWrite {
   if (typeof raw !== "object" || raw === null) throw new TypeError("Invalid batch write input");
   const input = raw as Record<string, unknown>;
   if (typeof input.table !== "string" || input.table.length === 0)
@@ -2796,7 +4334,8 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
     input.op !== "insert" &&
     input.op !== "upsert" &&
     input.op !== "update" &&
-    input.op !== "delete"
+    input.op !== "delete" &&
+    input.op !== "merge"
   )
     throw new TypeError(`Invalid batch write op: ${String(input.op)}`);
   if (
@@ -2809,6 +4348,12 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
     throw new TypeError("Batch write names and columns must be arrays");
   if (input.names.length !== input.columns.length)
     throw new TypeError("Batch write names and columns lengths must match");
+  if (input.op === "merge" ? !Array.isArray(input.keys) || input.rowCount !== 2 : false)
+    throw new TypeError("A merge names two rows");
+  if (input.keys !== undefined && !Array.isArray(input.keys))
+    throw new TypeError("Batch write keys must be an array");
+  if (input.keys !== undefined && input.op !== "update" && input.op !== "merge")
+    throw new TypeError("Batch write keys are only supported on update");
   if (typeof input.ignoreConflicts !== "boolean")
     throw new TypeError("Batch write ignoreConflicts must be a boolean");
   if (input.conflictWhere !== undefined && input.conflictWhere !== null) {
@@ -2829,7 +4374,7 @@ function validateBatchWriteInput(raw: unknown): asserts raw is BatchWritePayload
 
   const rows = input.rowCount;
   const validityWords = Math.ceil(rows / 32);
-  const columns = input.columns as unknown[];
+  const columns = [...(input.columns as unknown[]), ...((input.keys ?? []) as unknown[])];
   for (let i = 0; i < columns.length; i++) {
     const rawCol = columns[i];
     if (typeof rawCol !== "object" || rawCol === null)
@@ -3068,7 +4613,7 @@ function wireColumnLiteral(
 }
 
 function extractBatchKeyLookupTuples(
-  input: BatchWritePayload,
+  input: BatchWrite,
   primary: TableDef["indexes"][number],
   pkDefs: readonly ColumnDef[],
   pkInputPositions: readonly number[],
@@ -3079,7 +4624,8 @@ function extractBatchKeyLookupTuples(
 
   const tuples: ScalarExpr[][] = [];
   const singleCol = pkDefs.length === 1;
-  const singleColData = singleCol ? input.columns[pkInputPositions[0] ?? 0] : undefined;
+  const columns = inputColumns(input);
+  const singleColData = singleCol ? columns[pkInputPositions[0] ?? 0] : undefined;
   const seenI32 =
     singleCol && singleColData?.kind === "i32" && pkDefs[0]?.type.kind === "int32"
       ? new Set<number>()
@@ -3112,7 +4658,7 @@ function extractBatchKeyLookupTuples(
     const tuple: ScalarExpr[] = [];
     let hasNull = false;
     for (let i = 0; i < pkDefs.length; i++) {
-      const col = input.columns[pkInputPositions[i] ?? 0];
+      const col = columns[pkInputPositions[i] ?? 0];
       const def = pkDefs[i];
       if (col === undefined || def === undefined) return null;
       const lit = wireColumnLiteral(col, row, def);
@@ -3129,7 +4675,7 @@ function extractBatchKeyLookupTuples(
 }
 
 function buildKeyedBatchModify(
-  input: BatchWritePayload,
+  input: BatchWrite,
   table: TableDef,
   catalog: CatalogView,
   returning: ReturnType<typeof resolveBatchReturning>,
@@ -3165,7 +4711,7 @@ function buildKeyedBatchModify(
 
   // Empty array-of-objects batch (`db.update("t", [])` / `db.delete("t", [])`): `names` is empty.
   if (input.rowCount === 0 && input.names.length === 0) {
-    const needOldRow = returning !== null;
+    const needOldRow = returning !== null || triggersNeedOldRow(catalog, table.id, op, false);
     const oldCols: OutputColumn[] = needOldRow
       ? table.columns.map((def) => ({ name: def.name, type: def.type, nullable: def.nullable }))
       : [];
@@ -3184,7 +4730,8 @@ function buildKeyedBatchModify(
       deferGenerated: generatedCols.length > 0,
       input: emptyValues,
       assigned: [],
-      onRepeat: "first",
+      // A repeated key: db.delete() deletes the row once, db.update() refuses (`repeatedKeyRefusal`).
+      onRepeat: op === "update" ? "error" : "first",
       uniqueTargets: false,
       onConflict: null,
       returning: returning?.exprs ?? null,
@@ -3216,7 +4763,9 @@ function buildKeyedBatchModify(
     };
   }
 
-  const pkInputPositions = pkDefs.map((pkDef) => {
+  if (input.keys !== undefined) checkKeyWidth(table, input.keys.length);
+  const pkInputPositions = pkDefs.map((pkDef, k) => {
+    if (input.keys !== undefined) return targets.length + k;
     const pos = targets.indexOf(pkDef);
     if (pos < 0)
       throw new PlanningError(
@@ -3226,19 +4775,23 @@ function buildKeyedBatchModify(
     return pos;
   });
 
-  const nonPkTargets =
-    op === "update" ? targets.filter((def) => !primary.columnIds.includes(def.id)) : [];
+  const assignedTargets =
+    op !== "update"
+      ? []
+      : input.keys !== undefined
+        ? targets
+        : targets.filter((def) => !primary.columnIds.includes(def.id));
   if (op === "update") {
-    for (const def of nonPkTargets) {
+    for (const def of assignedTargets) {
       if (def.generatedSql !== null || def.identityAlways === true)
         throw new PlanningError(`column "${def.name}" can only be updated to DEFAULT`, "428C9");
     }
   }
 
   const needOldRow =
-    op === "update"
-      ? returning !== null || generatedCols.length > 0 || table.checks.length > 0
-      : returning !== null;
+    returning !== null ||
+    (op === "update" && (generatedCols.length > 0 || table.checks.length > 0)) ||
+    triggersNeedOldRow(catalog, table.id, op, false);
   const scanCols = needOldRow ? table.columns : pkDefs;
   const pkScanPositions = pkDefs.map((pkDef) => {
     const pos = scanCols.indexOf(pkDef);
@@ -3291,7 +4844,7 @@ function buildKeyedBatchModify(
     } else {
       const exprs: ScalarExpr[] = [];
       let ok = true;
-      for (const def of nonPkTargets) {
+      for (const def of assignedTargets) {
         const inputPos = targets.indexOf(def);
         const col = input.columns[inputPos];
         if (col === undefined) {
@@ -3316,7 +4869,11 @@ function buildKeyedBatchModify(
     const inputRel: Rel = {
       op: "input",
       id: 2,
-      output: targets.map((def) => ({ name: def.name, type: def.type, nullable: true })),
+      output: [...targets, ...(input.keys === undefined ? [] : pkDefs)].map((def) => ({
+        name: def.name,
+        type: def.type,
+        nullable: true,
+      })),
     };
 
     joinSource = {
@@ -3350,8 +4907,8 @@ function buildKeyedBatchModify(
 
   const assignedDefs: ColumnDef[] = [];
   if (op === "update") {
-    for (let i = 0; i < nonPkTargets.length; i++) {
-      const def = nonPkTargets[i];
+    for (let i = 0; i < assignedTargets.length; i++) {
+      const def = assignedTargets[i];
       if (def === undefined) continue;
       if (directUpdateExprs !== null) {
         const expr = directUpdateExprs[i];
@@ -3396,7 +4953,7 @@ function buildKeyedBatchModify(
     deferGenerated: generatedCols.length > 0,
     input: projectRel,
     assigned: assignedDefs.map((def) => def.id),
-    onRepeat: "first",
+    onRepeat: op === "update" ? "error" : "first",
     uniqueTargets: false,
     onConflict: null,
     returning: returning?.exprs ?? null,

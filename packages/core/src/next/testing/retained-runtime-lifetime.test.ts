@@ -1,8 +1,7 @@
 /**
  * A read-only transaction keeps its snapshot pinned, but not the runtimes of the queries it has
- * finished. #82 round 3 review (P1): the table views a query opened to choose a key read's
- * retention kept that query's runtime and parameters alive for as long as the transaction stayed
- * open, so 80 of 80 completed point-read runtimes survived collection. Law: the ownership rule
+ * finished (the table views a query opens to choose a key read's retention must not keep that
+ * query's runtime and parameters alive for the life of the transaction). Law: the ownership rule
  * (memory/governor.ts: what a query holds is its own and goes when it closes; access/snapshot.ts
  * "Pin lifetime and ownership": a pin costs O(1) owner heap), so at most 2 completed runtimes stay
  * alive while the transaction is open.

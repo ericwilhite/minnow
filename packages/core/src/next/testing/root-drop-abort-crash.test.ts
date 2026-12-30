@@ -1,4 +1,4 @@
-/** R25 / PublishDelta: unpublished output never changes either durable root. A stopped
+/** PublishDelta: unpublished output never changes either durable root. A stopped
  * owner may leave provisional catalog/FTS bytes and a partly drained writer; ordinary
  * open recovers the committed DROP and rows, and exact inventory/ownership remains valid.
  */

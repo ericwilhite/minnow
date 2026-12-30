@@ -1,5 +1,5 @@
 /**
- * Regression test for P0-5: MinMaxAccumulator uses an explicit scale state (unset / uniform /
+ * MinMaxAccumulator uses an explicit scale state (unset / uniform /
  * mixed) instead of -1/-2 magic sentinels so negative NUMERIC scales never collide and mixed
  * scales across batches compute exact PostgreSQL MIN/MAX.
  */
@@ -10,7 +10,7 @@ import { accumulatorFor } from "./states.js";
 
 const D = decimal(null, null);
 
-describe("MinMaxAccumulator negative NUMERIC scale handling (P0-5)", () => {
+describe("MinMaxAccumulator negative NUMERIC scale handling", () => {
   it("switches cleanly from uniform scale to mixed scale across multi-batch updates", () => {
     // Batch 1 (scale 0, from NUMERIC(10, -1)): 100, 200
     // Batch 2 (scale 2, from NUMERIC(10, 2)):  5.00, 15.00

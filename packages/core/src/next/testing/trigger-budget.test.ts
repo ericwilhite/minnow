@@ -1,12 +1,12 @@
-/** Shipped trigger bodies have two derived write levels, including the terminal spent budget.
- * This component checks packet/frame capacity, not ordinary-owner SQL dispatch.
+/** Documented trigger bodies have two derived write levels (docs/sql/triggers.mdx), including
+ * the terminal spent budget. Verifies both the 1.0 depth cap and TriggerAfterQueue frame bounds.
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, TRIGGER_BUDGET_REACH } from "../../testing/reach.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Charge, Pool, SpillIo } from "../exec/spill-pool.js";
@@ -18,7 +18,7 @@ import {
 } from "../exec/trigger-after-queue.js";
 
 for (const seed of seedsFor("next-trigger-budget", [0xb7d6, 0xb7d7]))
-  it(`keeps the shipped derived-write boundary in bounded frames seed ${String(seed)}`, async () => {
+  it(`keeps the documented derived-write boundary in bounded frames seed ${String(seed)}`, async () => {
     const reach = createReach("trigger signed budget", TRIGGER_BUDGET_REACH);
     await fc.assert(
       fc.asyncProperty(
@@ -28,20 +28,17 @@ for (const seed of seedsFor("next-trigger-budget", [0xb7d6, 0xb7d7]))
         fc.boolean(),
         async (depth, rows, before, pressure) => {
           reach.beginHistory();
-          const shipped = new MinnowDatabase(new MemoryBlockStore(), {
-            compression: "raw",
-            rowsPerBlock: 8,
-          });
+          const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
           try {
             for (let level = 0; level < depth; level++)
-              await shipped.execute(`CREATE TABLE t${String(level)}(n INT)`);
+              await db.execute(`CREATE TABLE t${String(level)}(n INT)`);
             for (let level = 0; level < depth - 1; level++)
-              await shipped.execute(
+              await db.execute(
                 `CREATE TRIGGER tr${String(level)} ${before ? "BEFORE" : "AFTER"} INSERT ON t${String(level)} BEGIN INSERT INTO t${String(level + 1)}(n) VALUES(NEW.n); END`,
               );
             let failure: unknown;
             try {
-              await shipped.execute(
+              await db.execute(
                 `INSERT INTO t0(n) VALUES ${Array.from({ length: rows }, (_, i) => `(${String(i)})`).join(",")}`,
               );
             } catch (error) {
@@ -54,12 +51,12 @@ for (const seed of seedsFor("next-trigger-budget", [0xb7d6, 0xb7d7]))
               reach.reach("third trigger rejected and rolled back");
             }
             for (let level = 0; level < depth; level++)
-              expect(
-                (await shipped.query(`SELECT n FROM t${String(level)} ORDER BY n`)).rows,
-              ).toEqual(depth > 3 ? [] : Array.from({ length: rows }, (_, i) => ({ n: i })));
+              expect((await db.query(`SELECT n FROM t${String(level)} ORDER BY n`)).rows()).toEqual(
+                depth > 3 ? [] : Array.from({ length: rows }, (_, i) => ({ n: i })),
+              );
             if (depth === 3) reach.reach("two derived writes succeed");
           } finally {
-            await shipped.close();
+            await db.close();
           }
           const governor = new Governor(8 << 20),
             grant = await governor.admit({

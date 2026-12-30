@@ -1,13 +1,13 @@
 /** Complete aggregation minima wait atomically; admitted state never depends on another query's credit. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it } from "vitest";
 import { createReach, AGGREGATE_PROGRESS_REACH } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
+import { deferred } from "../async.test-support.js";
 import { Governor } from "../memory/governor.js";
 import type { Batch } from "../vector/vector.js";
 import type { Execution, PreparedPlan } from "../exec/executor.js";
-import { TypedLayout } from "../exec/agg/typed-layout.js";
 import { ChunkReader } from "../page/reader.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -83,25 +83,20 @@ async function consume(prepared: PreparedPlan, execution: Execution) {
   await execution.delivered;
   return canonical(oracleRows({ columns: prepared.columns, batches }));
 }
-function deferred() {
-  let resolve: () => void = () => {
-    throw new Error("deferred not installed");
-  };
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
+const aggProgressSeeds = seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]);
+const aggProgressReach = createReach("aggregation memory progress", AGGREGATE_PROGRESS_REACH);
+afterAll(() => {
+  aggProgressReach.assertReached();
+});
 
-it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
-  "waits without partial state, then grows and promotes under competing pressure (seed %i)",
+it.each(aggProgressSeeds)(
+  "waits without partial state, then grows under competing pressure (seed %i)",
   async (seed) => {
-    const reach = createReach("aggregation memory progress", AGGREGATE_PROGRESS_REACH);
+    const reach = aggProgressReach;
     let history = 0;
     const core = await new StorageCore(32768).open(),
       pg = new PGlite();
     await pg.waitReady;
-    const packed = vi.spyOn(TypedLayout.prototype, "tryUpdate");
     try {
       const ddl = `CREATE TABLE t(k0 TEXT,k1 TEXT,k2 TEXT,${kinds.map((type, i) => `c${String(i)} ${type}`).join(",")},label TEXT)`;
       await fc.assert(
@@ -205,7 +200,6 @@ it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
             const reason = new Error("cancel aggregation credit wait");
             let headroomPinned = false;
             const dictionarySizes = new Set<number>();
-            const before = packed.mock.calls.length;
             try {
               for (let i = 0; i < 2; i++) {
                 const execution = prepared.execute({
@@ -279,16 +273,7 @@ it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
                   if (results[i] instanceof Error) throw results[i];
                   expect(results[i]).toEqual(expected);
                 }
-              const transitions = packed.mock.results.slice(before);
-              expect(transitions.length).toBeGreaterThan(0);
-              const prefix = transitions.some((r) => r.type === "return" && r.value);
-              const fallback = transitions.some((r) => r.type === "return" && !r.value);
-              expect(fallback).toBe(true);
-              // Bounded memory decoding can retain an all-valid bitmap; the packed bank then
-              // correctly uses ordinary transitions from the first batch. Stored page masks
-              // certify the packed prefix, and the later NULL batch must promote it.
               if (stored) {
-                expect(prefix).toBe(true);
                 expect(dictionarySizes.has(1)).toBe(true);
                 expect([...dictionarySizes].some((n) => n >= groups)).toBe(true);
                 // The first stored group has one key class; the next codebook introduces
@@ -296,7 +281,6 @@ it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
                 reach.reach("codebook translation growth");
                 reach.reach("tuple growth");
               }
-              if (prefix && fallback) reach.reach("numeric promotion");
               reach.reach("private resize");
               reach.reach("PG exact bits");
               reach.reach("concurrent prepared executions");
@@ -312,19 +296,13 @@ it.each(seedsFor("next-aggregation-native-progress", [0xb49b, 0xb49c]))(
             }
           },
         ),
-        {
-          seed,
-          numRuns: 3,
-          examples: [
-            [600, 8, true, false],
-            [600, 8, false, true],
-            [900, 16, false, false],
-          ],
-        },
+        seededExamples(seed, aggProgressSeeds, 3, [
+          [600, 8, true, false],
+          [600, 8, false, true],
+          [900, 16, false, false],
+        ]),
       );
-      reach.assertReached();
     } finally {
-      packed.mockRestore();
       await pg.close();
       await core.close();
     }

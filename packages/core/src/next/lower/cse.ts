@@ -20,25 +20,19 @@
  *    referencing zero input columns are NEVER hoisted, preserving lazy subquery execution order,
  *    prepare-time constant folding (`foldExpr`), and auto-parameterization equivalence checks.
  * 4. **Plan-shape preservation.** When an operator has no hoistable repeated subexpression, the IR
- *    node is returned untouched (preserving `starDictionaryShape`, `starLookupShape`, `fast-point`,
+ *    node is returned untouched (preserving `starDictionaryShape`, `fast-point`,
  *    and `joinOutputDemand`). Inside `EXISTS` subqueries, top-level target/HAVING adjacency needed
  *    by `directExistsPreventsSimplify` is preserved.
  */
 import { NUL } from "../../engine/minted-names.js";
-import { VOLATILE_FUNCTIONS } from "../ir/functions.js";
+import { KEEP_ERROR, KEEP_VALUE, VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
 import type { AggregateCall, OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
+import { joinRangeShape } from "../ir/join-range.js";
 import type { PhysicalType } from "../types.js";
 import { column, columnsIn, mapColumns } from "./plan.js";
 
-/** Volatile or sequence-sensitive functions that must never be deduplicated or hoisted. */
-const VOLATILE_CSE_FNS: ReadonlySet<string> = new Set([
-  ...VOLATILE_FUNCTIONS,
-  "currval",
-  "lastval",
-  "setval",
-  "clock_timestamp",
-  "timeofday",
-]);
+/** An error in their argument does not end the statement: it stays inside the call. */
+const KEEPS: ReadonlySet<string> = new Set([KEEP_VALUE, KEEP_ERROR]);
 
 /** Maximum nested CSE hoisting passes per operator (defensive bound; AST size strictly drops). */
 const MAX_CSE_PASSES = 16;
@@ -342,14 +336,16 @@ function analyzeRoots(roots: readonly RootExpr[], initSlots: ReadonlySet<number>
       }
       case "call": {
         const shortCircuitTail = expr.fn === "coalesce" || expr.fn === "nullif";
-        let pure = !VOLATILE_CSE_FNS.has(expr.fn);
+        let pure = !VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
         let hasCol = false;
         let size = 1;
         const argIds: number[] = [];
         for (let i = 0; i < expr.args.length; i += 1) {
           const arg = expr.args[i];
           if (arg === undefined) continue;
-          const argUncond = shortCircuitTail ? (i === 0 ? unconditional : false) : unconditional;
+          const argUncond = shortCircuitTail
+            ? i === 0 && unconditional
+            : !KEEPS.has(expr.fn) && unconditional;
           const r = visit(arg, argUncond);
           pure &&= r.pure;
           hasCol ||= r.hasCol;
@@ -945,6 +941,7 @@ export function eliminateCommonSubexpressions(
     case "fetch":
     case "window":
     case "series":
+    case "jsonRows":
     case "fts":
     case "modify": {
       const input = eliminateCommonSubexpressions(rel.input, nextId, initSlots, false);
@@ -960,7 +957,12 @@ export function eliminateCommonSubexpressions(
         right = eliminateCommonSubexpressions(rel.right, nextId, initSlots, false);
       }
       const updated = left === rel.left && right === rel.right ? rel : { ...rel, left, right };
-      if ((updated.kind === "inner" || updated.kind === "cross") && updated.residual !== null) {
+      if (
+        (updated.kind === "inner" || updated.kind === "cross") &&
+        updated.residual !== null &&
+        // The join searches a sorted build with these bounds; above it they would see every pair.
+        joinRangeShape(updated.residual, updated.left.output.length) === null
+      ) {
         const baseJoin: Extract<Rel, { op: "join" }> = { ...updated, residual: null };
         const optimized = optimizeFilterExpr(
           baseJoin,
@@ -1000,6 +1002,7 @@ export function eliminateCommonSubexpressions(
     case "input":
     case "values":
     case "workTableScan":
+    case "cteScan":
       return rel;
   }
 }

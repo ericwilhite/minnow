@@ -10,9 +10,14 @@ import type {
   WaitingHoldings,
 } from "../memory/governor.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
-import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
+import {
+  BEHIND_OWN_WORK,
+  GrantClosedError,
+  MemoryAdmissionError,
+  waitOnly,
+} from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
-import { releaseIdle } from "./budget.js";
+import { type MetadataFunding, releaseIdle } from "./budget.js";
 import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 
 /** Fixed bookkeeping for the one prepared native row step. */
@@ -62,6 +67,12 @@ interface OwnWait {
   readonly includesProgress: boolean;
   /** Withdraws it from the governor's queue once the owner's own idle credit funds it. */
   readonly withdraw: AbortController;
+  /** Above what the cap admits beside an open transaction: decided again once that ends. */
+  readonly besideTransaction: boolean;
+  /** The refused attempt it funds, when no statement awaits it: a commit may park it. */
+  readonly funding: MetadataFunding | undefined;
+  /** When it began to wait (`performance.now()`). */
+  readonly since: number;
   left: boolean;
 }
 
@@ -100,6 +111,30 @@ export class WriteCredits {
   /** One write-owner controller, not a listener or account per row. */
   onNativeStepChange(changed: ((growth?: boolean) => void) | null): void {
     this.#changed = changed;
+  }
+
+  /** Non-reclaimable metadata headroom held across open write transactions (`#metadataHeadroom`). */
+  get openMetadataFloorBytes(): number {
+    const floor = Math.max(
+      this.metadata.allocated + this.#metadataHeadroom,
+      this.#commitMetadataFunding,
+    );
+    return Math.max(
+      0,
+      Math.min(this.metadata.held, floor) - this.metadata.allocated - this.metadata.loaned,
+    );
+  }
+
+  /**
+   * Non-reclaimable writer metadata bytes during a row read (beyond `#lifetimeBytes`, which
+   * `permanentBytes` already deducts): staying metadata allocations and `openMetadataFloorBytes`.
+   * Resident memtables in `this.rows` can flush, and idle commit/merge credit is transferable via
+   * `fundFromIdle`, so neither is deducted as permanent.
+   */
+  readRetainedBytes(stayingMetadata = 0): number {
+    return (
+      Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) + this.openMetadataFloorBytes
+    );
   }
 
   /** Potential next safe step. Its metadata headroom must be funded before publication
@@ -171,9 +206,42 @@ export class WriteCredits {
     );
   }
 
-  /** Commit credit no reclaim may return: an active step's window and a funded commit's. */
+  /** Commit credit no reclaim may return: an active step's window, a funded commit's, and what
+   * logs a sequence reservation beside any statement (`sequenceLogBytes`). */
   #commitFloor(): number {
-    return Math.max(this.#workingMinimum().commits ?? 0, this.#commitFunding);
+    const { held, allocated, loaned } = this.commits;
+    return Math.max(
+      this.#workingMinimum().commits ?? 0,
+      this.#commitFunding,
+      Math.min(held, allocated + loaned + this.#sequenceLog),
+    );
+  }
+
+  /** What of the idle commit credit stays for sequence reservations (`keepSequenceLog`). */
+  #sequenceLog = 0;
+
+  /**
+   * Keeps `bytes` of commit credit from here to close, beyond what is allocated there, for the
+   * reservations a statement logs beside all it holds (commit-buffers.ts `SEQUENCE_LOG_BYTES`).
+   * Taken from the owner's other idle credit, so it neither waits nor grows what the owner holds:
+   * called when the open ends, with the log scan's buffer returned and its credit still held.
+   */
+  keepSequenceLog(bytes: number): void {
+    this.#sequenceLog = bytes;
+    for (const source of [this.rows, this.merge, this.metadata]) {
+      const missing = this.commits.allocated + this.commits.loaned + bytes - this.commits.held;
+      const idle = source.held - source.allocated - source.loaned;
+      if (missing <= 0) return;
+      if (idle <= 0) continue;
+      if (!this.governor.transferCredit(source, this.commits, Math.min(missing, idle)))
+        throw new Error("Idle native phase credit was not transferred");
+    }
+  }
+
+  /** The idle commit credit that stays with the writer until close (`keepSequenceLog`), beside
+   * `resident` bytes of buffers it keeps there: a lifetime holding, like those. */
+  sequenceLogBytes(resident: number): number {
+    return Math.max(0, Math.min(this.#sequenceLog, this.commits.held - resident));
   }
 
   /** A native step's own workspace is funded: its row step and the commit window (no row or
@@ -201,10 +269,11 @@ export class WriteCredits {
     headroom: number,
     signal?: AbortSignal,
     includesProgress = false,
+    statementWaits = false,
   ): MaybePromise<void> {
     const metadata = this.metadata.allocated + headroom;
     if (this.#nativeReady() && this.metadata.held >= metadata) {
-      return this.prepareMetadata(headroom, signal, includesProgress);
+      return this.prepareMetadata(headroom, signal, includesProgress, undefined, statementWaits);
     }
     return this.#growTo(
       this.metadata,
@@ -214,6 +283,8 @@ export class WriteCredits {
       includesProgress,
       undefined,
       true,
+      undefined,
+      statementWaits,
     );
   }
 
@@ -256,12 +327,23 @@ export class WriteCredits {
    * The owner's holdings as it lends them to a statement holding its turn (the engine's
    * `writerHoldings`): its own queued growth names them (`NativeGrantGroupOptions.owner`), so a
    * statement without the turn counts them by the same figure, beyond the owner's lifetime holding
-   * and the statement's pins (#71 r3 P1). Unbound, the growth names its accounts only.
+   * and the statement's pins. Unbound, the growth names its accounts only.
    */
   bindOwner(owner: () => LentHoldings): void {
     this.#owner = owner;
     // Every holder growth of its chain holds them (a range cursor, a native root's growth).
     this.holderChain.holdings = owner;
+  }
+
+  #statementGrants: () => readonly Grant[] = () => [];
+
+  /**
+   * The grants the open statement keeps while it waits (the engine's `#keptWhileWaiting`: a native
+   * root's among them). Growth it waits for that carries no holdings of its own names them: they
+   * free nothing before that growth is served.
+   */
+  bindStatementGrants(grants: () => readonly Grant[]): void {
+    this.#statementGrants = grants;
   }
 
   /** The bound permanent owner holdings, now (observation). */
@@ -301,12 +383,18 @@ export class WriteCredits {
    * The owner's own work served and running now (a merge holding its credit, a flush writing),
    * beyond the work whose growth is queued (`queuedOwnWork`): the engine reports it. While any
    * runs, what this owner holds is finite: that work ends and returns it, and its end wakes the
-   * queue, so every bound is decided again then, exactly (R* PR 2, per-work release).
+   * queue, so every bound is decided again then, exactly (per-work release).
    */
   bindRunningWork(running: () => number): void {
     this.#runningWork = running;
   }
   #runningWork: () => number = () => 0;
+  /** The background work (no statement awaits it) whose growth waits in the governor now. */
+  get queuedBackground(): number {
+    let waiting = 0;
+    for (const item of this.#queuedWork) if (!item.statement) waiting += 1;
+    return waiting;
+  }
   /** The owner's work whose growth waits in the governor now (one record each). */
   get queuedOwnWork(): number {
     return this.#queuedWork.size;
@@ -342,14 +430,30 @@ export class WriteCredits {
   /** The owner's work queued as holder growth (`queuedGrowth`): ordinary growth may not use the
    * progress reserve (`includesProgress`); progress growth may. Each item leaves in the drain
    * step in which its request leaves the governor's queue (`onLeave`), never a microtask later. */
-  readonly #queuedWork = new Set<{ readonly ask: number; readonly progress: boolean }>();
+  readonly #queuedWork = new Set<{
+    readonly ask: number;
+    readonly progress: boolean;
+    readonly statement: boolean;
+  }>();
 
   get hasMergeStep(): boolean {
     return this.#mergeFloor !== 0 || this.#mergeActive !== null;
   }
 
+  /**
+   * The last running commit ended. One refused or cancelled between its funded wait and the
+   * recheck that takes the funding up (`prepareCommit`) leaves the funding behind: no reclaim
+   * could return the commit window from an idle writer, and the safety order, which counts an
+   * idle writer's credit as finite, let a statement wait for it without end.
+   */
+  dropCommitFunding(): void {
+    if (this.#commitFunding === 0 && this.#commitMetadataFunding === 0) return;
+    this.#commitFunding = this.#commitMetadataFunding = 0;
+    if (this.#ownWaits.size !== 0) this.#ownCreditFreed();
+  }
+
   /** Commit encoding and visibility installation use one atomic prepayment. */
-  prepareCommit(signal?: AbortSignal): MaybePromise<void> {
+  prepareCommit(signal?: AbortSignal, holdings?: () => WaitingHoldings): MaybePromise<void> {
     if (this.commits.held >= this.minimum.commits) {
       // The consumer has resumed. Encoding/append starts synchronously after
       // this return; its live allocations and the owner's working floor take over.
@@ -368,6 +472,8 @@ export class WriteCredits {
       () => this.metadata.allocated + headroom,
       false,
       "commit",
+      false,
+      holdings,
     );
   }
 
@@ -449,7 +555,7 @@ export class WriteCredits {
     wait: OwnerMinimumWait = {},
   ): Promise<WriteCredits> {
     // What the caller keeps through this wait beside the owner's holdings (an import's funding,
-    // held until its reopen ends): counted here and named in the bound (#71 r6 P1).
+    // held until its reopen ends): counted here and named in the bound.
     const kept = () => wait.kept?.() ?? [];
     let keptBytes = 0;
     for (const grant of kept()) keptBytes += grant.held;
@@ -496,7 +602,7 @@ export class WriteCredits {
 
   /** Every grant the owner holds now: its four accounts and an active merge step. */
   grants(): readonly Grant[] {
-    // One array while the merge step stays (#71 r10 perf: the governor reads it on every walk).
+    // One array while the merge step stays (the governor reads it on every walk).
     if (this.#grantList === null) {
       const grants = [this.rows, this.metadata, this.commits, this.merge];
       if (this.#mergeActive !== null) grants.push(this.#mergeActive);
@@ -515,16 +621,28 @@ export class WriteCredits {
    *
    * - Rows: the row floor (the row minimum or a prepared row step) beyond the lifetime controls
    *   charged there (`rowsLifetime`), or the memtable rows (`stayingRows`) if more: while the
-   *   turn is held no idle spill runs, and with no work of the owner's own no flush runs.
-   * - Metadata: the prepaid metadata step and any commit or merge funding beyond allocations.
-   *   Allocations are left out: the current state's are the lifetime holding, an older
-   *   snapshot's go when it closes, a flush's when it ends.
-   * - Commits and merge: all they hold, less allocations (the resident commit writers are
-   *   lifetime; merge buffers end with their merge). Their forecasts, minimum or grown, return
-   *   only through `reclaimIdleForecasts`, which needs the turn free. Returning the idle merge
-   *   forecast to a statement's own query was measured (review #51): it admits queries while
+   *   turn is held no idle spill runs, and with no work of the owner's own no flush runs. While
+   *   a step waits for rows (`holdRowsWhileWaiting`), what a snapshot returns when it closes
+   *   (`returningRows`, a flushed memtable it still reads) is taken out: the snapshot's pins count
+   *   it, and it becomes that step's credit. Counted twice, a write that fits once a cursor closes
+   *   was refused as one that never can. For any other request those bytes stay, under the floor.
+   * - Metadata: the prepaid metadata step, a refused attempt's credit until the attempt settles,
+   *   and any commit or merge funding beyond allocations,
+   *   and the allocations that stay (`stayingMetadata`, `WritePathImpl.#stayingMetadataBytes`),
+   *   as `stayingRows` for the memtable rows. That figure is conservative: every allocation
+   *   except the lifetime holding (the current state's) and what returns (an older snapshot's go
+   *   when it closes, covered FTS records when the metadata is reclaimed, listener cells with
+   *   their subscribers), named or not; a flush's go when it ends, and none counts while one runs.
+   *   Left out, the FTS records a checkpoint had not covered, then a transaction's rollback pin,
+   *   were counted as finite: a write path row read asked for the last bytes the order said would
+   *   come back, and waited forever beside its own writer (60 rows of 5 MiB at the default cap).
+   * - Commits and merge: all they hold, less allocations and the sequence log's room (that and the
+   *   resident commit writers are lifetime; merge buffers end with their merge). Their forecasts,
+   *   minimum or grown, return only through `reclaimIdleForecasts`, which needs the turn free.
+   *   Returning the idle merge
+   *   forecast to a statement's own query was measured: it admits queries while
    *   another holder still holds memory, whose progress lanes are then sized from what is left
-   *   and whose step loans refuse (the result lane's sizing, statement-sizing PR 2), turning
+   *   and whose step loans refuse (the result lane's sizing), turning
    *   writes that waited and succeeded into 53200. Revisit with those lanes.
    *
    * Each account counts at most what it holds now: the owner never grows while it waits.
@@ -536,23 +654,32 @@ export class WriteCredits {
    * nothing that could fit is refused on the owner's account; the owner wakes the queue when its
    * work ends, and a waiting request is decided then.
    */
-  retainedWhileOpen(rowsLifetime = 0, stayingRows = 0, ownWorkIdle = true): number {
+  retainedWhileOpen(
+    rowsLifetime = 0,
+    stayingRows = 0,
+    ownWorkIdle = true,
+    stayingMetadata = 0,
+    returningRows = 0,
+  ): number {
     if (!ownWorkIdle) return 0;
     const rows = Math.max(0, Math.min(stayingRows, this.rows.held - rowsLifetime));
-    const idle = (grant: Grant, floor: number) =>
-      Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
     const rowFloor = Math.min(this.rows.held, Math.max(this.#rowMinimum, this.#rowsKept));
     return (
-      Math.max(rowFloor - rowsLifetime, rows) +
-      idle(
-        this.metadata,
-        Math.max(
-          this.metadata.allocated + this.#metadataHeadroom,
-          this.#commitMetadataFunding,
-          this.#mergeMetadataFunding,
-        ),
-      ) +
-      idle(this.commits, this.commits.held) +
+      Math.max(rowFloor - rowsLifetime - (this.#rowWait > 0 ? returningRows : 0), rows) +
+      this.nonRowRetainedWhileOpen(ownWorkIdle, stayingMetadata)
+    );
+  }
+
+  /** The part of `retainedWhileOpen` that is not rows: metadata, commit and merge forecasts. */
+  nonRowRetainedWhileOpen(ownWorkIdle = true, stayingMetadata = 0): number {
+    if (!ownWorkIdle) return 0;
+    const idle = (grant: Grant, floor: number) =>
+      Math.max(0, Math.min(grant.held, floor) - grant.allocated - grant.loaned);
+    return (
+      // Allocated, so never beside the idle term's bytes: the account holds both.
+      Math.max(0, Math.min(stayingMetadata, this.metadata.allocated)) +
+      idle(this.metadata, this.#metadataFloor()) +
+      Math.max(0, idle(this.commits, this.commits.held) - this.#sequenceLog) +
       idle(this.merge, this.merge.held)
     );
   }
@@ -569,6 +696,17 @@ export class WriteCredits {
     return released;
   }
 
+  /** Return what is kept for the next write's rows and its commit window. The owner's flushes and
+   * merges use neither, so it may be asked for while they run; the next write asks for it again.
+   * Rows and buffers that are live, and a window whose frames are not logged yet, stay. */
+  reclaimWriteForecasts(): number {
+    const released =
+      releaseIdle(this.rows, Math.max(this.#rowsKept, this.#workingMinimum().rows ?? 0)) +
+      releaseIdle(this.commits, this.#commitFloor());
+    if (released) this.#changed?.();
+    return released;
+  }
+
   /** Retire a completed phase's row forecast; allocations, loans and an admitted
    * row step remain owned. This never asks another owner for credit. */
   retireRowsMinimum(bytes: number): number {
@@ -576,6 +714,22 @@ export class WriteCredits {
       throw new RangeError("Row working minimum must be a nonnegative safe integer");
     this.#rowMinimum = Math.min(this.#rowMinimum, bytes);
     return this.reclaimRows();
+  }
+
+  /** Exact idle forecast bytes that `reclaimIdleForecasts()` would release above active floors. */
+  reclaimableIdleForecastBytes(): number {
+    const working = this.#workingMinimum();
+    const idleAbove = (grant: Grant, floor: number): number =>
+      Math.max(0, grant.held - Math.max(grant.allocated + grant.loaned, floor));
+    return (
+      idleAbove(this.rows, Math.max(this.#rowsKept, working.rows ?? 0)) +
+      idleAbove(
+        this.metadata,
+        Math.max(working.metadata ?? 0, this.#commitMetadataFunding, this.#mergeMetadataFunding),
+      ) +
+      idleAbove(this.commits, this.#commitFloor()) +
+      idleAbove(this.merge, Math.max(this.#mergeFloor, working.merge ?? 0))
+    );
   }
 
   /** The owner calls this only between native steps. Future phase estimates are
@@ -597,7 +751,7 @@ export class WriteCredits {
 
   /** Return idle credit above the owner's fixed floors (row minimum, commit window, merge floor,
    * and funded metadata headroom) once a flush settles and the writer turn is free. Keeps the
-   * commit and merge floors intact (review #51) while releasing multi-MiB post-flush spikes back
+   * commit and merge floors intact while releasing multi-MiB post-flush spikes back
    * to the governor before `#room` evicts hot page caches. Pass `reclaimRows = false` to trim
    * only commit/merge/metadata excess without disturbing a small row buffer. */
   reclaimIdleAboveFloors(includeRows = true): number {
@@ -606,15 +760,7 @@ export class WriteCredits {
       (includeRows
         ? releaseIdle(this.rows, Math.max(this.#rowMinimum, this.#rowsKept, working.rows ?? 0))
         : 0) +
-      releaseIdle(
-        this.metadata,
-        Math.max(
-          this.metadata.allocated + this.#metadataHeadroom,
-          working.metadata ?? 0,
-          this.#commitMetadataFunding,
-          this.#mergeMetadataFunding,
-        ),
-      ) +
+      releaseIdle(this.metadata, this.#metadataFloor()) +
       releaseIdle(this.commits, Math.max(this.minimum.commits, this.#commitFloor())) +
       releaseIdle(this.merge, Math.max(this.minimum.merge, this.#mergeFloor, working.merge ?? 0));
     if (released) this.#changed?.();
@@ -675,19 +821,6 @@ export class WriteCredits {
     };
   }
 
-  /** Raises a prepared row step's floor (`protectRows`) by `bytes` when the row account holds
-   * them or grows by them at once; false, unchanged, otherwise or with no prepared step. */
-  extendRowStep(bytes: number): boolean {
-    this.#check();
-    if (this.#rowStep === 0) return false;
-    const idle = this.rows.held - this.rows.allocated - this.rows.loaned;
-    const need = this.#rowFloor - this.rows.allocated - this.rows.loaned + bytes;
-    if (idle < need && !this.rows.tryGrow(need - idle)) return false;
-    this.#rowFloor += bytes;
-    this.#changed?.();
-    return true;
-  }
-
   /**
    * Keeps the row credit a write step waits beside (`WritePathImpl.#waitForRows`): `bytes`
    * beyond the account's live allocations and loans stay while it waits, as a prepared step's
@@ -707,7 +840,7 @@ export class WriteCredits {
     this.#rowWait = floor;
     this.#rowWaitHold = hold;
     // Woken only when the floor drops (here, or by its own release): a write step replaces its
-    // hold several times, and each wake costs a drain (#89 r2 review P3-3).
+    // hold several times, and each wake costs a drain.
     if (lowered) this.#changed?.();
     let released = false;
     return () => {
@@ -726,12 +859,16 @@ export class WriteCredits {
     return this.#rowWait;
   }
 
-  /** Keep the next metadata step prepaid in addition to actual native live allocations. */
+  /**
+   * Keep the next metadata step prepaid in addition to actual native live allocations.
+   * `statementWaits`: an executing statement awaits this growth (`#growTo`).
+   */
   prepareMetadata(
     bytes: number,
     signal?: AbortSignal,
     includesProgress = false,
     holdings?: () => WaitingHoldings,
+    statementWaits = false,
   ): MaybePromise<void> {
     const before = this.#metadataHeadroom;
     // The complete simultaneous workspace, before any of its allocations or waits.
@@ -757,6 +894,7 @@ export class WriteCredits {
       undefined,
       false,
       holdings,
+      statementWaits,
     );
   }
 
@@ -769,16 +907,19 @@ export class WriteCredits {
     return this.metadata.held >= this.metadata.allocated + this.#metadataHeadroom;
   }
 
-  reclaimMetadata(): number {
-    const released = releaseIdle(
-      this.metadata,
-      Math.max(
-        this.metadata.allocated + this.#metadataHeadroom,
-        this.#workingMinimum().metadata ?? 0,
-        this.#commitMetadataFunding,
-        this.#mergeMetadataFunding,
-      ),
+  /** The metadata credit a reclaim leaves, which therefore stays while a statement waits. */
+  #metadataFloor(): number {
+    return Math.max(
+      this.metadata.allocated + this.#metadataHeadroom,
+      // A refused attempt's, until it settles (`MetadataBudget.fundedBytes`).
+      this.#workingMinimum().metadata ?? 0,
+      this.#commitMetadataFunding,
+      this.#mergeMetadataFunding,
     );
+  }
+
+  reclaimMetadata(): number {
+    const released = releaseIdle(this.metadata, this.#metadataFloor());
     if (released) this.#changed?.();
     return released;
   }
@@ -799,14 +940,47 @@ export class WriteCredits {
   }
 
   /** Fund a next step after its provisional state has unwound. Only actual live
-   * bytes and the complete minimum of an already-running step survive the wait. */
+   * bytes and the complete minimum of an already-running step survive the wait.
+   * `statementWaits`: an executing statement awaits this growth (`#growTo`). `attempt`: the
+   * refused metadata attempt it funds, which a commit may go before (`#parkWaiting`). */
   growTo(
     grant: Grant,
     wanted: number,
     signal?: AbortSignal,
     includesProgress = false,
+    statementWaits = false,
+    holdings?: () => WaitingHoldings,
+    attempt?: MetadataFunding,
   ): Promise<void> {
-    return this.#growTo(grant, wanted, signal, 0, includesProgress);
+    return this.#growTo(
+      grant,
+      wanted,
+      signal,
+      0,
+      includesProgress,
+      undefined,
+      false,
+      holdings,
+      statementWaits,
+      attempt,
+    );
+  }
+
+  /**
+   * Takes the metadata grant towards `wanted` for an attempt that keeps finding it needs more
+   * (`MetadataBudget.retry`): from the owner's own unused forecasts, then from memory that is
+   * free. As much as there is, at once: it never waits, evicts or refuses. Past a queued request it
+   * takes no free memory; growth that waits there itself asks for both together (`#growTo`).
+   */
+  growAhead(wanted: number, attempt: MetadataFunding): void {
+    const { desired } = this.#desired(this.metadata, wanted, 0, false);
+    for (let pass = 0; pass < 2 && this.metadata.held < wanted; pass++)
+      this.#moveIdle(desired, pass, null);
+    const free = this.governor.capBytes - this.governor.reserveBytes - this.governor.usedBytes;
+    const more = Math.min(wanted - this.metadata.held, free);
+    if (more > 0) this.metadata.tryGrow(more);
+    attempt.bytes = Math.max(attempt.bytes, Math.min(wanted, this.metadata.held));
+    this.#rememberFundedMetadata(this.metadata, attempt.bytes, 0, undefined, attempt);
   }
 
   async #growTo(
@@ -818,6 +992,14 @@ export class WriteCredits {
     funding?: "commit" | "merge",
     nativeMinimum = false,
     holdings?: () => WaitingHoldings,
+    /**
+     * An executing statement awaits this growth (a commit's preparation always does): the
+     * governor refuses it at once, transient, rather than leaving it waiting for an outside event
+     * (`NativeGrantGroupOptions.statementWaits`). Only the owner's own background work (a flush,
+     * a merge, recovery) leaves it unset.
+     */
+    statementWaits = false,
+    attempt?: MetadataFunding,
   ): Promise<void> {
     const accounts = [this.rows, this.metadata, this.commits, this.merge];
     const target = accounts.indexOf(grant);
@@ -831,7 +1013,7 @@ export class WriteCredits {
       const wanted = typeof wantedInput === "function" ? wantedInput() : wantedInput;
       const metadata = typeof metadataInput === "function" ? metadataInput() : metadataInput;
       if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
-        this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+        this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
         return;
       }
       // Progress: the credit the owner's accounts hold minus live demand (each served wait raises
@@ -847,7 +1029,7 @@ export class WriteCredits {
       for (let pass = 0; pass < 2; pass++) {
         this.#moveIdle(desired, pass, null);
         if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
-          this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+          this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
           return;
         }
         if (
@@ -859,7 +1041,7 @@ export class WriteCredits {
           grant.tryGrow(Math.max(0, wanted - grant.held))
         ) {
           this.#changed?.(true);
-          this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+          this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
           return;
         }
       }
@@ -876,13 +1058,17 @@ export class WriteCredits {
       // deficit: retained inputs, protected floors and the active merge are not free for
       // this step. Above capacity the wait could never be served; refuse it (53200).
       // Loan-backed bytes come from the shared reserve, as in the governor's own room check.
+      // A merge a statement's growth waits beside is another matter: it runs without the statement
+      // and returns its window, and one that cannot run is told by the wait's watch.
+      const awaited = statementWaits || funding === "commit" || holdings !== undefined;
+      const beside = awaited && this.workRunning;
       const complete =
         desired.reduce((sum, bytes) => sum + bytes, 0) +
-        (this.#mergeActive?.held ?? 0) +
+        (beside ? 0 : (this.#mergeActive?.held ?? 0)) +
         this.#ownerHoldings();
       const loaned =
         accounts.reduce((sum, account) => sum + account.loaned, 0) +
-        (this.#mergeActive?.loaned ?? 0);
+        (beside ? 0 : (this.#mergeActive?.loaned ?? 0));
       const ordinary = this.governor.capBytes - this.governor.reserveBytes;
       WriteCredits.observeComplete?.(
         includesProgress
@@ -893,14 +1079,43 @@ export class WriteCredits {
               capacity: Math.min(ordinary, this.governor.capBytes - loaned),
             },
       );
-      if (complete > this.governor.capBytes)
-        throw new MemoryAdmissionError(
-          `complete grow ${grant.label}`,
-          complete,
-          this.governor.capBytes,
-        );
-      if (!includesProgress && complete - loaned > ordinary)
+      const above =
+        complete > this.governor.capBytes || (!includesProgress && complete - loaned > ordinary);
+      // An open transaction's end frees what it keeps (its rows, a step's hold, its undo records):
+      // the owner's background work waits for that, and a statement that waits for the work is
+      // refused (`MemoryGovernor.watchQuiet`, `ownerWorkBlocked`). Refused here instead, the work
+      // failed the write path, and with it every later statement.
+      const besideTransaction = above && !awaited && this.holderChain.transactionOpen;
+      // A commit goes before a flush or merge that waits for memory (`#parkWaiting`): counted
+      // together, a COMMIT each of them left room for was refused as too large for good.
+      if (above && funding === "commit" && this.#parkWaiting()) continue;
+      if (above && !besideTransaction) {
+        // A statement's step that fits without what a waiting flush is to get is no batch too
+        // large: run again once that flush has had its turn, it fits.
+        const sum = (bytes: readonly number[]) => bytes.reduce((a, b) => a + b, 0);
+        if (awaited) {
+          const beyond =
+            sum(desired) -
+            sum(
+              this.#beforeWaiting(() => this.#desired(grant, wanted, metadata, nativeMinimum))
+                .desired,
+            );
+          if (complete - beyond <= this.governor.capBytes && complete - beyond - loaned <= ordinary)
+            throw new MemoryAdmissionError(
+              `complete grow ${grant.label}`,
+              complete,
+              this.governor.capBytes,
+              BEHIND_OWN_WORK,
+            );
+        }
+        if (complete > this.governor.capBytes)
+          throw new MemoryAdmissionError(
+            `complete grow ${grant.label}`,
+            complete,
+            this.governor.capBytes,
+          );
         throw new MemoryAdmissionError(`complete grow ${grant.label}`, complete - loaned, ordinary);
+      }
       // Dormant row, WAL, metadata and merge forecasts are all revocable. Admit
       // the next phase together instead of waiting for a deficit while holding
       // another owner's progress hostage. A live step's prepaid buffers stay owned.
@@ -909,6 +1124,14 @@ export class WriteCredits {
         if (account) releaseIdle(account, floors[i] ?? 0);
       }
       this.#trimMetadataHeadroom();
+      // What the attempt can use ahead goes along, as much as is free when the growth is asked for: the
+      // growth is served before the reads that wait for this work, and small steps keep them waiting.
+      const deficit = desired.reduce(
+        (sum, bytes, i) => sum + Math.max(0, bytes - (accounts[i]?.held ?? 0)),
+        0,
+      );
+      const ahead = Math.min(attempt?.ahead ?? 0, ordinary - this.governor.usedBytes - deficit);
+      if (ahead > 0) desired[target] = (desired[target] ?? 0) + ahead;
       const parts = accounts.map((account, i) => ({
         label: `write growth ${account.label}`,
         minimumBytes: Math.max(0, (desired[i] ?? 0) - account.held),
@@ -919,7 +1142,7 @@ export class WriteCredits {
       // instead: the governor bounds it by them, and it is not growth queued ahead of it.
       const queued =
         holdings === undefined ? parts.reduce((sum, part) => sum + part.minimumBytes, 0) : 0;
-      const item = { ask: queued, progress: includesProgress };
+      const item = { ask: queued, progress: includesProgress, statement: awaited };
       // Withdrawn once the owner's own idle credit funds it (`#ownCreditFreed`): credit freed on
       // its commit or merge account while it waits stayed idle there, and it waited beside it
       // for memory only another holder's release gave (OWN_CREDIT_HOLD_AND_WAIT). It leaves the
@@ -935,18 +1158,22 @@ export class WriteCredits {
         ask: parts.reduce((sum, part) => sum + part.minimumBytes, 0),
         includesProgress,
         withdraw: ownedController(),
+        besideTransaction,
+        funding: awaited ? undefined : attempt,
+        since: performance.now(),
         left: false,
       };
       const leave = () => {
         this.#queuedWork.delete(item);
         own.left = true;
+        // Served: kept for the attempt before the governor's drain runs a reclaim.
+        if (attempt !== undefined) attempt.parked = false;
         if (this.#ownWaits.delete(own) && this.#ownWaits.size === 0) this.#watchFrees(false);
       };
       let credits: readonly Grant[];
       let linked: ReturnType<typeof linkSignals> | null = null;
       // Listed inside the `try` whose `finally` unlists it: a throw before the wait (a listener,
-      // the signals' join) leaves nothing listed and the grants' own `free` installed (#131 gate
-      // P3-3).
+      // the signals' join) leaves nothing listed and the grants' own `free` installed.
       try {
         if (this.#ownWaits.size === 0) this.#watchFrees(true);
         this.#ownWaits.add(own);
@@ -965,6 +1192,11 @@ export class WriteCredits {
           // The writer holds its floors (and, inside a native step, the root its retained base)
           // through this wait and cannot release them: holder growth (GOVERNOR-WAIT-POLICY).
           holdsCredit: this.holderChain,
+          // Growth a statement waits for (a commit's preparation, a statement's metadata, rows
+          // or catalog step): refused, transient, rather than left waiting for a cursor's caller
+          // or a live query's close (a statement's metadata minimum otherwise waits 29-45 s, or
+          // forever under a liveness lock, beside parked cursors).
+          ...(funding === "commit" || statementWaits ? { statementWaits: true as const } : {}),
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),
           // Joined only for the wait: most growth is served at once, and a statement's signal is
@@ -983,14 +1215,20 @@ export class WriteCredits {
           ...(holdings === undefined
             ? {
                 ...(this.#owner === null ? {} : { owner: this.#owner() }),
-                // While other work of the owner runs, what it holds is finite (`bindRunningWork`).
-                returns: () =>
-                  this.workRunning
+                returns: () => [
+                  // While other work of the owner runs, what it holds is finite
+                  // (`bindRunningWork`).
+                  ...(this.workRunning
                     ? []
                     : accounts.map((account, i) => ({
                         grant: account,
                         bytes: Math.max(0, account.held - (floors[i] ?? 0)),
-                      })),
+                      }))),
+                  // The statement that waits for this growth keeps its own grants until then.
+                  ...(awaited
+                    ? this.#statementGrants().map((kept) => ({ grant: kept, bytes: 0 }))
+                    : []),
+                ],
               }
             : {}),
           onLeave: leave,
@@ -1014,10 +1252,44 @@ export class WriteCredits {
           if (!this.governor.transferCredit(credit, account, Math.min(credit.held, missing)))
             throw new Error("Admitted write credit was not transferred");
         }
-        this.#rememberFundedMetadata(grant, wanted, metadata, funding);
+        // Kept for the attempt before the credits close and a reclaim may run.
+        if (attempt !== undefined && ahead > 0)
+          attempt.bytes = Math.max(attempt.bytes, Math.min(wanted + ahead, grant.held));
+        this.#rememberFundedMetadata(grant, wanted, metadata, funding, attempt);
       } finally {
         for (const credit of credits) credit.close();
       }
+    }
+  }
+
+  /**
+   * Parks the metadata attempts of the owner's own work whose growth waits: refused, they have
+   * unwound and use none of the credit kept for them, and they ask again for what a commit takes.
+   * Returns false when none was left. Never one that waits for the transaction to end
+   * (`besideTransaction`): the rows a COMMIT keeps stay in memory until a flush writes them, so
+   * after it that work may never fit, and its refusal ends the write path. That COMMIT is refused
+   * instead, which only rolls it back.
+   */
+  #parkWaiting(): boolean {
+    let parked = false;
+    for (const { funding, besideTransaction, left } of this.#ownWaits)
+      if (!left && !besideTransaction && funding !== undefined && !funding.parked)
+        parked = funding.parked = true;
+    return parked;
+  }
+
+  /** What `read` finds with every waiting attempt of the owner's own work parked. */
+  #beforeWaiting<T>(read: () => T): T {
+    const parked: MetadataFunding[] = [];
+    for (const { funding, left } of this.#ownWaits)
+      if (!left && funding !== undefined && !funding.parked) {
+        funding.parked = true;
+        parked.push(funding);
+      }
+    try {
+      return read();
+    } finally {
+      for (const funding of parked) funding.parked = false;
     }
   }
 
@@ -1033,7 +1305,8 @@ export class WriteCredits {
     const target = accounts.indexOf(grant);
     const working = this.#workingMinimum();
     const floors = [
-      Math.max(this.#rowsKept, working.rows ?? 0),
+      // A waiting step keeps the rows it holds; what it still lacks is its own request's.
+      Math.max(this.#rowFloor, Math.min(this.#rowWait, this.rows.held), working.rows ?? 0),
       Math.max(working.metadata ?? 0, this.#commitMetadataFunding, this.#mergeMetadataFunding),
       this.#commitFloor(),
       Math.max(this.#mergeFloor, working.merge ?? 0),
@@ -1102,6 +1375,13 @@ export class WriteCredits {
   /** The owner's own growth waiting in the governor (`#growTo`), until it leaves the queue. Credit
    * of its own going idle then checks it (`#ownCreditFreed`). */
   readonly #ownWaits = new Set<OwnWait>();
+  /** How long the owner's growth that has waited longest has waited; 0 when none waits. Not
+   * counted: growth that only a transaction's end lets go on, whatever else gives memory back. */
+  get waitedMs(): number {
+    for (const { since, besideTransaction } of this.#ownWaits)
+      if (!besideTransaction) return performance.now() - since;
+    return 0;
+  }
   #ownRecheck = false;
   /** The commit and merge accounts' `free`, and its watched form (`#watchFrees`). */
   readonly #frees: Array<{ account: Grant; free: Grant["free"]; watched: Grant["free"] }> = [];
@@ -1138,7 +1418,9 @@ export class WriteCredits {
         const shrunk =
           (wait.liveMetadata !== undefined && wait.liveMetadata() < wait.metadata) ||
           (wait.liveWanted !== undefined && wait.liveWanted() < wait.wanted);
-        if (shrunk || this.#fundable(wait))
+        if (wait.besideTransaction && !this.holderChain.transactionOpen)
+          wait.withdraw.abort(new Error("The transaction this growth waited beside ended"));
+        else if (shrunk || this.#fundable(wait))
           wait.withdraw.abort(new Error("The owner's own idle credit funds this growth"));
         else this.#surrender(wait);
       }
@@ -1223,7 +1505,9 @@ export class WriteCredits {
     wanted: number,
     metadata: number,
     funding?: "commit" | "merge",
+    attempt?: MetadataFunding,
   ): void {
+    if (attempt !== undefined) attempt.parked = false;
     const nextMetadata = Math.max(grant === this.metadata ? wanted : 0, metadata);
     const before = this.#metadataHeadroom;
     if (nextMetadata > 0)
@@ -1262,6 +1546,7 @@ export class WriteCredits {
     signal: AbortSignal | undefined,
     complete: boolean,
     headroom = this.#metadataHeadroom,
+    statementWaits = false,
   ): MaybePromise<void> {
     const wanted = Math.max(0, bytes - (this.#mergeActive?.held ?? 0));
     const metadata = this.metadata.allocated + headroom;
@@ -1274,10 +1559,18 @@ export class WriteCredits {
           () => this.metadata.allocated + headroom,
           complete,
           complete ? "merge" : undefined,
+          false,
+          undefined,
+          statementWaits,
         );
   }
 
-  async acquireMerge(label: string, bytes: number): Promise<Grant> {
+  async acquireMerge(
+    label: string,
+    bytes: number,
+    signal?: AbortSignal,
+    statementWaits = false,
+  ): Promise<Grant> {
     if (this.#mergeActive || this.#mergeFloor !== 0)
       throw new Error("Merge credit is already in use");
     const headroom = this.#metadataHeadroom;
@@ -1288,9 +1581,10 @@ export class WriteCredits {
         guard.round(this.merge.held + this.metadata.held);
         // mergeRuns consumes a ByteBudget: its entire I/O/encoder workspace is
         // prepaid here and never borrows the shared legacy reserve (rules2/3/5).
-        const ready = this.#prepareMerge(bytes, undefined, true, headroom);
+        const ready = this.#prepareMerge(bytes, signal, true, headroom, statementWaits);
         if (ready instanceof Promise) await ready;
         this.#check();
+        signal?.throwIfAborted();
         // A foreign admission can reclaim idle forecasts while preparation awaits.
         // Pin only funded credit, synchronously with its last check.
         if (this.merge.held >= bytes && this.metadata.held >= this.metadata.allocated + headroom)

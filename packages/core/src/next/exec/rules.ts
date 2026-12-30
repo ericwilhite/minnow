@@ -1,5 +1,5 @@
 /**
- * The executor's row rules for the write path (ruling R1): CHECK constraints and stored generated
+ * The executor's row rules for the write path: CHECK constraints and stored generated
  * columns, compiled into kernels that satisfy access/modify.ts `TableRules`. The write path calls
  * them for every row a statement writes, including rows its foreign-key actions (cascades,
  * SET NULL, rekey follow) write in other tables.

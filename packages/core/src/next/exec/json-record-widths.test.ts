@@ -128,3 +128,48 @@ it.each(seedsFor("next-json-record-widths", [0xb73a, 0xb73b]))(
   },
   120000,
 );
+
+it("preserves aliased deliveryBytes through write and copyTo", async () => {
+  const governor = new Governor(16 << 20),
+    spill = new MemorySpillService();
+  const grant = await governor.admit({
+    label: "aliased delivery bounds",
+    minimumBytes: 2 << 20,
+    spillable: true,
+  });
+  const pool = new Pool(new Charge(grant), 2 << 20),
+    pages = new PageWriter(pool, 16384);
+  const files = new SpillFiles(spill, 1, {
+    allocate: () => false,
+    free: () => {
+      throw new Error("No write cache");
+    },
+  });
+  const controller = new AbortController();
+  const io = new SpillIo(pool, files, pages, { grant, queryId: 1, signal: controller.signal }, () =>
+    controller.signal.throwIfAborted(),
+  );
+  const types = [{ kind: "text" as const }];
+  const source = new JsonRecords(io, spill, types, [2], true),
+    target = new JsonRecords(io, spill, types, [2], true);
+  try {
+    const wide = "a".repeat(200_000);
+    await source.write([vector(wide)], 0);
+    await source.seal();
+    expect(source.deliveryBytes).toBeGreaterThanOrEqual(2 * wide.length);
+    await source.copyTo(target, io);
+    await source.close();
+    await target.write([vector("b")], 0);
+    await target.seal();
+    expect(target.deliveryBytes).toBeGreaterThanOrEqual(2 * wide.length);
+  } finally {
+    await Promise.allSettled([source.close(), target.close()]);
+    await files.closeAll();
+    pages.close();
+    pool.settle();
+    pool.close();
+    grant.close();
+    expect(governor.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+  }
+});

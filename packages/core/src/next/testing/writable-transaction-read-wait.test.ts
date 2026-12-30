@@ -104,8 +104,7 @@ async function history(
   }
 }
 
-// P1's history. With a read by key sized to the row it fetches (#52) it is served; on main it was
-// sized 27.46 MB and refused. Either way it must not wait.
+// A read by key inside BEGIN must be served or refused typed, never wait for the writer's own rows.
 it("serves or refuses typed a read inside BEGIN rather than wait for the writer's own rows", async () => {
   await history(32, 2_500_000, "SELECT v FROM t WHERE id = 1", false);
 }, 60_000);

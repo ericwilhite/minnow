@@ -1,15 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { commerceEntities } from "../apps/site/bench/benchmark.ts";
 import {
   ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
   sqlFor,
-  STAR_TABLES,
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
 import { DATASET_COUNTS } from "./browser-perf/dataset-counts.ts";
+import { datasetEntities } from "./browser-perf/entities.ts";
 import { canonicalValue } from "./browser-perf/page/canonical.ts";
 import { dimensionTables, wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
 import {
@@ -24,11 +23,7 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
-import {
-  compareLegacyResults,
-  referenceValueCheck,
-  sqliteMeasuredValue,
-} from "./lib/browser-perf-comparison.mts";
+import { referenceValueCheck, sqliteMeasuredValue } from "./lib/browser-perf-comparison.mts";
 import { floatBound, floatCompanion } from "./lib/browser-perf-float.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import { checkReferenceSample } from "./lib/browser-perf-reference-check.mts";
@@ -378,18 +373,10 @@ describe("browser lane result checks", () => {
     ["--update", "--measure-margin"],
     ["--measure-margin", "--provisional"],
     ["--measure-margin", "--final"],
+    ["--limits", "--update"],
+    ["--limits", "--measure-margin"],
   ])("rejects contradictory CLI flags %j %j", (...args) => {
     expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(/cannot/);
-  });
-
-  it("keeps #100's legacy digest verdict and approximate fallback without a SQL type check", () => {
-    const ref = { hash: "old-ref", dump: [[123, 2679.6300000000265]] };
-    const candidate = { hash: "old-candidate", dump: [[123, 2679.630000000013]] };
-    expect(compareLegacyResults(ref, ref, false)).toBe("match");
-    expect(compareLegacyResults(ref, candidate, false)).toBe("tolerance");
-    expect(compareLegacyResults(ref, { ...candidate, dump: [[124, 2679.63]] }, false)).toBe(
-      "mismatch",
-    );
   });
 
   it("canonicalizes each engine's representation of the same value", () => {
@@ -403,7 +390,7 @@ describe("browser lane result checks", () => {
   });
 });
 
-describe("next/ results in the lane's canonical form", () => {
+describe("Minnow results in the lane's canonical form", () => {
   it("reads zone-less TIMESTAMP text as UTC whatever the host's zone", () => {
     const zone = process.env.TZ;
     process.env.TZ = "America/New_York";
@@ -452,9 +439,7 @@ describe("browser lane datasets", () => {
               ...Object.fromEntries(dimensionTables().map(({ name, rows }) => [name, rows.length])),
             }
           : Object.fromEntries(
-              commerceEntities
-                .filter(({ name }) => STAR_TABLES.includes(name))
-                .map(({ name, rows }) => [name, rows(dataset.scale)]),
+              datasetEntities(dataset.kind).map(({ name, rows }) => [name, rows(dataset.scale)]),
             );
       expect(DATASET_COUNTS[dataset.id], dataset.id).toEqual(population);
     }
@@ -473,7 +458,7 @@ describe("browser lane datasets", () => {
     expect(fk && Number(wideValue(fk, 7, 100))).toBeLessThanOrEqual(100);
   });
 
-  it("puts the spill shapes only on 1M-row tables, under both caps", () => {
+  it("puts the wide spill shapes only on 1M-row tables, under both caps", () => {
     const w1m = analyticsCells(analyticsDataset("W1M")).map((c) => c.id);
     expect(w1m).toContain("W1M/spill_group_1m@64MiB");
     expect(w1m).toContain("W1M/spill_sort_wide_text@256MiB");
@@ -482,6 +467,16 @@ describe("browser lane datasets", () => {
       false,
     );
     expect(new Set(w1m).size).toBe(w1m.length);
+    // The long texts are enough to spill on their own, under one smaller cap.
+    expect(
+      analyticsCells(analyticsDataset("T5K")).flatMap(({ id, budget }) => budget && id),
+    ).toEqual(
+      expect.arrayContaining([
+        "T5K/spill_text_group@22MiB",
+        "T5K/spill_text_distinct@22MiB",
+        "T5K/spill_text_sort@22MiB",
+      ]),
+    );
   });
 
   it("substitutes row-relative offsets", () => {
@@ -597,6 +592,12 @@ describe("browser lane baseline", () => {
     const parsed = parseBrowserPerfBaseline({
       schemaVersion: 2,
       targets: { "W1M/q": { gate: "B", ratio: 1 } },
+      limits: {
+        "next-opfs": {
+          recorded: "x",
+          cells: { "W50K/q": { workload, coldMs: 10, warmMs: 5 }, "W50K/r": { pending: "why" } },
+        },
+      },
       profiles: {
         other: {
           provisional: false,
@@ -614,6 +615,8 @@ describe("browser lane baseline", () => {
       { provisional: true, recorded: "y" },
     );
     expect(next.targets).toEqual(parsed.targets);
+    expect(next.limits).toEqual(parsed.limits);
+    expect(next.limits["next-opfs"]?.cells["W50K/q"]).toEqual({ workload, coldMs: 10, warmMs: 5 });
     expect(next.profiles.other).toEqual(parsed.profiles.other);
     expect(next.profiles.mine?.cells["W1M/q"]?.status).toBe("fails");
     expect(() =>
@@ -672,9 +675,10 @@ describe("lane options", () => {
     ]);
   });
 
-  it("defaults rebuild variants to analytics, supports point/all, and keeps legacy's default", () => {
-    expect(laneOptions([]).minnowVariant).toBe("legacy");
-    expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(true);
+  it("defaults to next-opfs analytics, supports point/all, and rejects unsupported flags", () => {
+    expect(laneOptions([]).minnowVariant).toBe("next-opfs");
+    expect(laneOptions([]).suite).toBe("analytics");
+    expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(false);
     for (const variant of ["next-opfs", "next-idb"]) {
       const options = laneOptions([`--minnow=${variant}`]);
       expect(options.suite).toBe("analytics");
@@ -695,14 +699,10 @@ describe("lane options", () => {
       expect(all.selected.some((cell) => cell.startsWith("point/"))).toBe(true);
       expect(all.selected.some((cell) => !cell.startsWith("point/"))).toBe(true);
     }
+    expect(() => laneOptions(["--minnow=legacy"])).toThrow("--minnow must be one of");
     expect(() => laneOptions(["--minnow=next"])).toThrow("--minnow must be one of");
-    expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow(
-      "only with --minnow=legacy",
-    );
-    expect(laneOptions(["--minnow=legacy", "--with-sqlite"]).flag("with-sqlite")).toBe(true);
-    expect(() => laneOptions(["--minnow=legacy", "--with-competitors"])).toThrow(
-      "only with --minnow=next-opfs or next-idb",
-    );
+    expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow("Unknown argument");
+    expect(laneOptions(["--limits"]).minnowVariant).toBe("next-opfs");
     expect(laneOptions(["--minnow=next-opfs", "--with-competitors"]).flag("with-competitors")).toBe(
       true,
     );

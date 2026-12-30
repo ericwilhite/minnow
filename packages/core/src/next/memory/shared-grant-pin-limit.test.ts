@@ -1,5 +1,5 @@
 /**
- * A declared limit (lead ruling 2026-11-30, #71 r9 review P2): a waiting statement that keeps an
+ * A declared limit: a waiting statement that keeps an
  * owner's whole account and an identity pin whose bytes lie inside that account counts the pin
  * again, beside the account. FIFO could serve it, so it is refused early (53200), typed; it is
  * never admitted past the cap.
@@ -7,7 +7,7 @@
  * Why it stays: an owner reports a pin space and its accounts, not which account holds which pinned
  * bytes, and the engine's pins are not all inside the writer's accounts (a reader hold can keep a
  * grant of its own: write/statement-view-pins.test.ts), so capping a pin at an account could count
- * too little. Per-account pin reports by owners belong to R* PR 4 (read funding). This test pins
+ * too little. Per-account pin reports by owners are not used here. This test pins
  * the refusal and its type: a change that serves the reader (the limit lifted) or refuses it
  * untyped fails here.
  */

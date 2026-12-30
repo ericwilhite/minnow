@@ -1,5 +1,6 @@
 /**
- * ON CONFLICT DO UPDATE reads each conflicting row with one reusable point fetcher per statement
+ * ON CONFLICT DO UPDATE that goes row by row (here for its RETURNING) reads each conflicting row
+ * with one reusable point fetcher per statement
  * (exec/point-fetch.ts), whose reader memo (access/reader-memo.ts) keeps the published group root
  * and column readers of the memtable it last read.
  *
@@ -97,7 +98,7 @@ async function sumOfV(core: StorageCore): Promise<number> {
 }
 
 const upsert = (rows: number, set = "s.v + 1") =>
-  `INSERT INTO s SELECT g, 0 FROM generate_series(1, ${String(rows)}) g ON CONFLICT (id) DO UPDATE SET v = ${set}`;
+  `INSERT INTO s SELECT g, 0 FROM generate_series(1, ${String(rows)}) g ON CONFLICT (id) DO UPDATE SET v = ${set} RETURNING id`;
 
 it("does the same work per conflicting row at N and 2N rows", async () => {
   const measured = [];

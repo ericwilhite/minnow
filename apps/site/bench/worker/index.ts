@@ -3,9 +3,6 @@
  * Benchmark worker entry point: parses requests, dispatches to the dataset, query, and
  * suite modules, and reports failures. All engine work — including SQLite Wasm and
  * PGlite — runs inside this worker; SQLite's OPFS persistence requires it.
- *
- * The Minnow-only storage and transaction checks that used to live here are library tests, not
- * an engine comparison, and now run as browser tests under packages/core.
  */
 import { failure, parseRequest, success } from "../protocol";
 import { datasetCreate, datasetDelete, datasetList, validateCreatePayload } from "./datasets";

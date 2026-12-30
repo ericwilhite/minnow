@@ -9,7 +9,7 @@ import { directChunkReads } from "../exec/scan.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import type { Batch } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
-import { StorageCore } from "./storage-core.js";
+import { spooledCore, StorageCore } from "./storage-core.js";
 
 const normal = (value: unknown): unknown => {
   if (typeof value === "bigint") return Number(value);
@@ -327,7 +327,7 @@ describe("Target 1: json-parameter-document parity and memory sizing", () => {
 describe("Target 2: union-all-phase-arm continuation, nesting, wrappers and pressure", () => {
   it("never replays completed arms across producer-phase cuts and matches PostgreSQL across all wrappers", async () => {
     const pg = new PGlite();
-    const core = await new StorageCore(32).open();
+    const core = await spooledCore(32).open();
     await pg.waitReady;
     const both = async (sql: string) => {
       await pg.query(sql);
@@ -531,7 +531,7 @@ describe("Target 2: union-all-phase-arm continuation, nesting, wrappers and pres
 
   it("handles tight memory caps with spilling and HybridAggregate eviction in arm 2 without replaying arm 1", async () => {
     const pg = new PGlite();
-    const core = await new StorageCore(64).open();
+    const core = await spooledCore(64).open();
     const tight = new Governor(12 << 20);
     await pg.waitReady;
     const both = async (sql: string) => {
@@ -621,7 +621,7 @@ describe("Target 2: union-all-phase-arm continuation, nesting, wrappers and pres
   }, 120_000);
 
   it("cleans up grants and spill files when cancelled mid-arm during a phased UNION ALL", async () => {
-    const core = await new StorageCore(32).open();
+    const core = await spooledCore(32).open();
     try {
       await core.execute("CREATE TABLE big(id INT PRIMARY KEY, v TEXT)");
       const values = Array.from(
@@ -675,7 +675,7 @@ describe("Target 2: union-all-phase-arm continuation, nesting, wrappers and pres
 
   it("closes unconsumed resume phase files when a filter + LIMIT stops during UNION ALL replay", async () => {
     const pg = new PGlite();
-    const core = await new StorageCore(32).open();
+    const core = await spooledCore(32).open();
     try {
       for (const ddl of [
         "CREATE TABLE a(id INT PRIMARY KEY, k INT, v TEXT)",

@@ -1,5 +1,5 @@
 /**
- * Byte codecs of the manifest (ruling R15.3): the root, the paged group directory and the group
+ * Byte codecs of the manifest: the root, the paged group directory and the group
  * root. Shapes are format/manifest.ts: the current manifest version; other blob grammars version1.
  *
  * ## Common rules
@@ -30,7 +30,7 @@
  * with no groups has a zero-length `groups` reference. The index is still rewritten on every
  * flush, O(pages); a two-level index can bound it if tables reach thousands of pages.
  *
- * ## Canonical decoding (review B2-p2a #7)
+ * ## Canonical decoding
  * One value has one encoding, and decoders refuse every other: extent and type tables hold no
  * duplicate, every entry is used, and entries are first used in table order; integers and
  * bigints are minimal; ledger counts are in key order (`<` on UTF-16 code units). A blob over
@@ -49,6 +49,7 @@ import { LIST_PAGE_EXTENTS, type ExtentListPage } from "../storage/extent-list.j
 import { MAX_BLOB_BYTES } from "../storage/extents.js";
 import type { ByteBudget, ExtentWriter } from "../storage/extents.js";
 import type { ColumnStatistics, PhysicalType, StatValue } from "../types.js";
+import { DurableFormatError } from "../errors.js";
 import { ByteReader, ByteWriter, ManifestCorruptionError, valid } from "./bytes.js";
 import type { ClientLedgerEntry } from "./ledger.js";
 import {
@@ -64,6 +65,7 @@ import {
   type RunRef,
   type TableRoot,
   type TableStatistics,
+  MAX_GROUP_ROWS,
   type ColumnTotals,
 } from "./manifest.js";
 
@@ -72,8 +74,6 @@ export { ManifestCorruptionError };
 export const MAX_ROOT_BYTES = 1024 * 1024;
 /** Groups per directory page: a page of them stays far below 1 MiB (~40–120 B each). */
 export const GROUPS_PER_PAGE = 4096;
-/** The most rows one group holds (a locator position, vector/locator.ts). */
-const MAX_GROUP_ROWS = 65_536;
 
 const MAGIC = {
   root: DURABLE_FORMATS.manifest.magic,
@@ -98,6 +98,8 @@ export function parseCharge(length: number): number {
 /** The parse-budget refusal: the caller borrows a loan of `bytes` and retries. */
 export class ParseBudgetError extends Error {
   readonly code = "MINNOW_PARSE_BUDGET";
+  /** PostgreSQL's out_of_memory, for the caller that had no loan left to retry with. */
+  readonly sqlState = "53200";
   constructor(readonly bytes: number) {
     super(`Parsing manifest metadata needs ${String(bytes)} bytes the budget does not have`);
     this.name = "ParseBudgetError";
@@ -110,7 +112,7 @@ function charged<T>(
   parse: (reader: ByteReader) => T,
   cap: number = MAX_BLOB_BYTES,
 ): Parsed<T> {
-  // Over its cap, a blob is refused before anything is charged or parsed (review B2-p2a #5).
+  // Over its cap, a blob is refused before anything is charged or parsed.
   if (bytes.length > cap)
     throw new ManifestCorruptionError(
       `A manifest blob of ${String(bytes.length)} bytes passes its ${String(cap)}-byte cap`,
@@ -124,7 +126,10 @@ function charged<T>(
     return { value, charge };
   } catch (error) {
     budget.free(charge);
-    if (error instanceof ManifestCorruptionError) throw error;
+    // A newer build's format (DurableFormatError: an unknown encoding or catalog feature) is
+    // refused as itself, never reported as corruption.
+    if (error instanceof ManifestCorruptionError || error instanceof DurableFormatError)
+      throw error;
     // Anything else from a damaged blob (none is expected) is still corruption, never a crash.
     throw new ManifestCorruptionError(`Manifest blob does not decode: ${String(error)}`, {
       cause: error,
@@ -190,7 +195,7 @@ class RefWriter {
 }
 
 /**
- * Reads the extent table and references against it. Canonical (review B2-p2a #7): the table has
+ * Reads the extent table and references against it. Canonical: the table has
  * no duplicate extents, its entries are first referenced in table order (what `RefWriter`
  * writes), and every entry is referenced (`end`).
  */
@@ -415,6 +420,7 @@ export function encodeGroupRoot(root: GroupRoot): Uint8Array {
   const out = new RefWriter();
   const body = out.body;
   body.uint(root.rowCount);
+  body.uint(root.decodedBytes ?? 0);
   if (root.rowIds.kind === "dense") body.u8(0);
   else {
     body.u8(1);
@@ -454,6 +460,7 @@ function readGroupRoot(reader: ByteReader, capture?: RootView): GroupRoot {
   const refs = new RefReader(reader, MAGIC.group, "group root");
   const rowCount = reader.uint();
   valid(rowCount >= 1 && rowCount <= MAX_GROUP_ROWS, "Bad group row count");
+  const decodedBytes = reader.uint();
   const rowIdKind = reader.u8();
   valid(rowIdKind <= 1, "Bad row-id kind");
   const rowIds: GroupRoot["rowIds"] =
@@ -503,7 +510,12 @@ function readGroupRoot(reader: ByteReader, capture?: RootView): GroupRoot {
   }
   valid(nextType === types.length, "A type table entry is never used");
   refs.end();
-  return { rowCount, rowIds, columns };
+  return {
+    rowCount,
+    ...(decodedBytes > 0 ? { decodedBytes } : {}),
+    rowIds,
+    columns,
+  };
 }
 
 /** Optional probes must not increase a sizing pass's mandatory admission requirement. */
@@ -630,6 +642,7 @@ class RootView {
     }
     const root: GroupRoot = Object.freeze({
       rowCount: header.rowCount,
+      ...(header.decodedBytes === undefined ? {} : { decodedBytes: header.decodedBytes }),
       rowIds: Object.freeze(header.rowIds),
       get columns() {
         return (complete ??= materialize());
@@ -685,7 +698,10 @@ export function tryDecodeGroupRootView(
     return { value, charge };
   } catch (error) {
     budget.free(maximum);
-    if (error instanceof ManifestCorruptionError) throw error;
+    // A newer build's format (DurableFormatError: an unknown encoding or catalog feature) is
+    // refused as itself, never reported as corruption.
+    if (error instanceof ManifestCorruptionError || error instanceof DurableFormatError)
+      throw error;
     throw new ManifestCorruptionError(`Manifest blob does not decode: ${String(error)}`, {
       cause: error,
     });
@@ -1199,7 +1215,7 @@ function readClient(reader: ByteReader): ClientLedgerEntry {
     const sequence = reader.uint();
     const lsn = reader.uint();
     const countCount = reader.count(9);
-    // A null-prototype map: "__proto__" is a key like any other (review B2-p2a #4).
+    // A null-prototype map: "__proto__" is a key like any other.
     const counts = Object.create(null) as Record<string, number>;
     let previous: string | null = null;
     for (let c = 0; c < countCount; c++) {

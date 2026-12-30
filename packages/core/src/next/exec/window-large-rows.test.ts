@@ -1,5 +1,5 @@
 /** ROWS frames and running aggregates over one huge window partition under a 64 MiB grant: one of the three frame
- * classes of window-large.test-support.ts (ruling on review B7-p2d), in a file of its own so
+ * classes of window-large.test-support.ts, in a file of its own so
  * parallel runners can run them side by side. */
 import { describe, expect, it } from "vitest";
 import {

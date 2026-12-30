@@ -1,8 +1,8 @@
 /**
  * A live write refused for memory leaves every table as it was and writable (write/engine.ts: a
  * refused statement rolls back; write/ordered-entries.ts: an order whose new leaf is refused
- * stays valid). #70 round 10 review: a refused slab counted a leaf it never made, and the next
- * ordinary INSERT into that table failed with "A write-path invariant does not hold".
+ * stays valid). A refused slab must not count a leaf it never made, or the next
+ * ordinary INSERT into that table fails with "A write-path invariant does not hold".
  *
  * Generated: tables × unique or secondary indexes × rows per table × the refusal: none, a real
  * one (a value larger than the memory cap, after the rows), or the k-th ordered-entry allocation refused (the
@@ -71,9 +71,9 @@ const caseArb = fc.oneof(
       fc.record({ kind: fc.constant("slab" as const), at: fc.integer({ min: 1, max: 24 }) }),
     ),
   }),
-  // The cap's refusal over tables whose indexes were created after them (secondary) is left out:
-  // on main too, a later write then fails "A root must carry every table root it publishes"
-  // (filed with the lead, 2026-12-01). Over unique indexes declared with the table it holds.
+  // Refusal over tables whose secondary indexes were created after the table is left out
+  // (a later write can hit a missing table root during publication). Over unique indexes declared
+  // with the table it holds.
   fc.record({
     ...sized,
     unique: fc.constant(true),
@@ -143,8 +143,8 @@ for (const seed of seedsFor("next-write-live-refusal-retry", [0x70a, 0x70b]))
           });
           const model = tables.map(() => 0);
           // The first transaction: descending keys into every table, refused as the case says.
-          // Only slab allocations count, and the refused one must be a slab (#70 round 11 review,
-          // P3: a refused leaf list was credited as a refused leaf).
+          // Only slab allocations count, and the refused one must be a slab (a refused leaf list
+          // must not be credited as a refused leaf).
           const refusal = { calls: 0, slab: false };
           if (c.refusal.kind === "slab")
             KeyDelta.prototype.orderAllocate = function (this: KeyDelta, bytes: number) {

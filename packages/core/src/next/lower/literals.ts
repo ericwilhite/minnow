@@ -7,16 +7,8 @@
  */
 import type { ScalarExpr } from "../ir/ir.js";
 import { PlanningError } from "./errors.js";
-import {
-  INT16_MAX,
-  INT16_MIN,
-  INT32_MAX,
-  INT32_MIN,
-  INT64_MAX,
-  INT64_MIN,
-  numericInput,
-  type NumericValue,
-} from "../types.js";
+import { INT16_MAX, INT16_MIN, INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../types.js";
+import { numericInput, type NumericValue } from "../numeric.js";
 import type { PhysicalType } from "../types.js";
 import { allocateValidity } from "../vector/validity.js";
 import { allocateData, type FlatVector, type Int64Values } from "../vector/vector.js";

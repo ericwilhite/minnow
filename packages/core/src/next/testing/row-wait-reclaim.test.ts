@@ -14,7 +14,7 @@
  *
  * Law (GOVERNOR-WAIT-POLICY, next/memory/README.md): every request is served, or refused with
  * 53200 before its effect; none waits forever. PostgreSQL statement atomicity for a refusal,
- * read back through SQL (since #52, a read by key is sized to the row it fetches) and through
+ * read back through SQL (a read by key is sized to the row it fetches) and through
  * the write path's own view.
  *
  * The spin keeps timers from running, so a timeout cannot see it: the test counts the step's
@@ -33,7 +33,11 @@ import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
 import type { NativeGrantGroupOptions } from "../memory/governor.js";
-import { createReach, ROW_WAIT_RECLAIM_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  READ_AFTER_REFUSAL_REACH,
+  ROW_WAIT_RECLAIM_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { rowsOf } from "../write/test-support.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -118,7 +122,7 @@ async function history(
     if (lastWritten) v1 = "b".repeat(second);
     expect(admissions, `${context}: the waits make progress`).toBeLessThanOrEqual(SPIN);
     // Statement atomicity: what was written is there, and nothing of a refused statement.
-    // Through SQL (#52 sizes a read by key to the row it fetches, so it is served at these
+    // Through SQL (a read by key is sized to the row it fetches, so it is served at these
     // caps), and through the write path's own view, which needs no admission at all.
     const read = await core.execute("SELECT v FROM t WHERE id = 1").then(
       (result) => result,
@@ -219,10 +223,12 @@ for (const seed of seedsFor("next-row-wait-reclaim", [0x6201, 0x6202]))
     reach.assertReached();
   }, 600_000);
 
-// KNOT_OWN_GRANT_STALL (formerly KNOT_CACHE_HOLDINGS): the knot check discounts the statement's
-// own spillable result grant after its reclaim has already answered. Once the knot fix lands,
-// expect this history to write or refuse typed instead of checking the stall watchdog.
-it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
+// Formerly KNOT_OWN_GRANT_STALL: after `#serve` completes a reclaim pass (`reclaimTried`),
+// `#members` sets `unasked: false` so the knot check counts the statement's own spillable grant
+// and refuses deterministically with 53200 (`MemoryAdmissionError`) instead of stalling.
+// Values of 3,000,000 bytes met it too until the writer staged its rows while there was still room
+// (`WritePathImpl.#stageBeforeRoomEnds`); those fit now (next test).
+it("refuses the spillable-grant metadata knot at 28 MiB with MemoryAdmissionError instead of stalling", async () => {
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore();
   Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
@@ -231,11 +237,11 @@ it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
     await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
     await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
     await expect(
-      core.execute("UPDATE t SET v = $1", ["x".repeat(3_000_000)]),
+      core.execute("UPDATE t SET v = $1", ["x".repeat(3_500_000)]),
     ).rejects.toMatchObject({
-      name: "GovernorStallError",
-      code: "MINNOW_GOVERNOR_STALL",
-      waiter: { label: "complete grow write path metadata" },
+      name: "MemoryAdmissionError",
+      code: "MINNOW_MEMORY_ADMISSION",
+      sqlState: "53200",
     });
     const rows = await core.execute("SELECT id, v FROM t ORDER BY id");
     if (!("batches" in rows)) throw new Error("Expected SELECT rows");
@@ -245,6 +251,81 @@ it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
       { id: 3, v: "c" },
       { id: 4, v: "d" },
     ]);
+  } finally {
+    await core.close();
+  }
+}, 60_000);
+
+// Statement atomicity: the wide rows that a refused UPDATE staged are not there for a later read,
+// and so they take none of its memory. A read of the four short rows runs at the same cap.
+it.each(seedsFor("next-read-after-refusal", [0x6203, 0x6204]))(
+  "reads the old rows at the cap that refused an UPDATE of them (seed %i)",
+  async (seed) => {
+    const reach = createReach("read after a refusal", READ_AFTER_REFUSAL_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<readonly [cap: number, least: number, most: number]>(
+          [24, 2.5, 5],
+          [28, 3.4, 4],
+          [32, 4.6, 5.2],
+          [40, 4.9, 5.5],
+        ),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        async ([cap, least, most], at) => {
+          reach.beginHistory();
+          const core = new StorageCore();
+          Object.defineProperty(core.harness, "governor", { value: new Governor(cap * MiB) });
+          await core.open();
+          try {
+            await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+            await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
+            const bytes = Math.round((least + (most - least) * at) * 1_000_000);
+            const refusal = await core.execute("UPDATE t SET v = $1", ["x".repeat(bytes)]).then(
+              () => null,
+              (error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+            );
+            if (refusal === null) return;
+            expect(refusal).toMatchObject(TYPED);
+            reach.reach(
+              /write path (memtable|metadata)/u.test(refusal.message)
+                ? "refused after it staged rows"
+                : "refused before its first row",
+            );
+            for (const order of ["", " ORDER BY id", " ORDER BY v"]) {
+              const rows = await core.execute(`SELECT id, v FROM t${order}`);
+              if (!("batches" in rows)) throw new Error("Expected SELECT rows");
+              expect(
+                oracleRows(rows),
+                `${String(bytes)} bytes at ${String(cap)} MiB${order}`,
+              ).toEqual(["a", "b", "c", "d"].map((v, i) => ({ id: i + 1, v })));
+            }
+          } finally {
+            await core.close();
+          }
+        },
+      ),
+      { seed, numRuns: 16 },
+    );
+    reach.assertReached();
+  },
+  120_000,
+);
+
+it("writes four values of 3,000,000 bytes at 28 MiB", async () => {
+  Governor.stallAfterMs = 5_000;
+  const core = new StorageCore();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+    await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
+    const value = "x".repeat(3_000_000);
+    await core.execute("UPDATE t SET v = $1", [value]);
+    for (const id of [1, 2, 3, 4]) {
+      const row = await core.execute(`SELECT v FROM t WHERE id = ${String(id)}`);
+      if (!("batches" in row)) throw new Error("Expected SELECT rows");
+      expect(oracleRows(row)[0]?.v === value, `row ${String(id)}`).toBe(true);
+    }
   } finally {
     await core.close();
   }

@@ -1,5 +1,5 @@
 /**
- * #77 r3 review: a statement that keeps credit but queues while maintenance is queued stays in the
+ * A statement that keeps credit but queues while maintenance is queued stays in the
  * admissions queue (`#serveStatements`, which promotes it to the session tier, runs only once the
  * maintenance tier is empty). The safety order (`#bank`) takes its tier from its queue, so it is
  * judged after every session member. Yet the drain promotes it before it serves any statement,

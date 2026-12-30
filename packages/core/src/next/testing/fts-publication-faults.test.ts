@@ -11,15 +11,8 @@ import {
 import { Harness, batch, texts, rules, rowsOf, watchGrants } from "../write/test-support.js";
 import { setupFts, ftsParts } from "./fts-transaction.test-support.js";
 import type { Grant } from "../memory/governor.js";
+import { deferred } from "../async.test-support.js";
 import { yieldTask } from "../exec/pipeline.js";
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 for (const seed of seedsFor("next-fts-publication-faults", [0xb845, 0xb846]))
   it(`keeps row/FTS publication atomic across staged-root and append faults ${String(seed)}`, async () => {

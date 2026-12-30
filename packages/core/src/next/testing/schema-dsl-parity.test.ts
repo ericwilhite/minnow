@@ -13,19 +13,17 @@ import {
   type InferRow,
   type InferUpdateChanges,
 } from "../../engine/schema.js";
-import { MinnowDatabase as LegacyMinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/memory.js";
 import { deserializeSchema, serializeSchema } from "../../engine/schema-wire.js";
 import { INT64_MAX, INT64_MIN } from "../types.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
-import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
+import { openOwner, type Owner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MinnowDatabase } from "../owner/database.js";
 import type { CatalogOwnerEngine } from "../owner/compose.js";
 
-async function connectClient(owner: NativeOwner): Promise<{
+async function connectClient(owner: Owner): Promise<{
   readonly client: MinnowDatabaseClient;
   readonly close: () => Promise<void>;
 }> {
@@ -618,6 +616,62 @@ describe("1.0 Schema DSL full parity", () => {
     });
   });
 
+  describe("array columns", () => {
+    // PostgreSQL "Data Types": names in any case, and each type's other names. TEXT, VARCHAR and
+    // CHAR are apart there; a schema's `column.text()` takes each of them, so an array's does too.
+    const FAMILIES = [
+      ["boolean", "bool"],
+      ["smallint", "int2"],
+      ["integer", "int", "int4"],
+      ["bigint", "int8"],
+      ["real", "float4"],
+      ["double precision", "float8"],
+      ["numeric", "decimal"],
+      ["text", "varchar", "char"],
+      ["date"],
+      ["time"],
+      ["timestamp"],
+      ["timestamptz"],
+      ["interval"],
+      ["uuid"],
+      ["json"],
+      ["jsonb"],
+    ];
+    /** SQL refuses arrays of these (0A000); a schema may still name them. */
+    const NOT_IN_SQL = new Set(["char", "json", "jsonb"]);
+    it("adopts an array that SQL made under any name of its element type, and no other type", async () => {
+      const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+      try {
+        const declared = (name: string, element: string) =>
+          schema([
+            table(name, { id: column.integer().unique(), v: column.array(element).nullable() }),
+          ]);
+        for (const [at, family] of FAMILIES.entries()) {
+          const inSql = family.filter((name) => !NOT_IN_SQL.has(name));
+          for (const [nth, sql] of inSql.flatMap((name) => [name, name.toUpperCase()]).entries()) {
+            const name = `t${String(at)}_${String(nth)}`;
+            await db.execute(`CREATE TABLE ${name}(id INTEGER PRIMARY KEY, v ${sql}[])`);
+            for (const element of family.flatMap((other) => [other, other.toUpperCase()]))
+              expect(
+                (await db.migrate(declared(name, element))).steps,
+                `${sql}, ${element}`,
+              ).toEqual([]);
+            const others = FAMILIES.filter((_, other) => other !== at).map(
+              ([first]) => first ?? "",
+            );
+            for (const element of [...others, "integer[]"])
+              await expect(
+                db.migrate(declared(name, element)),
+                `${sql}, ${element}`,
+              ).rejects.toThrow(/Column domains cannot change/u);
+          }
+        }
+      } finally {
+        await db.close();
+      }
+    });
+  });
+
   describe("declarative secondary indexes lifecycle", () => {
     it("creates, enforces uniqueness, preserves descending/nulls ordering, stays idempotent, and gates drops behind allowDestructive", async () => {
       const disk = new SimDisk();
@@ -909,8 +963,8 @@ describe("1.0 Schema DSL full parity", () => {
       );
       expect(roundTripped.tables[0]?.columns.checksum?.nativeBackfillValue).toEqual(rawBackfill);
 
-      const directOwner = await openNativeOwner({ backend: new MemoryBackend() });
-      const wireOwner = await openNativeOwner({ backend: new MemoryBackend() });
+      const directOwner = await openOwner({ backend: new MemoryBackend() });
+      const wireOwner = await openOwner({ backend: new MemoryBackend() });
       try {
         const directConn = await connectClient(directOwner);
         const wireConn = await connectClient(wireOwner);
@@ -923,7 +977,7 @@ describe("1.0 Schema DSL full parity", () => {
           );
           expect(await wireConn.client.catalog()).toEqual(await directConn.client.catalog());
 
-          // Insert a row on both engines before v2 backfill migration (omitting shard, big_def, big_min, weight, $minnowLiteralRef so their defaults evaluate!)
+          // Insert a row on direct and wire clients before v2 backfill migration (omitting shard, big_def, big_min, weight, $minnowLiteralRef so their defaults evaluate!)
           const insertSql = `INSERT INTO assets (id, digest, title, price, updated_at) VALUES ($1, $2, 'alpha', 9.99, $3)`;
           await directConn.client.execute(insertSql, [9_007_199_254_740_999n, rawDefault, stamp]);
           await wireConn.client.execute(insertSql, [9_007_199_254_740_999n, rawDefault, stamp]);
@@ -970,7 +1024,7 @@ describe("1.0 Schema DSL full parity", () => {
             },
           ]);
 
-          // Batch client.insert() with bigint > 2^53, smallint, real, and Uint8Array bytea on both engines
+          // Batch client.insert() with bigint > 2^53, smallint, real, and Uint8Array bytea on direct and wire clients
           const batchBytes = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
           const batchRow = {
             id: 9_007_199_254_741_050n,
@@ -1344,27 +1398,7 @@ describe("1.0 Schema DSL full parity", () => {
       }
     });
 
-    it("refuses 1.0 builders and declarative indexes cleanly in 0.x migrate() and polishes validation", async () => {
-      const legacy = new LegacyMinnowDatabase(new MemoryBlockStore());
-      try {
-        await expect(
-          legacy.migrate(schema([table("t_big", { id: column.bigint().unique() })])),
-        ).rejects.toThrow(/requires MinnowDB 1\.0/);
-        await expect(
-          legacy.migrate(
-            schema([
-              table(
-                "t_idx",
-                { id: column.integer().unique(), v: column.string() },
-                { indexes: [{ name: "idx_v", columns: ["v"] }] },
-              ),
-            ]),
-          ),
-        ).rejects.toThrow(/requires? MinnowDB 1\.0/);
-      } finally {
-        await legacy.close();
-      }
-
+    it("defensively clones Uint8Array in Standard Schema and reports SQL BIGINT vs integer mismatch", async () => {
       // ~standard.validate clones Uint8Array defensively and avoids "Value value" wording
       const rawTable = table("raw_t", {
         id: column.integer().unique(),

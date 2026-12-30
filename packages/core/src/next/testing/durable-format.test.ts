@@ -75,6 +75,7 @@ import { ByteWriter as MetadataWriter } from "../format/bytes.js";
 import { readKeyPointer, writeKeyPointer } from "../format/key-pointer.js";
 import { readRunKey, writeRunKey } from "../format/run-key.js";
 import { OverflowKeys, overflowKeyBytes } from "../write/overflow-keys.js";
+import { DurableFormatError } from "../errors.js";
 import { ByteReader as MetadataReader, ManifestCorruptionError } from "../format/bytes.js";
 import { decodeDeletionBitmap } from "../format/deletion-bitmap.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -115,7 +116,8 @@ import { encodeBody, decodeBody } from "../write/body.js";
 import { encodeColumn, decodeColumn } from "../write/columns.js";
 import { Catalog, decodeLogged, encodeLogged } from "../write/catalog.js";
 import { ByteReader } from "../write/bytes.js";
-import { encodeRun, runRef, RunReader, blockEntries } from "../write/runs.js";
+import { runRef, RunReader, blockEntries } from "../write/runs.js";
+import { encodeRun } from "../write/test-support.js";
 import { encodeArrayValue, decodeArrayValue } from "../vector/array-value.js";
 import type { FlatVector } from "../vector/vector.js";
 
@@ -1119,8 +1121,12 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
         for (const name of ["rootSlot", "logHeader"] as const) {
           reach.reach(name);
           const adapter = all[name];
-          const mutations: Uint8Array[] = [];
+          // A changed identity or capability lane is another version's format; a set reserved bit
+          // under this version's identity is damage (logHeader's u53 high words).
+          const mutations: Array<{ bytes: Uint8Array; code: string }> = [];
           for (const field of durableFields(name)) {
+            const code =
+              field.mask === undefined ? "MINNOW_FORMAT_UNSUPPORTED" : "MINNOW_STORE_CORRUPT";
             const original = new DataView(adapter.bytes.buffer, adapter.bytes.byteOffset);
             const old =
               field.width === 1
@@ -1141,12 +1147,12 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
               const bytes = adapter.bytes.slice();
               fieldValue(new DataView(bytes.buffer), field, value);
               adapter.repair?.(bytes);
-              mutations.push(bytes);
+              mutations.push({ bytes, code });
             }
           }
           reach.reach("all registered native fields");
           if (name === "logHeader") reach.reach("reserved u53 bits");
-          for (const bytes of mutations) {
+          for (const { bytes, code } of mutations) {
             const shim = new MemoryOpfs();
             const file = name === "rootSlot" ? "root-0" : "log";
             shim.writeFileBytes(file, bytes);
@@ -1168,8 +1174,7 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
               failure = error;
             }
             expect(failure).toBeInstanceOf(Error);
-            expect(typeof (failure as { code?: unknown }).code).toBe("string");
-            expect((failure as { code?: unknown }).code).toMatch(/^MINNOW_/u);
+            expect((failure as { code?: unknown }).code).toBe(code);
             expect(writes).toBe(0);
             const names: string[] = [];
             for await (const name of shim.root.keys()) names.push(name);
@@ -1198,8 +1203,7 @@ for (const seed of seedsFor("next-durable-native-open", [0xb229, 0xb22a]))
               idbFailure = error;
             }
             expect(idbFailure).toBeInstanceOf(Error);
-            expect(typeof (idbFailure as { code?: unknown }).code).toBe("string");
-            expect((idbFailure as { code?: unknown }).code).toMatch(/^MINNOW_/u);
+            expect((idbFailure as { code?: unknown }).code).toBe(code);
             const verify = await openIndexedDb(factory, "future");
             try {
               await verify.transaction(["meta", "roots"], "readonly", "relaxed", (tx) => {
@@ -1601,6 +1605,7 @@ function groupPrefix(bytes: Uint8Array) {
     reader.uint();
   }
   reader.uint();
+  reader.uint();
   const rowIds = reader.at;
   expect(reader.u8()).toBe(0);
   expect(reader.count(1)).toBe(1);
@@ -1755,7 +1760,9 @@ for (const seed of seedsFor("next-durable-embedded-octets", [0xb2ab, 0xb2ac]))
               expect(() => readRunEncoding(value)).toThrow(
                 expect.objectContaining({ code: "MINNOW_UNSUPPORTED_ENCODING" }),
               );
-              expect(() => readRunEncoding(value)).toThrow(ManifestCorruptionError);
+              // A newer build's encoding: refused as an unsupported format, never as corruption.
+              expect(() => readRunEncoding(value)).toThrow(DurableFormatError);
+              expect(() => readRunEncoding(value)).not.toThrow(ManifestCorruptionError);
               expect(() => readRunEncoding(value)).toThrow(/^Unknown run encoding/u);
             }
           }

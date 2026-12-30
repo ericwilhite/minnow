@@ -7,11 +7,10 @@ import type { RowLocking, CompiledQuery } from "../../plan/model.js";
 import { mint } from "../../engine/minted-names.js";
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
+import { columnsRead } from "../ir/columns-read.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import {
-  isC11LoweredCast,
-  markC11LoweredCast,
   orderCastTagOf,
   orderOriginOf,
   rememberOrderCastTag,
@@ -21,13 +20,15 @@ import {
   type ParameterTypes,
   type Typed,
 } from "./coerce.js";
+import { columnCollation, type Collating } from "./collation.js";
 import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
 import type { OuterResolver } from "./from.js";
+import type { SharedCtes } from "./shared-ctes.js";
 
 /** An output column of a lowered relation, with what result descriptors need. */
-export interface RelColumn {
+export interface RelColumn extends Collating {
   readonly record?: true;
   /** PostgreSQL `varchar` (OID 1043) vs `text` (OID 25) distinction for ORDER BY cast matching. */
   readonly varchar?: true;
@@ -38,9 +39,8 @@ export interface RelColumn {
   readonly label?: string;
   readonly type: PhysicalType;
   readonly nullable: boolean;
-  /** Renders as a JS bigint (R17.1). */
+  /** Renders as a JS bigint. */
   readonly big: boolean;
-  readonly collation?: string;
 }
 
 /** Normalized block metadata for PostgreSQL `ORDER BY` duplicate-alias / subquery equivalence. */
@@ -96,6 +96,8 @@ export class PlanBuilder {
   readonly columnDependencies = new Map<number, Set<number>>();
   /** Declaration-only binding; returned relations are discarded, never execution inputs. */
   catalogDeclarations?: (query: CompiledQuery, outer?: OuterResolver) => void;
+  /** The CTEs computed once for the statement, whichever builder lowers a reference. */
+  ctes: SharedCtes | undefined;
   depend(table: TableDef, columnId: number): void {
     let columns = this.columnDependencies.get(table.id);
     if (columns === undefined) this.columnDependencies.set(table.id, (columns = new Set()));
@@ -128,6 +130,10 @@ export class PlanBuilder {
   readonly slots: PhysicalType[] = [];
   clockSlot: number | null = null;
   readonly initPlans: Array<{ readonly slot: number; readonly plan: Rel }> = [];
+  /** Relations, by id, of CTEs that PostgreSQL computes whole (lower/kept-errors.ts). */
+  readonly whole = new Set<number>();
+  /** Relations, by id, of EXISTS subqueries: PostgreSQL computes a select list it keeps. */
+  readonly selected = new Set<number>();
   /** Recursive CTE references in scope → their work table and columns. */
   readonly workTables = new Map<
     string,
@@ -138,6 +144,8 @@ export class PlanBuilder {
     readonly state: ExpressionState,
     readonly statistics: PlanningStatistics,
     readonly costs: ExecutorCosts,
+    /** `LoweringContext.capBytes`. */
+    readonly capBytes = 256 * 1024 * 1024,
   ) {}
   get parameters(): ParameterTypes {
     return this.state.parameters;
@@ -187,10 +195,11 @@ export class PlanBuilder {
       nullable: true,
       big: only.big,
       ...(only.varchar ? { varchar: true as const } : {}),
+      ...columnCollation(only),
     };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
-  existsInitPlan(inner: LoweredRel): Typed {
+  existsInitPlan(rows: Rel): Typed {
     const int8: PhysicalType = { kind: "int64" };
     const bool: PhysicalType = { kind: "bool" };
     const slot = this.slot(bool);
@@ -200,10 +209,10 @@ export class PlanBuilder {
       input: {
         op: "limit",
         id: this.id(),
-        input: inner.rel,
+        input: rows,
         limit: { kind: "const", value: 1 },
         offset: null,
-        output: inner.rel.output,
+        output: rows.output,
       },
       groupBy: [],
       groupingSets: null,
@@ -271,8 +280,21 @@ export class PlanBuilder {
 /** Rows assumed for a table with no statistics (lower/statistics.ts). */
 export const DEFAULT_TABLE_ROWS = 1_000;
 
+const outputColumnCache = new WeakMap<RelColumn, OutputColumn>();
+
 export function outputColumns(columns: readonly RelColumn[]): OutputColumn[] {
-  return columns.map(({ name, type, nullable }) => ({ name, type, nullable }));
+  const out = new Array<OutputColumn>(columns.length);
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i];
+    if (col === undefined) continue;
+    let cached = outputColumnCache.get(col);
+    if (cached === undefined) {
+      cached = { name: col.name, type: col.type, nullable: col.nullable };
+      outputColumnCache.set(col, cached);
+    }
+    out[i] = cached;
+  }
+  return out;
 }
 
 export const column = (index: number, type: PhysicalType): ScalarExpr => ({
@@ -348,28 +370,6 @@ export class TableRead {
   }
 }
 
-/** A scope over a lowered relation's named columns (a derived table's output). */
-export function relationScope(columns: readonly RelColumn[], qualifiers: readonly string[]): Scope {
-  return {
-    column: (reference) => {
-      const name =
-        unqualified(reference, qualifiers) ??
-        (columns.some((c) => c.name === reference) ? reference : undefined);
-      if (name === undefined) return undefined;
-      const index = columns.findIndex((candidate) => candidate.name === name);
-      const found = columns[index];
-      if (found === undefined) return undefined;
-      return {
-        expr: column(index, found.type),
-        nullable: found.nullable,
-        big: found.big,
-        ...(found.record ? { record: true as const } : {}),
-        ...(found.collation === undefined ? {} : { collation: found.collation }),
-      };
-    },
-  };
-}
-
 export function andOf(conjuncts: readonly Typed[]): ScalarExpr | null {
   if (conjuncts.length === 0) return null;
   if (conjuncts.length === 1) return conjuncts[0]?.expr ?? null;
@@ -382,18 +382,39 @@ export function andOf(conjuncts: readonly Typed[]): ScalarExpr | null {
  * enclosing blocks never remap inner 0-based columns.
  */
 export function mapOrderOrigin(value: unknown, f: (index: number) => number): unknown {
+  return mapOrigin(value, f, new Map());
+}
+
+/** `mapOrderOrigin`, each object once: the origins of nested subqueries share what they read. */
+function mapOrigin(
+  value: unknown,
+  f: (index: number) => number,
+  done: Map<object, unknown>,
+): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
   if (ArrayBuffer.isView(value)) return value;
+  const known = done.get(value);
+  if (known !== undefined) return known;
+  const mapped = mapOriginObject(value, f, done);
+  done.set(value, mapped);
+  return mapped;
+}
+
+function mapOriginObject(
+  value: object,
+  f: (index: number) => number,
+  done: Map<object, unknown>,
+): object {
   if (Array.isArray(value)) {
     let changed = false;
     const out: unknown[] = new Array(value.length);
     for (let i = 0; i < value.length; i++) {
       const item: unknown = value[i];
-      const next = mapOrderOrigin(item, f);
+      const next = mapOrigin(item, f, done);
       if (next !== item) changed = true;
       out[i] = next;
     }
-    return changed ? out : value;
+    return changed ? out : (value as unknown[]);
   }
   const obj = value as Record<string, unknown>;
   if ("__pendingOuter" in obj) {
@@ -402,7 +423,7 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
   let changed = false;
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(obj)) {
-    const next = mapOrderOrigin(entry, f);
+    const next = mapOrigin(entry, f, done);
     if (next !== entry) changed = true;
     out[key] = next;
   }
@@ -412,9 +433,9 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
     const unf = unfoldedScalarExpr(sOrig);
     const orig = orderOriginOf(sOrig);
     const nextTagInner =
-      tag?.inner === undefined ? undefined : (mapOrderOrigin(tag.inner, f) as ScalarExpr);
-    const nextUnf = unf === sOrig ? sOrig : (mapOrderOrigin(unf, f) as ScalarExpr);
-    const nextOrig = orig === undefined ? undefined : mapOrderOrigin(orig, f);
+      tag?.inner === undefined ? undefined : (mapOrigin(tag.inner, f, done) as ScalarExpr);
+    const nextUnf = unf === sOrig ? sOrig : (mapOrigin(unf, f, done) as ScalarExpr);
+    const nextOrig = orig === undefined ? undefined : mapOrigin(orig, f, done);
     if (!changed && nextTagInner === tag?.inner && nextUnf === unf && nextOrig === orig) {
       return value;
     }
@@ -422,7 +443,6 @@ export function mapOrderOrigin(value: unknown, f: (index: number) => number): un
     if (tag !== undefined) rememberOrderCastTag(sOut, tag.tag, nextTagInner);
     if (unf !== sOrig) rememberUnfoldedExpr(sOut, nextUnf);
     if (nextOrig !== undefined) rememberOrderOrigin(sOut, nextOrig);
-    if (isC11LoweredCast(sOrig)) markC11LoweredCast(sOut);
     return out;
   }
   return changed ? out : value;
@@ -446,15 +466,29 @@ export function mapColumns(expr: ScalarExpr, f: (index: number) => number): Scal
   }
   if (unf !== expr) rememberUnfoldedExpr(result, mapColumns(unf, f));
   if (mappedOrig !== undefined) rememberOrderOrigin(result, mappedOrig);
-  if (isC11LoweredCast(expr)) markC11LoweredCast(result);
   return result;
 }
 
 function mapColumnsBody(expr: ScalarExpr, f: (index: number) => number): ScalarExpr {
-  const map = (inner: ScalarExpr): ScalarExpr => mapColumns(inner, f);
+  return expr.op === "column"
+    ? { ...expr, index: f(expr.index) }
+    : mapOperands(expr, (operand) => mapColumns(operand, f));
+}
+
+/** `expr` over `exprs`: each column it reads is the expression at the column's index. */
+export function substitute(expr: ScalarExpr, exprs: readonly ScalarExpr[]): ScalarExpr {
+  return expr.op === "column"
+    ? at(exprs, expr.index)
+    : mapOperands(expr, (operand) => substitute(operand, exprs));
+}
+
+/** `expr` over `map` of each operand (ir/operands.ts); a column, literal or param as it is. */
+export function mapOperands(
+  expr: ScalarExpr,
+  map: (operand: ScalarExpr) => ScalarExpr,
+): ScalarExpr {
   switch (expr.op) {
     case "column":
-      return { ...expr, index: f(expr.index) };
     case "literal":
     case "param":
       return expr;
@@ -488,10 +522,7 @@ function mapColumnsBody(expr: ScalarExpr, f: (index: number) => number): ScalarE
 
 /** Every column index `expr` reads, added to `into`. */
 export function columnsIn(expr: ScalarExpr, into = new Set<number>()): Set<number> {
-  mapColumns(expr, (index) => {
-    into.add(index);
-    return index;
-  });
+  columnsRead([expr], into);
   return into;
 }
 
@@ -505,3 +536,20 @@ export function required<T>(value: T | null | undefined, what = "a planned value
 export function at<T>(items: ArrayLike<T>, index: number): T {
   return required(items[index], `item ${String(index)}`);
 }
+
+/** The operator `=` as `array_any` and `array_all` take it. */
+export const EQUALS: ScalarExpr = {
+  op: "literal",
+  type: { kind: "text" },
+  value: {
+    form: "flat",
+    type: { kind: "text" },
+    length: 1,
+    validity: null,
+    data: {
+      layout: "varlen",
+      bytes: new Uint8Array([0x3d]),
+      offsets: new Int32Array([0, 1]),
+    },
+  },
+};

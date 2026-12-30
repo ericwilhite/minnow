@@ -23,12 +23,15 @@ import {
   INT64_MAX,
   INT64_MIN,
   MICROS_PER_DAY,
-  applyDecimalTypmod,
-  decimalToFloat,
-  floatToDecimal,
-  roundDecimalCoefficient as roundCoefficient,
   samePhysicalType,
 } from "../../types.js";
+import {
+  applyDecimalTypmod,
+  decimalToFloat,
+  safeDecimalToFloat,
+  floatToDecimal,
+  roundDecimalCoefficient as roundCoefficient,
+} from "../../numeric.js";
 import { sqlTypeOf } from "../../ir/functions.js";
 import {
   DATE_NEG_INFINITY,
@@ -47,18 +50,20 @@ import {
 } from "../errors.js";
 import { compileJson } from "./json.js";
 import { compileArrayElementCast } from "./array.js";
+import { compileBoolIntCast } from "./bool-cast.js";
 import { compileTextOutput } from "./text-output.js";
 import { compileTemporalText } from "./temporal-text.js";
 import { compileTextInputCast, compileTimestampToTime } from "./text-input.js";
 import { VarlenTextOut } from "./text.js";
 import { castRefusal } from "./bindings.js";
 import { EnumCast } from "./enum.js";
-import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
+import { coefficientAt, rint, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import {
   IDENTITY,
   isValidSlot,
   nullConstant,
   countIn,
+  retyped,
   rowsIn,
   slotOf,
   validAt,
@@ -68,12 +73,6 @@ import {
 
 const MICROS_PER_DAY_BIG = BigInt(MICROS_PER_DAY);
 const FLOAT4_MAX = 3.4028234663852886e38;
-
-/** Round half to even (C's rint in the default rounding mode). */
-function rint(x: number): number {
-  const r = Math.round(x);
-  return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
-}
 
 type Reader = (row: number) => number | bigint;
 
@@ -322,12 +321,22 @@ class ToFloat extends CastNode {
         else {
           // PostgreSQL parses the numeric's text as a float: a finite value past the float range
           // is an overflow, a nonzero one that rounds to zero an underflow (22003).
-          const c = coefficientAt(d, slot);
-          v = decimalToFloat(c, scaleAt(d, slot));
+          const coefficients = d.coefficients;
+          let zero: boolean;
+          if (coefficients.repr === "safe") {
+            // Safe tier: no BigInt or decimal text (Clinger's exact fast path when it applies).
+            const c = coefficients.values[slot] ?? 0;
+            zero = c === 0;
+            v = safeDecimalToFloat(c, scaleAt(d, slot));
+          } else {
+            const c = coefficientAt(d, slot);
+            zero = c === 0n;
+            v = decimalToFloat(c, scaleAt(d, slot));
+          }
           const rounded = real ? Math.fround(v) : v;
           if (!Number.isFinite(rounded))
             throw new NumericOutOfRangeError("value out of range: overflow");
-          if (rounded === 0 && c !== 0n)
+          if (rounded === 0 && !zero)
             throw new NumericOutOfRangeError("value out of range: underflow");
         }
       } else {
@@ -855,15 +864,7 @@ class Retype implements Compiled {
     readonly input: Compiled,
   ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
-    const value = this.input.evaluate(batch, rows);
-    switch (value.form) {
-      case "flat":
-        return { ...value, type: this.type };
-      case "constant":
-        return { ...value, type: this.type, value: { ...value.value, type: this.type } };
-      case "dictionary":
-        return { ...value, type: this.type };
-    }
+    return retyped(this.input.evaluate(batch, rows), this.type);
   }
 }
 
@@ -989,7 +990,7 @@ export function compileCast(
       case "int32":
         if (from.kind === "int32" && from.bits === type.bits) return input;
         // Widening int2 → int4 keeps every value; the node must still carry the target type,
-        // since calls bind their overload from their arguments' compiled types (R19).
+        // since calls bind their overload from their arguments' compiled types.
         if (from.kind === "int32" && type.bits === 32) return new Retype(type, input);
         return new ToInt32(type, input, arena);
       case "int64":
@@ -1014,6 +1015,11 @@ export function compileCast(
       type.kind === "uuid")
   )
     return compileTextInputCast(type, input, arena);
+  if (
+    (from.kind === "bool" && type.kind === "int32") ||
+    (from.kind === "int32" && type.kind === "bool")
+  )
+    return compileBoolIntCast(type, input, arena);
   if (from.kind === "date" && type.kind === "timestamp")
     return new DateToTimestamp(type, input, arena);
   if (from.kind === "timestamp" && type.kind === "date")

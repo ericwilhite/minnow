@@ -1,13 +1,13 @@
 import { requestKind as classifyRequest } from "../browser/next-storage-gate.js";
 import { reopenCpuSampler } from "./reopen-cpu.js";
 /**
- * The rebuild core's storage (packages/core/src/next/storage) in real browsers, over real OPFS sync
+ * The engine's storage (packages/core/src/next/storage) in real browsers, over real OPFS sync
  * access handles in dedicated workers, on a persistent profile on disk (fixtures.ts):
  * store conformance, kill and tab close during publish, the handle fence across workers, and the
  * spill scratch file.
  * The same scenarios run on the IndexedDB backend, on the persistent profile and where OPFS is
  * absent (Firefox private browsing, a WebKit ephemeral session as in Safari private browsing).
- * The kill campaign (Gate A, next-storage-chaos.ts) kills a worker running a random storage
+ * The kill campaign (next-storage-chaos.ts) kills a worker running a random storage
  * workload at seeded request checkpoints and checks every reopen against what was acknowledged
  * (MINNOW_NEXT_STORAGE_KILLS=1000 for the nightly count).
  */
@@ -28,7 +28,7 @@ type Run = typeof import("../browser/next-storage-run.js");
 const RUN = "/packages/core/browser/next-storage-run.ts";
 /**
  * The kill campaign's page, cross-origin isolated (vite.library.config.ts): its observation
- * barrier reads the worker's message counter in shared memory (review B1-p2g finding 1).
+ * barrier reads the worker's message counter in shared memory.
  */
 const CHAOS_PAGE = "/packages/core/browser/?isolated=1";
 
@@ -49,7 +49,7 @@ function requestKind(request: string): "publish" | "log" | "spill" | "data" | "o
   return classifyRequest(request.slice(0, request.indexOf(":")));
 }
 
-test.describe("rebuild core storage on OPFS", () => {
+test.describe("storage on OPFS", () => {
   test.beforeEach(async ({ page }) => {
     await page.goto("/packages/core/browser/");
     await requireWorkerOpfs(page);
@@ -78,7 +78,7 @@ test.describe("rebuild core storage on OPFS", () => {
     // waited-on worker's last steps and (after a verification) the store's locks and handles.
     expect(result.failure, JSON.stringify(result.failure, null, 2)).toBeNull();
     expect(result.iterations).toHaveLength(12);
-    // Every phase of a round was the moment of a kill, several times (review B1-p2b finding 5).
+    // Every phase of a round was the moment of a kill, several times.
     for (const phase of ["writing", "publishing", "published"] as const)
       expect(result.iterations.filter((iteration) => iteration.target === phase)).toHaveLength(4);
     for (const iteration of result.iterations) {
@@ -196,7 +196,7 @@ function expectIndexedDbScenarios(result: Awaited<ReturnType<typeof indexedDbSce
   expect(result.spill).toMatchObject({ pages: 64, after: 0 });
 }
 
-test.describe("rebuild core storage on IndexedDB", () => {
+test.describe("storage on IndexedDB", () => {
   test("persistent profile: conformance, kills in every phase, the epoch fence and spill", async ({
     page,
   }) => {
@@ -245,19 +245,21 @@ test.describe("rebuild core storage on IndexedDB", () => {
     expect(result.simulated).toEqual(result.real);
   });
 
-  test("refuses the pre-reset engine's data, in OPFS and IndexedDB", async ({ page }) => {
+  test("refuses frozen 0.x data in OPFS and IndexedDB and changes no byte", async ({ page }) => {
     test.setTimeout(120_000);
     await page.goto("/packages/core/browser/");
     await requireWorkerOpfs(page);
     for (const kind of ["opfs", "indexeddb"] as const) {
-      const result = await page.evaluate(
+      const { result, before, after } = await page.evaluate(
         async ([url, store]) => {
-          return ((await import(url)) as Run).runLegacyDetection(store);
+          return ((await import(url)) as Run).runLegacyRefusal(store);
         },
         [RUN, kind] as const,
       );
       expect(result.kind, kind).toBeNull();
       expect(result.error, kind).toMatchObject({ name: "LegacyDataError", store: kind });
+      expect(before.length, kind).toBeGreaterThan(kind === "opfs" ? 5 : 10);
+      expect(after, kind).toEqual(before);
     }
   });
 
@@ -278,7 +280,7 @@ test.describe("rebuild core storage on IndexedDB", () => {
   });
 });
 
-test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
+test.describe("storage at scale (heavy, opt-in)", () => {
   test("multi-GB OPFS: fill, reopen, reclaim, then quota pressure and clean recovery", async ({
     page,
     browserName,
@@ -320,8 +322,8 @@ test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
     expect(reclaim.after).toBeLessThanOrEqual(reclaim.filled);
 
     // Quota pressure: 32 MiB of headroom by `estimate()`. Chromium refuses even the first 1 MiB
-    // of growth under it (`writtenMib` records where the refusal came), so the space must survive
-    // a refusal at once. Writers fail with StoreQuotaError; the space stays up.
+    // of growth under it (`writtenMib` records where the refusal came), so the refusal may
+    // come at once. Writers fail with StoreQuotaError; the space goes on reading, not writing.
     const cdp = await page.context().newCDPSession(page);
     const origin = new URL(page.url()).origin;
     const lowerQuota = async () => {
@@ -334,15 +336,17 @@ test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
     let lastRoot: { round: number; identity: string };
     await lowerQuota();
     try {
-      // The writer fails; the same space then reads retained blobs and audits exactly.
+      // The writer fails; the same space then reads retained blobs.
       report.quotaWrite = await step({ op: "heavy-quota-write", mib: 256 });
       expect(report.quotaWrite).toMatchObject({
         error: "StoreQuotaError",
-        spaceFailed: null,
-        afterAudit: null,
+        spaceFailed: "StoreQuotaError",
       });
-      // With room again, the same space writes and publishes 4 MiB.
+      // With room again, the store opens exactly, then writes and publishes 4 MiB.
       await cdp.send("Storage.overrideQuotaForOrigin", { origin });
+      await step({ op: "heavy-close" });
+      await restart();
+      await step({ op: "heavy-open", dir });
       report.continued = await step({ op: "heavy-continue", mib: 4 });
       expect(report.continued).toMatchObject({ published: 1, spaceFailed: null });
       // A root too large for what is left fails inside publish: the space fails (indeterminate).
@@ -382,7 +386,7 @@ test.describe("rebuild core storage at scale (heavy, opt-in)", () => {
   });
 });
 
-test.describe("rebuild core storage microbench (recorded nightly)", () => {
+test.describe("storage microbench (recorded nightly)", () => {
   test("storage microbench: cache hits, cold slab, publish and commit latency", async ({
     page,
     browserName,
@@ -433,7 +437,7 @@ const KILL_TARGETS: readonly ChaosStep[] = [
   "reset",
 ];
 
-test.describe("rebuild core storage kill campaign (Gate A)", () => {
+test.describe("storage kill campaign", () => {
   const nightly = Number(process.env.MINNOW_NEXT_STORAGE_KILLS ?? "0");
   const kills = nightly > 0 ? nightly : 50;
   for (const kind of ["opfs", "indexeddb"] as const)
@@ -546,8 +550,8 @@ test.describe("rebuild core storage kill campaign (Gate A)", () => {
             await page.goto(CHAOS_PAGE);
             await throttleStorageCpu(page, browserName);
           } else {
-            // IndexedDB: `in-<step>` needs a transaction open (review B1-p2g finding 2); a step
-            // begun with none open lands `window-<step>`, which reaches nothing. OPFS: its edges.
+            // IndexedDB: `in-<step>` needs a transaction open; a step begun with none open lands
+            // `window-<step>`, which reaches nothing. OPFS: its edges.
             reach.recordHistory([
               kind === "indexeddb"
                 ? landing.landed
@@ -592,7 +596,7 @@ test.describe("rebuild core storage kill campaign (Gate A)", () => {
       });
 });
 
-test.describe("rebuild core storage kill campaign: its isolated page", () => {
+test.describe("storage kill campaign: its isolated page", () => {
   test("only the campaign's page is cross-origin isolated; a plain page stays as it was", async ({
     page,
     context,
@@ -610,13 +614,13 @@ test.describe("rebuild core storage kill campaign: its isolated page", () => {
   });
 });
 
-test.describe("rebuild core storage kill campaign: its own failure paths (review B1-p2f)", () => {
+test.describe("storage kill campaign: its own failure paths", () => {
   test("a failure posted before the kill fails it, though it arrives after, in both kill modes", async ({
     page,
   }) => {
-    // Review B1-p2g finding 3: the kill is decided once the shared counter shows the injected
-    // failure posted (the page handles no message meanwhile), not on a timer, so the failure is
-    // always posted before the kill and is received only through the observation barrier.
+    // The kill is decided once the shared counter shows the injected failure posted (the page
+    // handles no message meanwhile), not on a timer, so the failure is always posted before the
+    // kill and is received only through the observation barrier.
     test.setTimeout(180_000);
     await page.goto(CHAOS_PAGE);
     for (const mode of ["terminate", "page"] as const) {
@@ -644,7 +648,7 @@ test.describe("rebuild core storage kill campaign: its own failure paths (review
   test("a step that posted began but issued no platform request lands in its window, not in it", async ({
     page,
   }) => {
-    // Review B1-p2g finding 2: `in-<step>` needs an open platform request, not only `began`.
+    // `in-<step>` needs an open platform request, not only `began`.
     test.setTimeout(120_000);
     await page.goto(CHAOS_PAGE);
     const dir = `began-${Date.now().toString(36)}`;
@@ -718,7 +722,7 @@ test.describe("rebuild core storage kill campaign: its own failure paths (review
   });
 });
 
-test.describe("rebuild core storage concurrent kill campaign (Gate A)", () => {
+test.describe("storage concurrent kill campaign", () => {
   const nightly = Number(process.env.MINNOW_NEXT_STORAGE_KILLS ?? "0");
   const kills = nightly > 0 ? nightly : 50;
   for (const kind of ["opfs", "indexeddb"] as const)
@@ -743,13 +747,13 @@ test.describe("rebuild core storage concurrent kill campaign (Gate A)", () => {
         const cpuThrottlingRate = await throttleStorageCpu(page, browserName);
         const random = mulberry32(seed);
         const dir = `concurrent-${kind}-${String(seed)}-${Date.now().toString(36)}`;
-        // A seeded delay arms a native request checkpoint (IDB: two operation windows open).
-        // Reach counts platform requests open at the kill (review B1-p2g finding 2), not workload
-        // windows: on IndexedDB a transaction created and not ended (one at a time: the backend
-        // serializes them per connection), beside operations in their windows. OPFS's calls are
-        // synchronous: at most one is open at a kill and never stopped halfway; there the
-        // interleavings are the simulated power-loss sweep's (spill/chaos-crash.test.ts,
-        // STORAGE_CONCURRENT_CRASH_REACH). Windows and requests are both reported.
+        // A seeded delay arms a native request checkpoint (IDB: two operation windows open). Reach
+        // counts platform requests open at the kill, not workload windows: on IndexedDB a
+        // transaction created and not ended (one at a time: the backend serializes them per
+        // connection), beside operations in their windows. OPFS's calls are synchronous: at most
+        // one is open at a kill and never stopped halfway; there the interleavings are the
+        // simulated power-loss sweep's (spill/chaos-crash.test.ts, STORAGE_CONCURRENT_CRASH_REACH).
+        // Windows and requests are both reported.
         const required: ReadonlyArray<(typeof STORAGE_CONCURRENT_KILL_REACH)[number]> =
           kind === "indexeddb" ? STORAGE_CONCURRENT_KILL_REACH : [];
         const reach = createReach(`concurrent storage kills ${kind} ${browserName}`, required, {
@@ -882,7 +886,7 @@ test.describe("rebuild core storage concurrent kill campaign (Gate A)", () => {
       });
 });
 
-test.describe("rebuild core storage reopen at a million blobs (Gate A, opt-in)", () => {
+test.describe("storage reopen at a million blobs (opt-in)", () => {
   const blobs = Number(process.env.MINNOW_NEXT_STORAGE_REOPEN_BLOBS ?? "1000000");
   for (const [kind, layout] of [
     ["opfs", "packed"],
@@ -912,7 +916,7 @@ test.describe("rebuild core storage reopen at a million blobs (Gate A, opt-in)",
     });
 });
 
-test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wedge)", () => {
+test.describe("storage graceful step-down (the WebKit IndexedDB wedge)", () => {
   test("stop, drain, close, release, then terminate: the next owner always recovers", async ({
     page,
     browserName,
@@ -994,7 +998,7 @@ test.describe("rebuild core storage graceful step-down (the WebKit IndexedDB wed
 });
 
 // Opt-in because building a million independently allocated group extents writes ~4 GB.
-test.describe("R25 list reopen (Gate A, opt-in)", () => {
+test.describe("extent list reopen (opt-in)", () => {
   for (const kind of ["opfs", "indexeddb"] as const)
     for (const groups of [100_000, 1_000_000])
       test(`${kind}, ${String(groups)} groups`, async ({ page, browserName }, info) => {

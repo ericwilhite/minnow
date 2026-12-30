@@ -91,7 +91,7 @@ export function orderingScript(
     if (!spec) throw new Error("Missing ordering spec");
     const source = spec.table === "log" ? "NEW.n" : "OLD.id",
       target = spec.table === "log" ? "audit" : "log",
-      // This is actual SQL executed independently by both engines, not a synthetic event
+      // This is actual SQL executed independently by Minnow and PostgreSQL, not a synthetic event
       // recorder. Trace has no triggers; the existing log/audit writes still exercise nested
       // body frames. Recording before each INSERT preserves the sequenced harness's trace.
       mark = (label: string) =>

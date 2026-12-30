@@ -47,6 +47,9 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "INSERT INTO a VALUES (1, 2" },
       { sql: "CREATE TABLE (id int)" },
       { sql: "SELECT id FROM a UNION SELECT id, v FROM b" },
+      { sql: "BEGIN QUICKLY" },
+      { sql: "START WORK" },
+      { sql: "COMMIT QUICKLY" },
     ]);
   });
 
@@ -79,11 +82,66 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "SELECT nofunc(1)" },
       { sql: "SELECT abs('x', 1)" },
       { sql: "SELECT length(1, 2, 3)" },
+      { sql: "SELECT is_json('1')" },
+      { sql: "SELECT is_json(id) FROM a" },
+      // The names the parser gives to operators are no functions.
+      { sql: "SELECT MINNOW_JSON_GET('{}', 'a')" },
+      { sql: "SELECT MINNOW_JSON_GET_TEXT('{}', 'a')" },
       { sql: "SELECT sum(id, id) FROM a" },
       { sql: "SELECT CAST(1 AS notatype)" },
       { sql: "SELECT 1::notatype" },
       { sql: "CREATE TABLE t (c notatype)" },
     ]);
+  });
+
+  it("an argument without a type is refused where it alone gives the call its type", async () => {
+    const calls: Record<string, (x: string) => string> = {};
+    for (const fn of ["lag", "lead", "first_value", "last_value"])
+      calls[fn] = (x) => `${fn}(${x}) OVER (ORDER BY id)`;
+    for (const fn of ["any_value", "array_agg", "json_agg", "jsonb_agg", "jsonb_agg_strict"])
+      calls[fn] = (x) => `${fn}(${x})`;
+    for (const fn of ["min", "max", "count", "sum", "avg"]) calls[fn] = (x) => `${fn}(${x})`;
+    Object.assign(calls, {
+      "lag, offset": (x: string) => `lag(${x}, 1) OVER (ORDER BY id)`,
+      "lag, default": (x: string) => `lag(${x}, 1, ${x}) OVER (ORDER BY id)`,
+      nth_value: (x: string) => `nth_value(${x}, 1) OVER (ORDER BY id)`,
+      "sum over": (x: string) => `sum(${x}) OVER (ORDER BY id)`,
+      "any_value filter": (x: string) => `any_value(${x}) FILTER (WHERE id > 0)`,
+      mode: (x: string) => `mode() WITHIN GROUP (ORDER BY ${x})`,
+      percentile_disc: (x: string) => `percentile_disc(0.5) WITHIN GROUP (ORDER BY ${x})`,
+    });
+    const next = new LoweredDatabase();
+    for (const sql of SETUP) next.execute(sql);
+    await pg.exec("CREATE TABLE IF NOT EXISTS public.typed (id integer, v integer)");
+    next.execute("CREATE TABLE typed (id integer, v integer)");
+    const untyped = ["'x'", "('x')", "E'x'", "''", "NULL"];
+    const typed = [
+      "'x'::text",
+      "NULL::integer",
+      "v",
+      "1",
+      "1.5",
+      "DATE '2024-01-01'",
+      "'a' || 'b'",
+    ];
+    let refused = 0;
+    for (const [name, call] of Object.entries(calls))
+      for (const argument of [...untyped, ...typed]) {
+        const sql = `SELECT ${call(argument)} FROM typed`;
+        const expected = await pg.query(sql.replace("typed", "public.typed")).then(
+          () => null,
+          (error: unknown) => (error as { code: string }).code,
+        );
+        let actual: string | null = null;
+        try {
+          next.lower(sql);
+        } catch (error) {
+          actual = (error as PlanningError).sqlState;
+        }
+        expect(actual, `${name}: ${sql}`).toBe(expected);
+        if (expected === "42804" || expected === "42725") refused++;
+      }
+    expect(refused).toBeGreaterThan(70);
   });
 
   it("the other compile-error classes", async () => {
@@ -96,6 +154,12 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
       { sql: "SELECT id FROM a GROUP BY v" },
       { sql: "SELECT sum(sum(id)) FROM a" },
       { sql: "SELECT id FROM a WHERE sum(id) > 1" },
+      { sql: "SELECT v FROM a HAVING v > 1" },
+      { sql: "SELECT id, count(*) FROM a GROUP BY id HAVING v > 1" },
+      { sql: "SELECT id FROM a WHERE row_number() OVER () > 1" },
+      { sql: "SELECT sum(v) OVER (GROUPS UNBOUNDED PRECEDING) FROM a" },
+      { sql: "UPDATE a SET v = 1 FROM a WHERE a.id = 1" },
+      { sql: "DELETE FROM a USING a WHERE a.id = 1" },
       { sql: "SELECT 'x'::integer" },
       { sql: "SELECT id FROM a WHERE id = 'x'" },
     ]);
@@ -118,15 +182,18 @@ describe("lowering's errors carry PostgreSQL's SQLSTATE", () => {
     expect((syntax.cause as Error).name).toBe("SqlCompileError");
     // Shapes the front end refuses though PostgreSQL accepts them: feature not supported.
     expect(
+      failure("SELECT id FROM a WHERE v > (SELECT max(b.v + random()) FROM b WHERE b.id = a.id)")
+        .sqlState,
+    ).toBe("0A000");
+    expect(
       failure(
-        "SELECT id FROM a GROUP BY id HAVING max(v) > (SELECT max(v) FROM b WHERE b.id = a.id)",
+        "SELECT id FROM a WHERE v > (SELECT count(*) FROM b FULL JOIN a c ON c.id = b.id WHERE b.v + 0 = a.v)",
       ).sqlState,
     ).toBe("0A000");
-    expect(failure("SELECT id FROM a WHERE id IN (SELECT a.id FROM b)").sqlState).toBe("0A000");
   });
 });
 
-describe("transaction modes (ruling R11.2, review B6-p2b-2 findings 1 and 2)", () => {
+describe("transaction modes", () => {
   /** PostgreSQL's access mode after `begin` (on / off), or its SQLSTATE. */
   const pgMode = async (begin: string): Promise<string> => {
     try {
@@ -205,7 +272,7 @@ describe("transaction modes (ruling R11.2, review B6-p2b-2 findings 1 and 2)", (
   });
 });
 
-describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
+describe("HAVING names and frame offsets", () => {
   /** A fresh schema in both with `setup`; the lowered database. */
   const fixture = async (setup: readonly string[]): Promise<LoweredDatabase> => {
     await pg.exec("DROP SCHEMA IF EXISTS hf CASCADE; CREATE SCHEMA hf; SET search_path TO hf");
@@ -222,8 +289,8 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
     "CREATE TABLE e (id integer, v integer)",
     "INSERT INTO a VALUES (1, 10), (2, 20), (2, 5)",
     "INSERT INTO b VALUES (1, 7)",
-    // A NUMERIC key, where a RANGE offset is NUMERIC too and keeps its exact sign (review
-    // B6-p2b-5: -1e-400 is negative).
+    // A NUMERIC key, where a RANGE offset is NUMERIC too and keeps its exact sign (-1e-400 is
+    // negative).
     "CREATE TABLE n (id integer, v numeric)",
     "INSERT INTO n VALUES (1, 1.5), (2, 2), (2, NULL)",
   ];
@@ -434,8 +501,8 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
       "1",
       "'1'",
       "INTERVAL '1 day'",
-      // Review B6-p2b-4: a sign is not a value. Signed zeros are zero; ROWS / GROUPS round a
-      // numeric literal half away from zero before the sign check (-0.4 is 0, -0.5 is -1).
+      // A sign is not a value. Signed zeros are zero; ROWS / GROUPS round a numeric literal half
+      // away from zero before the sign check (-0.4 is 0, -0.5 is -1).
       "-0",
       "- 0",
       "-0.0",
@@ -445,12 +512,12 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
       "-0.4",
       "-0.5",
       "1.5",
-      // Review B6-p2b-5: sign and zero from the digits, past what a double holds.
+      // Sign and zero from the digits, past what a double holds.
       "1e-400",
       "-1e-400",
       "1e400",
       "-0e-400",
-      // Review B6-p2b-6: the signed bigint range, [-2^63, 2^63 - 1], exactly, with the rounding
+      // The signed bigint range, [-2^63, 2^63 - 1], exactly, with the rounding
       // neighbourhoods on both sides.
       "9223372036854775807",
       "9223372036854775807.4",
@@ -489,14 +556,11 @@ describe("HAVING names and frame offsets (review B6-p2b-3 finding 3)", () => {
                 reach.reach("bigint maximum accepted");
               if (state === "22013" && offset.startsWith("-922337203685477580"))
                 reach.reach("bigint minimum negative");
+              if (state === "accepted" && offset === "'1'") reach.reach("string offset accepted");
+              if (offset.startsWith("INTERVAL")) reach.reach("interval offset refused");
               if (state === "accepted") reach.reach("accepted");
               else if (state === "22004") reach.reach("null offset");
               else if (state === "22013") reach.reach("negative offset");
-              continue;
-            }
-            // A refusal (0A000) of SQL PostgreSQL runs: interval and string offsets.
-            if ("rows" in expected && "error" in actual && actual.error === "0A000") {
-              reach.reach("refused");
               continue;
             }
             failures.push(

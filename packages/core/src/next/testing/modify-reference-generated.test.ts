@@ -2,8 +2,6 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { createReach, MODIFY_REFERENCE_GENERATED_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -22,7 +20,6 @@ for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
           reach.beginHistory();
           const reference = new LoweredDatabase(),
             core = await new StorageCore().open(),
-            shipped = new MinnowDatabase(new MemoryBlockStore()),
             pg = new PGlite();
           const ddl =
             "CREATE TABLE t(id INTEGER PRIMARY KEY,x INTEGER,g INTEGER GENERATED ALWAYS AS(x*2) STORED,h INTEGER GENERATED ALWAYS AS(x+3) STORED,CHECK(x>-10000))";
@@ -30,11 +27,9 @@ for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
             const all = async (sql: string) => {
               const expected = (await pg.query(sql)).rows;
               expect(reference.execute(sql)).toEqual(expected);
-              const native = await core.execute(sql),
-                old = await shipped.execute(sql);
+              const native = await core.execute(sql);
               if (native.kind === "rows" && "batches" in native)
                 expect(oracleRows(native)).toEqual(expected);
-              if (old.kind === "rows") expect(old.result.rows).toEqual(expected);
             };
             await all(ddl);
             const values = Array.from(
@@ -57,7 +52,6 @@ for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
             const sql = `INSERT INTO t(id,x) VALUES ${batch.map(([id, x]) => `(${String(id)},${x === null ? "NULL" : String(x)})`).join(",")} ON CONFLICT(id) DO UPDATE SET x=EXCLUDED.x`;
             await pg.exec(sql);
             await core.execute(sql);
-            await shipped.execute(sql);
             reach.reach("batch upsert update");
             await all("SELECT * FROM t ORDER BY id");
             reach.reach("stored and RETURNING");
@@ -66,7 +60,6 @@ for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
             expect(core.spill.bytesInUse).toBe(0);
           } finally {
             await core.close();
-            await shipped.close();
             await pg.close();
           }
         },

@@ -110,6 +110,13 @@ for (const seed of seedsFor("next-join-reserve-boundary", [0xee10]))
           );
           expect(ours.governor.usedBytes).toBe(0);
           expect(ours.spill.bytesInUse).toBe(0);
+          // Ten small build rows are one partition's work: splitting them again when the room is
+          // short parts nothing, and it writes every wide probe row a second time.
+          if (side === "probe")
+            expect(
+              ours.join.profile.spilledBytes,
+              `${kind}/${side}/${String(width)}: written once`,
+            ).toBeLessThanOrEqual(probe.length * (width + 64) + 1024);
           for (const state of [
             kind,
             side,

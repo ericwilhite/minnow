@@ -81,7 +81,9 @@ for (const seed of seedsFor("next-write-maintenance-credit", [47217, 47218]))
           tx = await path.begin();
           maintenance = path.recycleLog();
           void maintenance.catch(() => undefined);
-          await yieldTask();
+          // Bounded: the open transaction keeps recycling queued, so it cannot finish meanwhile.
+          for (let turn = 0; turn < 50 && !path.maintenanceState.recycling; turn++)
+            await yieldTask();
           expect(path.maintenanceState.recycling).toBe(true);
           reach.reach("maintenance queued behind transaction");
           if (!credits) throw new Error("Missing native credits");
@@ -206,7 +208,9 @@ for (const seed of seedsFor("next-write-queued-reader", [47237, 47238]))
             tx = await path.begin();
             maintenance = path.recycleLog();
             void maintenance.catch(() => undefined);
-            await yieldTask();
+            // Bounded: the idle transaction keeps recycling queued, so it cannot finish meanwhile.
+            for (let turn = 0; turn < 50 && !path.maintenanceState.recycling; turn++)
+              await yieldTask();
             expect(path.maintenanceState.recycling).toBe(true);
             reach.reach("recycling waits behind idle transaction");
             if (!credits) throw new Error("Missing native credits");

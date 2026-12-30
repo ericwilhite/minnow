@@ -27,7 +27,7 @@ const sqlFor = (kind: "raw" | "template" | "marker", alias: string, payload: num
 const calls = (h: ReturnType<typeof subject>) =>
   h.lower.mock.calls.length + h.templates.mock.calls.length;
 
-it("review P5: A,B,A,C,A compiles three templates, preserving the hot family", async () => {
+it("A,B,A,C,A compiles three templates, preserving the hot family", async () => {
   const h = subject(2);
   try {
     for (const [alias, value] of [
@@ -45,7 +45,7 @@ it("review P5: A,B,A,C,A compiles three templates, preserving the hot family", a
   }
 });
 
-it("review P4: retained plans are charged, then released even if write-path close fails", async () => {
+it("retained plans are charged, then released even if write-path close fails", async () => {
   const h = subject();
   const registrations = vi.spyOn(h.governor, "registerCache");
   h.engine.plan("SELECT 'retained sql and value' AS value");

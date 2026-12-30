@@ -9,16 +9,27 @@
  * UPDATE … FROM and DELETE … USING join the target with their sources (lower/from.ts; a row
  * matched twice is updated once, `onRepeat: "first"`); MERGE is `lowerMerge`.
  */
-import { mint } from "../../engine/minted-names.js";
+import {
+  entryName,
+  referenceParts,
+  rememberIdentifierSource,
+} from "../../engine/identifier-sources.js";
+import { bindCteScopes, separateAliases } from "../../engine/alias-scopes.js";
+import { mint, NUL } from "../../engine/minted-names.js";
+import { quoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
+import { triggersNeedOldRow } from "../access/trigger-def.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import {
   blockHasSubqueries,
+  containsSubquery,
+  completeColumnLists,
   discardedExistsOf,
   isDefaultInsertValue,
   isDeferredInsertExpression,
   isUpdateDefaultAssignment,
+  markExplicitSourceAlias,
   markMutationBaseExcludedFromJoins,
   recordedJoinScopesOf,
   recordJoinScopes,
@@ -34,10 +45,12 @@ import type {
   Expression,
   JoinPlan,
   Predicate,
+  SelectItem,
   TableSource,
 } from "../../plan/model.js";
 import { crossJoinPlan } from "../../plan/model.js";
 import { coerce, settle, type Typed } from "./coerce.js";
+import { relationKind } from "./ddl.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -46,7 +59,7 @@ import {
   type ExpressionState,
   type Scope,
 } from "./expressions.js";
-import { frontEndCatalog, parseQuery, prepareQuery } from "./frontend.js";
+import { blockOutputColumns, parseQuery, prepareQuery, statementCatalog } from "./frontend.js";
 import { lowerFrom, SOURCE_STRIDE, sourceOf, virtual, type FromClause } from "./from.js";
 import {
   mapColumns,
@@ -55,7 +68,7 @@ import {
   type RelColumn,
   type TableRead,
 } from "./plan.js";
-import { lowerBlock, validateDiscardedExists } from "./query.js";
+import { expandWildcards, lowerBlock, validateDiscardedExists } from "./query.js";
 import { defaultValue, generatedValue, rowScope, ruleColumns, tableRowScope } from "./rules.js";
 import { nullLiteral } from "./literals.js";
 import { snapshotReturningParameters } from "./returning-input.js";
@@ -80,7 +93,13 @@ const column = (index: number, def: { readonly type: ColumnDef["type"] }): Scala
 
 function targetTable(name: string, builder: PlanBuilder): TableDef {
   const table = builder.catalog.tableByName(name);
-  if (table === undefined) throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  if (table === undefined) {
+    const kind = relationKind(builder.catalog, name);
+    if (kind === "view")
+      throw new PlanningError(`cannot write to view "${name}": a view is read-only`, "0A000");
+    if (kind !== undefined) throw new PlanningError(`"${name}" is not a table`, "42809");
+    throw new PlanningError(`relation "${name}" does not exist`, "42P01");
+  }
   return table;
 }
 
@@ -115,6 +134,16 @@ function insertExpression(value: InsertValue): Expression {
   return { kind: "literal", value: value as Exclude<InsertValue, object> | Date | null };
 }
 
+/** A value of a VALUES row. Its subqueries are prepared as those of a select list are. */
+function insertedValue(value: InsertValue, builder: PlanBuilder): Expression {
+  const expression = insertExpression(value);
+  if (!containsSubquery(expression)) return expression;
+  const row = parseQuery("SELECT 1");
+  row.select = [{ expression, alias: "value" }];
+  const prepared = prepareQuery(row, builder.catalog, { nested: true, ctes: builder.ctes });
+  return prepared.joins.length > 0 ? expression : (prepared.select[0]?.expression ?? expression);
+}
+
 /**
  * The RETURNING list over the affected table row: `*`, column names, or expression items.
  */
@@ -144,15 +173,24 @@ function returningList(
       });
   } else if (statement.returning !== undefined) {
     for (const name of statement.returning) {
-      const typed = scope.column(name);
+      const typed = scope.columnParts?.([name]);
       if (typed === undefined) throw new PlanningError(`column "${name}" does not exist`, "42703");
       typedItems.push({ name, typed });
     }
   } else return null;
+  return returnedColumns(typedItems);
+}
+
+function returnedColumns(items: ReadonlyArray<{ readonly name: string; readonly typed: Typed }>): {
+  exprs: ScalarExpr[];
+  columns: RelColumn[];
+} {
   return {
-    exprs: typedItems.map((item) => item.typed.expr),
-    columns: typedItems.map(({ name, typed }) => ({
+    exprs: items.map(({ typed }) => typed.expr),
+    columns: items.map(({ name, typed }) => ({
       name,
+      // A repeated name is numbered, and shown without its number (minted-names.ts).
+      ...(name.includes(NUL) ? { label: name.slice(0, name.indexOf(NUL)) } : {}),
       type: typed.expr.type,
       nullable: typed.nullable,
       big: typed.big,
@@ -172,7 +210,7 @@ function completeRows(
   builder: PlanBuilder,
 ): Rel {
   const base = table.columns.map((def): Typed => {
-    // A placeholder of the column's own type; the next projection computes it (finding 6).
+    // A placeholder of the column's own type; the next projection computes it.
     if (def.generatedSql !== null)
       return { expr: nullLiteral(def.type), nullable: true, big: false };
     return supplied(def) ?? defaultValue(def, builder.state);
@@ -206,7 +244,7 @@ function arbitersFor(table: TableDef, columns: readonly string[]): IndexDef[] {
  * The stored generated columns that read an assigned column, computed over the new row: an
  * assigned column reads `assignedValue(def)`, the value already materialized once (an input
  * column of the next projection, or an earlier ON CONFLICT assignment), never its expression
- * again, so `SET x = nextval('s')` advances the sequence once (review finding 3); any other
+ * again, so `SET x = nextval('s')` advances the sequence once; any other
  * column reads `current`. In catalog order.
  */
 function dependentGenerated(
@@ -289,10 +327,15 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
   let supplied: (def: ColumnDef) => Typed | undefined;
   let activeTargets: readonly ColumnDef[] = targets;
   if (statement.query !== undefined) {
-    const query = lowerBlock(
-      prepareQuery(statement.query, builder.catalog, { nested: true }),
-      builder,
-    );
+    const source = prepareQuery(statement.query, builder.catalog, {
+      nested: true,
+      ctes: builder.ctes,
+    });
+    // PostgreSQL leaves the untyped items of the SELECT itself (NULL, a string literal, `$n`) to
+    // the target column. (Those DISTINCT compares are in a block of their own, and text.)
+    const query = lowerBlock(source, builder, undefined, {
+      setOperand: source.orderBy.length === 0,
+    });
     if (query.columns.length > targets.length)
       throw new PlanningError("INSERT has more expressions than target columns", "42601");
     if (query.columns.length < targets.length && explicitColumns)
@@ -304,7 +347,7 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
       const source = query.columns[position];
       if (position === -1 || source === undefined) return undefined;
       return coerce(
-        {
+        query.pending?.[position] ?? {
           expr: { op: "column", index: position, type: source.type },
           nullable: source.nullable,
           big: source.big,
@@ -339,7 +382,7 @@ export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWri
             "428C9",
           );
         return coerce(
-          lowerExpression(insertExpression(value), noColumns, state),
+          lowerExpression(insertedValue(value, builder), noColumns, state),
           def.type,
           "assignment",
           builder.parameters,
@@ -438,13 +481,16 @@ function conflictClause(
     nullable: def.nullable,
     big: def.type.kind === "int64",
   }));
-  // An unqualified name is both the target's and EXCLUDED's column: PostgreSQL's 42702 (finding 7).
+  // An unqualified name is both the target's and EXCLUDED's column: PostgreSQL's SQLSTATE 42702.
+  const columnParts = (parts: readonly string[]): Typed | undefined => {
+    const target = own.columnParts?.(parts);
+    if (parts.length === 1 && target !== undefined)
+      throw new PlanningError(`column reference "${parts[0] ?? ""}" is ambiguous`, "42702");
+    return excluded.columnParts?.(parts) ?? target;
+  };
   const scope: Scope = {
-    column: (reference) => {
-      if (!reference.includes(".") && own.column(reference) !== undefined)
-        throw new PlanningError(`column reference "${reference}" is ambiguous`, "42702");
-      return excluded.column(reference) ?? own.column(reference);
-    },
+    columnParts,
+    column: (reference) => columnParts(referenceParts({ reference })),
   };
   const assigned: Array<{ def: ColumnDef; value: Typed }> = [];
   const keyColumnIds = new Set(
@@ -504,11 +550,19 @@ function conflictClause(
  */
 interface TargetRows {
   readonly from: FromClause;
+  readonly block: Pick<CompiledQuery, "base" | "joins">;
   readonly scope: Scope;
   readonly read: TableRead;
   readonly locator: number;
   readonly targetSource: number;
   build(): { readonly rel: Rel; readonly place: (expr: ScalarExpr) => ScalarExpr };
+}
+
+/** The target as an entry of FROM. Its alias alone names it, also where that differs by case only. */
+function targetEntry(table: TableDef, alias: string | undefined): TableSource {
+  const entry = { table: table.name, alias: alias ?? entryName(table.name) };
+  if (alias !== undefined) markExplicitSourceAlias(entry);
+  return entry;
 }
 
 function targetRows(
@@ -519,7 +573,7 @@ function targetRows(
   builder: PlanBuilder,
   extraJoins: readonly JoinPlan[] = [],
 ): TargetRows {
-  const base: TableSource = { table: table.name, alias: alias ?? table.name };
+  const base = targetEntry(table, alias);
   const joins: JoinPlan[] = [
     ...(sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins]),
     ...extraJoins,
@@ -533,6 +587,7 @@ function targetRows(
   );
   return {
     from,
+    block: { base, joins },
     scope: from.scope,
     read,
     locator: from.locator(0),
@@ -564,46 +619,46 @@ function returningWithSources(
   table: TableDef,
   target: TargetRows,
   builder: PlanBuilder,
+  returned: readonly SelectItem[],
 ): { returning: { exprs: ScalarExpr[]; columns: RelColumn[] } | null; passthrough: Typed[] } {
   const passthrough: Typed[] = [];
   const width = table.columns.length;
-  const scope: Scope = {
-    column: (reference) => {
-      // The shared parser normalizes plain target-qualified RETURNING lists to
-      // bare names. Resolve those against the affected target before join sources.
-      const own = reference.includes(".")
-        ? undefined
-        : table.columns.find((def) => def.name === reference);
-      if (own)
-        return {
-          expr: column(table.columns.indexOf(own), own),
-          nullable: own.nullable,
-          big: own.type.kind === "int64",
-        };
-      const typed = target.scope.column(reference);
-      if (typed?.expr.op !== "column") return typed;
-      const index = typed.expr.index;
-      if (sourceOf(index) === target.targetSource) {
-        const columnId = target.read.columns[index - target.targetSource * SOURCE_STRIDE];
-        const position = table.columns.findIndex((def) => def.id === columnId);
-        const def = table.columns[position];
-        if (def === undefined) throw new PlanningError(`column "${reference}" vanished`, "XX000");
-        return {
-          expr: column(position, def),
-          nullable: def.nullable,
-          big: def.type.kind === "int64",
-        };
-      }
-      passthrough.push(typed);
-      return { ...typed, expr: column(width + passthrough.length - 1, typed.expr) };
-    },
+  // The shared parser normalizes plain target-qualified RETURNING lists to
+  // bare names. Resolve those against the affected target before join sources.
+  const own = tableRowScope(table, []);
+  const affected = (typed: Typed | undefined, name: string): Typed | undefined => {
+    if (typed?.expr.op !== "column") return typed;
+    const index = typed.expr.index;
+    if (sourceOf(index) === target.targetSource) {
+      const columnId = target.read.columns[index - target.targetSource * SOURCE_STRIDE];
+      const position = table.columns.findIndex((def) => def.id === columnId);
+      const def = table.columns[position];
+      if (def === undefined) throw new PlanningError(`column "${name}" vanished`, "XX000");
+      return {
+        expr: column(position, def),
+        nullable: def.nullable,
+        big: def.type.kind === "int64",
+      };
+    }
+    passthrough.push(typed);
+    return { ...typed, expr: column(width + passthrough.length - 1, typed.expr) };
   };
+  const scope = {
+    column: (reference) =>
+      own.column(reference) ?? affected(target.scope.column(reference), reference),
+    columnParts: (parts) =>
+      own.columnParts?.(parts) ?? affected(target.scope.columnParts?.(parts), parts.at(-1) ?? ""),
+  } satisfies Scope;
   const items: Array<{ name: string; typed: Typed }> = [];
+  const listed = new Map(returned.map(({ alias, expression }) => [alias, expression]));
   if (statement.returningItems !== undefined) {
     for (const item of statement.returningItems)
       items.push({
         name: item.alias,
-        typed: settle(lowerExpression(item.expression, scope, builder.state), builder.parameters),
+        typed: settle(
+          lowerExpression(listed.get(item.alias) ?? item.expression, scope, builder.state),
+          builder.parameters,
+        ),
       });
   } else if (statement.returning === "*") {
     for (const [position, def] of table.columns.entries())
@@ -615,25 +670,55 @@ function returningWithSources(
           big: def.type.kind === "int64",
         },
       });
+    const all = expandWildcards([...returned], target.from, target.block);
+    for (const { alias, expression } of all.slice(table.columns.length)) {
+      const typed = settle(
+        lowerExpression(expression, target.scope, builder.state),
+        builder.parameters,
+      );
+      passthrough.push(typed);
+      items.push({
+        name: alias,
+        typed: { ...typed, expr: column(width + passthrough.length - 1, typed.expr) },
+      });
+    }
   } else if (statement.returning !== undefined) {
     for (const name of statement.returning) {
-      const typed = scope.column(name);
+      const source = listed.get(name);
+      const typed =
+        source === undefined
+          ? scope.columnParts([name])
+          : settle(lowerExpression(source, scope, builder.state), builder.parameters);
       if (typed === undefined) throw new PlanningError(`column "${name}" does not exist`, "42703");
       items.push({ name, typed });
     }
   } else return { returning: null, passthrough };
-  return {
-    returning: {
-      exprs: items.map((item) => item.typed.expr),
-      columns: items.map(({ name, typed }) => ({
-        name,
-        type: typed.expr.type,
-        nullable: typed.nullable,
-        big: typed.big,
-      })),
-    },
-    passthrough,
-  };
+  return { returning: returnedColumns(items), passthrough };
+}
+
+/**
+ * What RETURNING reads that the preparation of the sources has to see: their columns for `*`, and
+ * the names that a column list gives them, which are gone after it.
+ */
+function returnedOfSources(statement: Update | Delete, table: TableDef): readonly SelectItem[] {
+  const { from, returning, returningItems } = statement;
+  if (from === undefined) return [];
+  if (statement.returningSources === true)
+    return [{ expression: { kind: "wildcard" }, alias: "*" }];
+  if (![from.base, ...from.joins].some(({ columnAliases }) => columnAliases !== undefined))
+    return [];
+  if (returningItems?.some(({ expression }) => containsSubquery(expression)) === true)
+    throw unsupported("subquery", "a subquery in RETURNING beside a source with a column list");
+  if (returningItems !== undefined)
+    return returningItems.map(({ expression, alias }) => ({ expression, alias }));
+  const names = returning === undefined || returning === "*" ? [] : returning;
+  return names
+    .filter((name) => !table.columns.some((def) => def.name === name))
+    .map((name) => {
+      const expression: Expression = { kind: "column", reference: name };
+      rememberIdentifierSource(expression, [name], [true]);
+      return { expression, alias: name };
+    });
 }
 
 function prepareMutationSubqueries(
@@ -642,6 +727,7 @@ function prepareMutationSubqueries(
   predicates: readonly Predicate[],
   sources: MutationSources | undefined,
   builder: PlanBuilder,
+  returns: readonly SelectItem[],
   assignments: ReadonlyArray<Update["assignments"][number]> = [],
 ): {
   readonly predicates: readonly Predicate[];
@@ -649,6 +735,8 @@ function prepareMutationSubqueries(
   readonly extraJoins: readonly JoinPlan[];
   readonly assignments: ReadonlyArray<Update["assignments"][number]>;
   readonly discardedExists: readonly CompiledQuery[];
+  /** What `RETURNING *` returns of a target with sources: the wildcard, or its columns. */
+  readonly returned: readonly SelectItem[];
 } {
   if (sources?.joins.some((join) => join.full === true) === true) {
     throw new PlanningError(
@@ -656,38 +744,53 @@ function prepareMutationSubqueries(
       "0A000",
     );
   }
+  const catalogColumns = statementCatalog(builder.catalog, builder.ctes).columns;
+  if (sources !== undefined)
+    completeColumnLists(sources, (name) => catalogColumns.get(name), blockOutputColumns);
   const baseJoins: JoinPlan[] =
     sources === undefined ? [] : [crossJoinPlan(sources.base), ...sources.joins];
   const synthetic: CompiledQuery = {
     sql: "(modify)",
-    base: { table: table.name, alias: alias ?? table.name },
+    base: targetEntry(table, alias),
     joins: baseJoins,
-    select:
-      assignments.length === 0
-        ? [{ expression: { kind: "literal", value: 1 }, alias: "u0" }]
+    select: [
+      ...(assignments.length === 0
+        ? [{ expression: { kind: "literal" as const, value: 1 }, alias: "u0" }]
         : assignments.map((assignment, index) => ({
             expression: isUpdateDefaultAssignment(assignment.expression)
-              ? { kind: "literal", value: null }
+              ? { kind: "literal" as const, value: null }
               : assignment.expression,
             alias: `u${String(index)}`,
-          })),
+          }))),
+      ...returns,
+    ],
     predicates: [...predicates, ...(sources?.predicates ?? [])],
     groupBy: [],
     having: [],
     orderBy: [],
+    // A `*` over USING or NATURAL has each column they join by once, as in a SELECT.
+    ...(returns.some(({ expression }) => expression.kind === "wildcard") &&
+    sources?.joins.some((join) => join.using !== undefined || join.natural === true) === true
+      ? { pendingSelectShape: { distinct: false } }
+      : {}),
   };
   const hasDerivedOrNatural =
     sources !== undefined &&
     ([sources.base, ...sources.joins].some(
       (source) =>
+        // A view.
+        (source.derived === undefined && builder.catalog.tableByName(source.table) === undefined) ||
+        source.columnAliases !== undefined ||
         source.derived !== undefined ||
         source.union !== undefined ||
         source.windowed !== undefined ||
-        source.recursive !== undefined,
+        source.recursive !== undefined ||
+        source.cte !== undefined,
     ) ||
       sources.joins.some((join) => join.natural === true));
-  const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedOrNatural;
-  const catalogColumns = frontEndCatalog(builder.catalog).columns;
+  const needsPrepare = blockHasSubqueries(synthetic) || hasDerivedOrNatural || returns.length > 0;
+  const returnedOf = (prepared: CompiledQuery): readonly SelectItem[] =>
+    returns.length > 0 ? prepared.select.slice(Math.max(1, assignments.length)) : [];
   if (sources !== undefined) {
     recordJoinScopes(synthetic, recordedJoinScopesOf(sources.base));
   }
@@ -704,9 +807,10 @@ function prepareMutationSubqueries(
         extraJoins: scoped.joins,
         assignments,
         discardedExists: [],
+        returned: [],
       };
     }
-    const prepared = prepareQuery(scoped, builder.catalog, { nested: true });
+    const prepared = prepareQuery(scoped, builder.catalog, { nested: true, ctes: builder.ctes });
     return {
       predicates: prepared.predicates,
       sources: undefined,
@@ -720,14 +824,22 @@ function prepareMutationSubqueries(
             },
       ),
       discardedExists: discardedExistsOf(prepared),
+      returned: returnedOf(prepared),
     };
   }
   if (!needsPrepare) {
     validateRecordedJoinScopes(synthetic, catalogColumns, true);
-    return { predicates, sources, extraJoins: [], assignments, discardedExists: [] };
+    return {
+      predicates,
+      sources,
+      extraJoins: [],
+      assignments,
+      discardedExists: [],
+      returned: [],
+    };
   }
   markMutationBaseExcludedFromJoins(synthetic, baseJoins.length);
-  const prepared = prepareQuery(synthetic, builder.catalog, { nested: true });
+  const prepared = prepareQuery(synthetic, builder.catalog, { nested: true, ctes: builder.ctes });
   return {
     predicates: prepared.predicates,
     sources: undefined,
@@ -741,8 +853,12 @@ function prepareMutationSubqueries(
           },
     ),
     discardedExists: discardedExistsOf(prepared),
+    returned: returnedOf(prepared),
   };
 }
+
+const hasQueries = ({ initPlans, ftsQueries }: PlanBuilder): boolean =>
+  initPlans.length > 0 || ftsQueries.length > 0;
 
 export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWrite {
   builder.catalogDeclarations?.(statement as unknown as CompiledQuery);
@@ -753,6 +869,7 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
     statement.predicates,
     statement.from,
     builder,
+    returnedOfSources(statement, table),
     statement.assignments,
   );
   const updateAssignments = prepared.assignments;
@@ -791,12 +908,21 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
   const dependents = table.columns
     .filter((def) => def.generatedSql !== null)
     .map((def) => ({ def, value: { expr: nullLiteral(def.type), nullable: true, big: false } }));
-  const { returning, passthrough } = returningWithSources(statement, table, target, builder);
+  const { returning, passthrough } = returningWithSources(
+    statement,
+    table,
+    target,
+    builder,
+    prepared.returned,
+  );
+  const forTriggers = triggersNeedOldRow(builder.catalog, table.id, "update", hasQueries(builder));
   const oldRow =
-    returning === null && dependents.length === 0 && table.checks.length === 0
+    returning === null && dependents.length === 0 && table.checks.length === 0 && !forTriggers
       ? []
       : table.columns.map((def) => {
-          const value = target.scope.column(`${statement.alias ?? table.name}.${def.name}`);
+          const value = target.scope.column(
+            `${statement.alias ?? entryName(table.name)}.${def.name}`,
+          );
           if (value === undefined) throw new PlanningError(`column ${def.name} vanished`, "XX000");
           return value;
         });
@@ -866,9 +992,11 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
         id: builder.id(),
         kind: "update",
         tableId: table.id,
-        usesRules: builder.catalog.tables.some(
-          (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
-        ),
+        usesRules:
+          forTriggers ||
+          builder.catalog.tables.some(
+            (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
+          ),
         deferGenerated: table.columns.some((def) => def.generatedSql !== null),
         input,
         assigned: [...assigned, ...dependents].map((entry) => entry.def.id),
@@ -899,6 +1027,7 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
     statement.predicates,
     statement.from,
     builder,
+    returnedOfSources(statement, table),
   );
   const target = targetRows(
     table,
@@ -909,12 +1038,21 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
     prepared.extraJoins,
   );
   validateDiscardedExists(prepared.discardedExists, target.scope, builder);
-  const { returning, passthrough } = returningWithSources(statement, table, target, builder);
+  const { returning, passthrough } = returningWithSources(
+    statement,
+    table,
+    target,
+    builder,
+    prepared.returned,
+  );
+  const forTriggers = triggersNeedOldRow(builder.catalog, table.id, "delete", hasQueries(builder));
   const oldRow =
-    returning === null
+    returning === null && !forTriggers
       ? []
       : table.columns.map((def) => {
-          const value = target.scope.column(`${statement.alias ?? table.name}.${def.name}`);
+          const value = target.scope.column(
+            `${statement.alias ?? entryName(table.name)}.${def.name}`,
+          );
           if (value === undefined) throw new PlanningError(`column ${def.name} vanished`, "XX000");
           return value;
         });
@@ -950,9 +1088,11 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
         id: builder.id(),
         kind: "delete",
         tableId: table.id,
-        usesRules: builder.catalog.tables.some(
-          (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
-        ),
+        usesRules:
+          forTriggers ||
+          builder.catalog.tables.some(
+            (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
+          ),
         deferGenerated: table.columns.some((def) => def.generatedSql !== null),
         input,
         assigned: [],
@@ -960,6 +1100,9 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
         uniqueTargets: statement.from === undefined,
         onConflict: null,
         returning: returning?.exprs ?? null,
+        ...(statement.predicates.length === 0 && statement.from === undefined && returning === null
+          ? { everyRow: true }
+          : {}),
         ...(oldRow.length === 0 ? {} : { oldRow: true }),
         ...(passthrough.length === 0 ? {} : { passthrough: passthrough.length }),
         output: outputColumns(returning?.columns ?? []),
@@ -972,44 +1115,101 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
 }
 
 /**
+ * `statement` with an alias of its own for each entry of a subquery that a name of the target or the
+ * source passes over (engine/alias-scopes.ts), as `prepareQuery` does for the other statements.
+ */
+function separateMergeAliases(
+  statement: Merge,
+  source: TableSource,
+  target: TableSource,
+  builder: PlanBuilder,
+): Merge {
+  const holds = ({ action, condition }: Merge["branches"][number]): boolean =>
+    (condition !== undefined && containsSubquery(condition)) ||
+    (action.kind === "insert" && action.values.some(containsSubquery)) ||
+    (action.kind === "update" &&
+      action.assignments.some(({ expression }) => containsSubquery(expression)));
+  if (!containsSubquery(statement.on) && !statement.branches.some(holds)) return statement;
+  const written: Expression[] = [];
+  const read = (each: (expression: Expression) => Expression): Merge => ({
+    ...statement,
+    on: each(statement.on),
+    branches: statement.branches.map((branch) => {
+      const { action, condition } = branch;
+      const when = condition === undefined ? {} : { condition: each(condition) };
+      if (action.kind === "insert")
+        return { ...branch, ...when, action: { ...action, values: action.values.map(each) } };
+      if (action.kind !== "update") return { ...branch, ...when };
+      const assignments = action.assignments.map(({ column: name, expression }) => ({
+        column: name,
+        expression: each(expression),
+      }));
+      return { ...branch, ...when, action: { ...action, assignments } };
+    }) as Merge["branches"],
+  });
+  read((expression) => {
+    written.push(expression);
+    return expression;
+  });
+  const plan: CompiledQuery = {
+    sql: "(merge)",
+    base: source,
+    joins: [crossJoinPlan(target)],
+    select: written.map((expression, at) => ({ expression, alias: `m${String(at)}` })),
+    predicates: [],
+    groupBy: [],
+    having: [],
+    orderBy: [],
+  };
+  const { columns } = statementCatalog(builder.catalog, builder.ctes);
+  const columnsOf = (name: string): readonly string[] | undefined => columns.get(name);
+  // The names alone in an ON mean what it can see, or the outer row.
+  const separated = qualifyCorrelatedReferences(
+    separateAliases(bindCteScopes(plan, columnsOf), columnsOf),
+    columns,
+  );
+  let at = 0;
+  return read((expression) => separated.select[at++]?.expression ?? expression);
+}
+
+/**
  * MERGE (ir.ts `MergeSpec`): the source LEFT JOIN the target on the match condition, laid out as
  * [source columns…, target locator, target row in catalog order]. Each WHEN clause is a
  * `MergeAction` in order; values are assignment-cast to their columns, and values of earlier
  * columns are read as input columns (`width + i`, ir.ts), so generated columns never evaluate an
  * assigned value twice. A target row matched by two source rows is 21000 (`onRepeat: "error"`).
  */
-export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite {
-  const table = targetTable(statement.table, builder);
+export function lowerMerge(written: Merge, builder: PlanBuilder): LoweredWrite {
+  const table = targetTable(written.table, builder);
+  const { alias, table: name, sql, columnAliases } = written.source;
+  const plain = columnAliases === undefined;
+  const named = quoteSqlIdentifier(name ?? "");
   const source: TableSource =
-    statement.source.sql !== undefined
-      ? {
+    plain && name !== undefined && builder.catalog.tableByName(name) !== undefined
+      ? { table: name, alias }
+      : {
           table: mint("merge source"),
-          alias: statement.source.alias,
+          alias,
           derived: prepareQuery(
-            parseQuery(statement.source.sql, { nested: true }),
-            builder.catalog,
-            { nested: true },
-          ),
-        }
-      : builder.catalog.tableByName(statement.source.table ?? "") !== undefined
-        ? { table: statement.source.table ?? "", alias: statement.source.alias }
-        : {
-            table: mint("merge source"),
-            alias: statement.source.alias,
-            derived: prepareQuery(
-              parseQuery(
-                `SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`,
-                {
-                  nested: true,
-                },
-              ),
-              builder.catalog,
+            parseQuery(
+              plain
+                ? (sql ?? `SELECT * FROM ${named}`)
+                : `SELECT * FROM ${sql === undefined ? named : `(${sql}\n)`} AS ${quoteSqlIdentifier(alias)}(${columnAliases.map(quoteSqlIdentifier).join(", ")})`,
               { nested: true },
             ),
-          };
+            builder.catalog,
+            { nested: true, ctes: builder.ctes },
+          ),
+        };
+  markExplicitSourceAlias(source);
+  const statement = separateMergeAliases(
+    written,
+    source,
+    targetEntry(table, written.alias),
+    builder,
+  );
   const targetJoin: JoinPlan = {
-    table: table.name,
-    alias: statement.alias,
+    ...targetEntry(table, statement.alias),
     kind: "left",
     left: { kind: "literal", value: null },
     right: { kind: "literal", value: null },
@@ -1099,10 +1299,13 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
         },
       };
     }
+    // Values without a column list fill the first columns, as in INSERT.
     const names =
       branch.action.columns.length > 0
         ? branch.action.columns
-        : table.columns.map((def) => def.name);
+        : table.columns.slice(0, branch.action.values.length).map((def) => def.name);
+    if (branch.action.values.length > names.length)
+      throw new PlanningError("INSERT has more expressions than target columns", "42601");
     const supplied = new Map<number, Typed>();
     for (const [index, name] of names.entries()) {
       const def = columnNamed(table, name);
@@ -1482,7 +1685,7 @@ export function lowerBatchWrite(
       arbiters: [primary.id],
       indexId: primary.id,
       action: "update",
-      // The supplied columns, then the generated columns that read them (finding 6).
+      // The supplied columns, then the generated columns that read them.
       assignments: conflictAssignments(table, supplied, [table.name], builder),
       where: null,
     };

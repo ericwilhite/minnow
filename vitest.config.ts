@@ -3,7 +3,6 @@ import { availableParallelism } from "node:os";
 import { configDefaults, defineConfig } from "vitest/config";
 import DurationSequencer from "./scripts/test-shards.ts";
 
-const maintenanceWorkload = "packages/core/src/engine/maintenance-under-load.test.ts";
 const modifyPressureWorkload = "packages/core/src/next/testing/modify-large-targets.test.ts";
 /**
  * The preparation scaling check samples allocation with V8's optimizing tiers off and constant
@@ -71,6 +70,14 @@ export default defineConfig({
         find: /^@electric-sql\/pglite$/u,
         replacement: fileURLToPath(new URL("./scripts/pglite-snapshot.client.ts", import.meta.url)),
       },
+      // A property whose pinned examples leave no random run throws
+      // (scripts/fast-check-draws.client.ts).
+      {
+        find: /^fast-check$/u,
+        replacement: fileURLToPath(
+          new URL("./scripts/fast-check-draws.client.ts", import.meta.url),
+        ),
+      },
     ],
   },
   test: {
@@ -100,6 +107,8 @@ export default defineConfig({
       MINNOW_RETRY_GUARD: "64",
       MINNOW_REQUIRE_HOLDER_REPORTS: "1",
       MINNOW_VERIFY_KNOT_CACHE: "1",
+      // An instrumented run: a test of wall-clock bounds may allow for V8 coverage's slowdown.
+      MINNOW_COVERAGE_RUN: process.argv.some((arg) => arg.startsWith("--coverage")) ? "1" : "",
     },
     projects: [
       {
@@ -113,18 +122,13 @@ export default defineConfig({
           ],
           exclude: [
             ...configDefaults.exclude,
-            maintenanceWorkload,
-            // Wall-clock stalls run unchanged in the isolated one-worker CI project.
-            "packages/core/src/engine/event-loop-latency.test.ts",
             modifyPressureWorkload,
             preparationScaling,
             reachUnions,
           ],
-          // `npm run test:packed`: every segment the engine can pack is packed.
           setupFiles: [
-            ...(process.env.MINNOW_FORCE_PACKING === "1"
-              ? ["scripts/forced-packing.setup.ts"]
-              : []),
+            // A decode takes no more than was reserved for it.
+            "scripts/column-target.setup.ts",
             // A governor wait with no progress for this long fails, naming every holder.
             ...(process.env.MINNOW_GOVERNOR_STALL_MS ? ["scripts/governor-stall.setup.ts"] : []),
           ],
@@ -135,25 +139,13 @@ export default defineConfig({
       {
         extends: true,
         test: {
-          name: "maintenance",
-          include: [maintenanceWorkload],
-          // The 20,000-row update loop drives its own writer/maintenance concurrency. Running
-          // unrelated database simulators beside it under coverage exhausted its existing CI
-          // deadline. Run the unchanged workload alone, then merge coverage from both projects.
-          fileParallelism: false,
-          sequence: { groupOrder: 2 },
-        },
-      },
-      {
-        extends: true,
-        test: {
           name: "modify-pressure",
           include: [modifyPressureWorkload],
-          // Complete histories retain their own 120s cancellation/cleanup deadline. As with
-          // maintenance, isolate this bounded-cap campaign from unrelated database suites;
-          // its rows, seeds, differential checks and memory cap stay unchanged.
+          // Complete histories retain their own 120s cancellation/cleanup deadline. Isolate this
+          // bounded-cap campaign from unrelated database suites; its rows, seeds, differential
+          // checks and memory cap stay unchanged.
           fileParallelism: false,
-          sequence: { groupOrder: 3 },
+          sequence: { groupOrder: 2 },
         },
       },
       {
@@ -210,12 +202,18 @@ export default defineConfig({
         "packages/core/src/next/write/crash-sweep.test-support.ts",
         "packages/core/src/next/write/directory-publication-compat.test-support.ts",
         "packages/core/src/next/testing/prototype-runs.test-support.ts",
-        "packages/core/src/engine/event-loop-work.test-support.ts",
-        "packages/core/src/engine/event-loop-stalls.test-support.ts",
-        "packages/core/src/engine/sql-regex-parent.test-support.ts",
+        "packages/core/src/next/testing/index-root-generated.test-support.ts",
+        "packages/core/src/testing/next-driver.ts",
         "packages/core/src/testing/reach-union.ts",
         "packages/core/src/testing/reach-unions.ts",
         "packages/core/src/testing/directory-compat-seeds.test-support.ts",
+        "packages/core/src/next/exec/agg/restored-fixture.test-support.ts",
+        "packages/core/src/next/exec/agg/operator.test-support.ts",
+        "packages/core/src/next/testing/json-pressure.test-support.ts",
+        "packages/core/src/next/async.test-support.ts",
+        "packages/core/src/next/testing/sql-assert.test-support.ts",
+        "packages/core/src/next/testing/progress-pressure.test-support.ts",
+        "packages/react/src/worker-fixture.test.fixture.ts",
       ],
       /**
        * A ratchet, not a target. Each floor sits just under what the suite measured when it was

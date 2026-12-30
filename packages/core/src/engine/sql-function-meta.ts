@@ -1,12 +1,8 @@
-/**
- * Arity and return-kind metadata for table-driven scalar functions, kept separate from the 0.x
- * runtime evaluators in `sql-functions.ts` so the shared SQL parser does not retain 0.x scalar
- * implementations when bundled for the 1.0 engine.
- */
-export type SimpleScalarResult =
+/** The number of arguments and the kind of result of the simple scalar functions. */
+type SimpleScalarResult =
   "string" | "number" | "boolean" | "datetime" | "date" | "interval" | "argument";
 
-export interface SimpleScalarFunctionMeta {
+interface SimpleScalarFunctionMeta {
   readonly minArgs: number;
   readonly maxArgs: number;
   /** The output type; "argument" carries the first argument's type through. */
@@ -59,6 +55,7 @@ export const simpleScalarFunctionMeta: ReadonlyMap<string, SimpleScalarFunctionM
   ["TO_HEX", { minArgs: 1, maxArgs: 1, returns: "string" }],
   ["QUOTE_LITERAL", { minArgs: 1, maxArgs: 1, returns: "string" }],
   ["QUOTE_IDENT", { minArgs: 1, maxArgs: 1, returns: "string" }],
+  ["MINNOW_LIKE_ESCAPE", { minArgs: 2, maxArgs: 2, returns: "string" }],
   ["MINNOW_REGEX_MATCH", { minArgs: 3, maxArgs: 3, returns: "boolean" }],
   ["EXP", { minArgs: 1, maxArgs: 1, returns: "number" }],
   ["LN", { minArgs: 1, maxArgs: 1, returns: "number" }],
@@ -86,5 +83,8 @@ export const simpleScalarFunctionMeta: ReadonlyMap<string, SimpleScalarFunctionM
   ["TO_TIMESTAMP", { minArgs: 1, maxArgs: 2, returns: "datetime" }],
   ["MAKE_DATE", { minArgs: 3, maxArgs: 3, returns: "date" }],
   ["MAKE_TIMESTAMP", { minArgs: 6, maxArgs: 6, returns: "datetime" }],
+  /** `date_add(value, interval)` as written; a third argument names a time zone. */
+  ["MINNOW_DATE_ADD", { minArgs: 2, maxArgs: 3, returns: "datetime" }],
+  ["DATE_SUBTRACT", { minArgs: 2, maxArgs: 3, returns: "datetime" }],
   ["AGE", { minArgs: 2, maxArgs: 2, returns: "interval" }],
 ]);

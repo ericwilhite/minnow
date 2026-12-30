@@ -3,7 +3,7 @@
  * strings, byte comparison for equality and C-collation order, and the one place a stored value
  * becomes a JS string.
  *
- * Contract (DECISIONS.md C8): equality and hashing of text are on bytes, and the default order
+ * Contract: equality and hashing of text are on bytes, and the default order
  * is byte order (PostgreSQL's C collation, = code point order). An explicit ICU collation orders
  * by query-wide ranks computed with `Intl.Collator` (ties broken by bytes), or, when the distinct
  * values do not fit the grant, by an external comparison sort; neither derives sort-key bytes,
@@ -13,6 +13,12 @@
 import { BATCH_TARGET_BYTES, type VectorData } from "./vector.js";
 import { encodeUtf8Into, utf8Length } from "../utf8.js";
 export { utf8Length } from "../utf8.js";
+
+/**
+ * Maximum byte length copied with a JS byte loop instead of `Uint8Array.set(subarray)`.
+ * Below this threshold, avoiding a per-value `subarray` view wins; above it, native `set` wins.
+ */
+export const SHORT_COPY_BYTES = 64;
 
 type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
@@ -56,6 +62,8 @@ export interface ByteCharge {
   preflightAllocation?(bytes: number, optionalBytes?: number): void;
   allocate(bytes: number): boolean;
   free(bytes: number): void;
+  /** Live bytes currently charged against the underlying grant, when backed by one. */
+  readonly allocated?: number;
 }
 
 /**
@@ -199,17 +207,6 @@ export function valueLength(data: VarlenData, index: number): number {
   return (data.offsets[index + 1] ?? 0) - (data.offsets[index] ?? 0);
 }
 
-/** Byte equality of slot `i` of `left` and slot `j` of `right`. */
-export function varlenEqual(left: VarlenData, i: number, right: VarlenData, j: number): boolean {
-  const leftStart = left.offsets[i] ?? 0;
-  const length = (left.offsets[i + 1] ?? 0) - leftStart;
-  const rightStart = right.offsets[j] ?? 0;
-  if ((right.offsets[j + 1] ?? 0) - rightStart !== length) return false;
-  for (let k = 0; k < length; k++)
-    if (left.bytes[leftStart + k] !== right.bytes[rightStart + k]) return false;
-  return true;
-}
-
 /** Unsigned byte order (= code point order for UTF-8, PostgreSQL's C collation): −1, 0, 1. */
 export function compareBytes(
   left: Uint8Array,
@@ -226,6 +223,34 @@ export function compareBytes(
   }
   const difference = leftEnd - leftStart - (rightEnd - rightStart);
   return difference === 0 ? 0 : difference < 0 ? -1 : 1;
+}
+
+/**
+ * Writes `base + i` to `out[at …]` for each value `i` of `[from, to)` whose bytes are `value`, and
+ * returns how many. Compared from the end: values of one column often start alike.
+ */
+export function findBytes(
+  bytes: Uint8Array,
+  offsets: Int32Array | Uint8Array | Uint16Array | Uint32Array,
+  value: Uint8Array,
+  from: number,
+  to: number,
+  out: Uint16Array,
+  at: number,
+  base: number,
+): number {
+  const size = value.length;
+  let count = 0;
+  let end = offsets[from] ?? 0;
+  for (let i = from; i < to; i++) {
+    const start = end;
+    end = offsets[i + 1] ?? 0;
+    if (end - start !== size) continue;
+    let k = size - 1;
+    while (k >= 0 && bytes[start + k] === value[k]) k--;
+    if (k < 0) out[at + count++] = base + i;
+  }
+  return count;
 }
 
 /**

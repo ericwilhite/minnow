@@ -8,13 +8,9 @@ import {
   JSON_EXTRACTION_REACH,
   JSON_VALIDATION_REACH,
   JSON_MATERIALIZED_REACH,
-  JSON_CURRENT_LEXICAL_REACH,
   JSON_KEY_TYPES_REACH,
   JSON_PARAMETER_ENVELOPE_REACH,
 } from "../../testing/reach.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
-import { currentJsonNumberText, QUERY_DIVERGENCES } from "./divergences.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 let pg: PGlite, core: StorageCore;
@@ -195,12 +191,9 @@ it("retains document bytes through stored, VALUES, view and CASE sources", async
     if (!("batches" in paramResult)) throw new Error(`Expected JSON parameter rows: ${sql}`);
     expect(oracleRows(paramResult), sql).toEqual((await pg.query(sql, ['{"n":42.00}'])).rows);
   }
-  expect(
-    () => core.prepare("SELECT (doc || doc)::json ->> 'n' FROM json_source"),
-    "unbounded concat document",
-  ).toThrow(
-    expect.objectContaining({ sqlState: "0A000", stage: "execute", construct: "function" }),
-  );
+  const computed = "SELECT (doc || doc)::json ->> 'n' AS j FROM json_source";
+  await expect(pg.query(computed)).rejects.toMatchObject({ code: "22P02" });
+  await expect(core.execute(computed)).rejects.toMatchObject({ sqlState: "22P02" });
   const binarySql = "SELECT '{\"n\":1}'::jsonb ->> 'n' AS j";
   const binaryResult = await core.execute(binarySql);
   if (!("batches" in binaryResult)) throw new Error("Expected JSONB rows");
@@ -259,7 +252,7 @@ it.each(seedsFor("next-json-runtime-validation", [0xb644, 0xb645]))(
 );
 
 it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
-  "refuses front-end JSON materialization without exact source text (seed %i)",
+  "reads the JSON of a constant JSON_TABLE with the spelling of its numbers, as PG, and refuses a document of a row (seed %i)",
   async (seed) => {
     const reach = createReach<string>("Materialized JSON boundary", JSON_MATERIALIZED_REACH);
     const examples: Array<[number, number, boolean]> = [
@@ -277,25 +270,23 @@ it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
           reach.beginHistory();
           const number = String(value) + "." + "0".repeat(scale),
             document = '{"n":' + number + "}";
-          const source = `JSON_TABLE(${quote('[{"v":' + document + "}]")},'$[*]' COLUMNS(v JSON PATH '$.v')) q`;
-          const sql = cte
-            ? `WITH src AS (SELECT v FROM ${source}) SELECT v ->> 'n' AS j FROM src`
-            : `SELECT v ->> 'n' AS j FROM ${source}`;
+          const constant = quote('[{"v":' + document + "}]");
+          const from = (table: string): string =>
+            cte
+              ? `WITH src AS (SELECT v FROM ${table}) SELECT v ->> 'n' AS j FROM src`
+              : `SELECT v ->> 'n' AS j FROM ${table}`;
+          const source = (text: string): string =>
+            `JSON_TABLE(${text},'$[*]' COLUMNS(v JSON PATH '$.v')) q`;
+          const sql = from(source(constant));
           expect((await pg.query(sql)).rows).toEqual([{ j: number }]);
-          let refusal: unknown;
-          try {
-            core.prepare(sql);
-          } catch (error) {
-            refusal = error;
-          }
-          expect(refusal).toMatchObject({
-            name: "UnsupportedPlanError",
-            stage: "lower",
-            construct: "function",
-            sqlState: "0A000",
-          });
-          if (!(refusal instanceof Error)) throw new Error("Expected a typed refusal");
-          expect(refusal.message).toContain("source spelling");
+          const result = await core.execute(sql);
+          if (!("batches" in result)) throw new Error("Expected JSON_TABLE rows");
+          expect(oracleRows(result), sql).toEqual([{ j: number }]);
+          const ofRow = from(`(SELECT ${constant}::text AS doc) d, ${source("d.doc")}`);
+          expect((await pg.query(ofRow)).rows).toEqual([{ j: number }]);
+          expect(() => core.prepare(ofRow)).toThrow(
+            expect.objectContaining({ name: "PlanningError", sqlState: "0A000" }) as Error,
+          );
           reach.reach(cte ? "CTE" : "direct");
           reach.reach("typed refusal");
           if (value < 0) reach.reach("negative");
@@ -310,58 +301,31 @@ it.each(seedsFor("next-json-materialized-refusal", [0xb646, 0xb647]))(
 );
 
 it.each(seedsFor("next-json-current-lexical", [0xb64a, 0xb64b]))(
-  "registers only the independently witnessed current-engine number normalization (seed %i)",
+  "keeps the zeros of a JSON decimal as PostgreSQL does (seed %i)",
   async (seed) => {
-    const current = new MinnowDatabase(new MemoryBlockStore(), {
-      autoCompact: false,
-      autoCollect: false,
-    });
-    const reach = createReach<string>("Current JSON lexical witness", JSON_CURRENT_LEXICAL_REACH);
+    const reach = createReach<string>("JSON decimal text", ["zero", "negative", "positive"]);
     const examples: Array<[number, number]> = [
       [0, 1],
       [-7, 2],
       [42, 6],
     ];
-    try {
-      await fc.assert(
-        fc.asyncProperty(
-          fc.integer({ min: -100000, max: 100000 }),
-          fc.integer({ min: 1, max: 6 }),
-          async (value, scale) => {
-            reach.beginHistory();
-            const source = String(value) + "." + "0".repeat(scale);
-            const sql = `SELECT ${quote('{"n":' + source + "}")}::json ->> 'n' AS j`;
-            const native = await core.execute(sql);
-            if (!("batches" in native)) throw new Error("Expected JSON rows");
-            const authority = (await pg.query(sql)).rows;
-            expect(oracleRows(native)).toEqual(authority);
-            const canonical = (
-              await pg.query<Record<string, unknown>>(`SELECT (${String(value)}::int4)::text AS j`)
-            ).rows;
-            const legacy = (await current.query(sql)).rows;
-            expect(legacy).toEqual(canonical);
-            expect(legacy).not.toEqual(authority);
-            const plan = core.prepare(sql).plan;
-            const id = currentJsonNumberText(plan, legacy, oracleRows(native), canonical);
-            expect(QUERY_DIVERGENCES.find((entry) => entry.id === id)?.authority).toContain(
-              "PostgreSQL",
-            );
-            expect(
-              currentJsonNumberText(plan, [{ j: "wrong" }], oracleRows(native), canonical),
-            ).toBeNull();
-            expect(currentJsonNumberText(plan, legacy, [{ j: "wrong" }], canonical)).toBeNull();
-            reach.reach(value === 0 ? "zero" : value < 0 ? "negative" : "positive");
-            reach.reach("exact PG result");
-            reach.reach("canonical PG witness");
-            reach.reach("wrong value rejected");
-          },
-        ),
-        { seed, numRuns: 40 + examples.length, examples },
-      );
-      reach.assertReached();
-    } finally {
-      await current.close();
-    }
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: -100000, max: 100000 }),
+        fc.integer({ min: 1, max: 6 }),
+        async (value, scale) => {
+          reach.beginHistory();
+          const source = String(value) + "." + "0".repeat(scale);
+          const sql = `SELECT ${quote('{"n":' + source + "}")}::json ->> 'n' AS j`;
+          const native = await core.execute(sql);
+          if (!("batches" in native)) throw new Error("Expected JSON rows");
+          expect(oracleRows(native), sql).toEqual((await pg.query(sql)).rows);
+          reach.reach(value === 0 ? "zero" : value < 0 ? "negative" : "positive");
+        },
+      ),
+      { seed, numRuns: 40 + examples.length, examples },
+    );
+    reach.assertReached();
   },
   120000,
 );
@@ -406,7 +370,7 @@ it.each(seedsFor("next-json-key-types", [0xb64e, 0xb64f]))(
 );
 
 it.each(seedsFor("next-json-parameter-envelope", [0xb650, 0xb651]))(
-  "evaluates bound document parameters through projection aliases and keeps unbounded sources refused (seed %i)",
+  "evaluates bound document parameters through projection aliases, and computed documents (seed %i)",
   async (seed) => {
     const reach = createReach<string>("JSON parameter provenance", JSON_PARAMETER_ENVELOPE_REACH);
     const examples: Array<[number, number, boolean]> = [
@@ -437,18 +401,15 @@ it.each(seedsFor("next-json-parameter-envelope", [0xb650, 0xb651]))(
           const result = await core.execute(source, [document]);
           if (!("batches" in result)) throw new Error(`Expected JSON parameter rows: ${source}`);
           expect(oracleRows(result), source).toEqual(expected);
-          // Unbounded expanding expressions (text concat cast to raw JSON) remain refused.
-          expect(() => core.prepare("SELECT (doc || doc)::json ->> 'n' FROM json_source")).toThrow(
-            expect.objectContaining({
-              name: "UnsupportedPlanError",
-              stage: "execute",
-              construct: "function",
-              sqlState: "0A000",
-            }),
-          );
+          // A document computed from stored text has no bound before it runs; it parses all the same.
+          const computed = `SELECT ('[' || doc || ',' || doc || ']')::json -> 1 ->> 'n' AS n
+            FROM json_source ORDER BY id`;
+          const rows = await core.execute(computed);
+          if (!("batches" in rows)) throw new Error(`Expected rows: ${computed}`);
+          expect(oracleRows(rows)).toEqual((await pg.query(computed)).rows);
           reach.reach(["direct", "derived text", "CTE text", "VALUES text"][scope] ?? "");
           reach.reach(isNull ? "SQL NULL" : "decimal spelling");
-          reach.reach("typed bound refusal");
+          reach.reach("computed document");
         },
       ),
       { seed, numRuns: 40 + examples.length, examples },

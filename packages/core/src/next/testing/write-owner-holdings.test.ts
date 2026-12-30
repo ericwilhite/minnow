@@ -8,8 +8,8 @@ import {
   WRITE_PIN_HOLDINGS_REACH,
   WRITE_RECOVERY_HOLDINGS_REACH,
 } from "../../testing/reach.js";
-import { openNativeOwner } from "../owner/native-boot.js";
-import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
+import { openOwner } from "../owner/native-boot.js";
+import { SCRATCH_CONTROL_BYTES, SCRATCH_OWNER_BYTES } from "../spill/scratch-ranges.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { WriteCredits } from "../write/credits.js";
@@ -49,15 +49,15 @@ it("binds the storage floor and the owner's scratch control into write growth", 
     bound.mockRestore();
     retained.mockRestore();
   });
-  const owner = await openNativeOwner({
+  const owner = await openOwner({
     backend: new SimBackend(new SimDisk()),
     memoryLimitBytes: 64 << 20,
   });
   try {
-    expect(owners.map((source) => source())).toEqual([SCRATCH_CONTROL_BYTES]);
+    expect(owners.map((source) => source())).toEqual([SCRATCH_OWNER_BYTES]);
     const total = holdings.at(-1)?.() ?? 0;
     // Fixed slabs, the space's retained storage and the registered scratch control.
-    expect(total).toBeGreaterThan(FIXED_CACHE_BYTES + SCRATCH_CONTROL_BYTES);
+    expect(total).toBeGreaterThan(FIXED_CACHE_BYTES + SCRATCH_OWNER_BYTES);
   } finally {
     await owner.close();
   }
@@ -132,7 +132,7 @@ for (const seed of seedsFor("next-write-recovery-holdings", [47315, 47316]))
             await h.close();
             holdings.close();
           }
-          // A simulated crash abandons the old engine's grants, as a dead worker would.
+          // A simulated crash abandons the crashed owner's grants, as a dead worker would.
           if (mode === "reopen") {
             expect(h.governor.usedBytes).toBe(0);
             reach.reach("zero final charge");

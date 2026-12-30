@@ -7,15 +7,18 @@
  *   order correctly as int min/max).
  * - Floats: NaN equals NaN and is greater than every other value; −0 = 0.
  * - Decimal: by value across scales (1.50 = 1.5); NaN greatest, then +Infinity; −Infinity least.
- * - Text, bytes, uuid: unsigned byte order (the C collation, DECISIONS.md C8). A dictionary
+ * - Text, bytes, uuid: unsigned byte order (the C collation). A dictionary
  *   operand against a constant is compared once per dictionary entry and then mapped by code; two
  *   operands over the same dictionary compare codes for (in)equality.
  * - Bool: false < true.
- * Intervals use a separate exact 30-day-month comparator. Explicit ICU collations, enums ordered
- * by rank, JSON and arrays are not compiled here
- * yet (`compileCompare` throws `TypeError`, which the compiler reports as unsupported).
+ * - Enum: equality by the label's bytes, order by its declaration rank (enum-ranks.ts).
+ * Intervals use a separate exact 30-day-month comparator, and JSONB and arrays their own
+ * (structural-compare.ts). Explicit ICU collations are not compiled here yet (`compileCompare`
+ * throws `UnsupportedPlanError`).
  */
+import { EnumRanks } from "./enum-ranks.js";
 import { IntervalCompare } from "./interval-compare.js";
+import { compileStructuralCompare } from "./structural-compare.js";
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
 import { compareBytes } from "../../vector/varlen.js";
@@ -965,7 +968,7 @@ const COMPARABLE = new Set(["bool", "i32", "f64", "f32", "int64", "decimal", "va
 function checkComparable(type: PhysicalType, collation: string | null): void {
   if (collation !== null && collation !== "C" && collation !== "default")
     throw new UnsupportedPlanError(`comparison under collation ${collation}`);
-  if (type.kind === "enum" || type.kind === "json" || type.kind === "array")
+  if (type.kind === "json" || type.kind === "array")
     throw new UnsupportedPlanError(`${type.kind} comparison`);
   if (!COMPARABLE.has(layoutOf(type))) throw new UnsupportedPlanError(`${type.kind} comparison`);
 }
@@ -982,9 +985,18 @@ export function compileCompare(
     (collation === null || collation === "C" || collation === "default")
   )
     return new IntervalCompare(op, left, right, arena);
+  const structural = compileStructuralCompare(op, left, right, arena);
+  if (structural !== null) return structural;
   checkComparable(left.type, collation);
   if (layoutOf(left.type) !== layoutOf(right.type))
     throw new TypeError(`cannot compare ${left.type.kind} with ${right.type.kind}`);
+  if (left.type.kind === "enum" && right.type.kind === "enum" && op !== "=" && op !== "<>")
+    return new CompareNode(
+      op,
+      new EnumRanks(left, left.type, arena),
+      new EnumRanks(right, right.type, arena),
+      arena,
+    );
   return new CompareNode(op, left, right, arena);
 }
 
@@ -995,6 +1007,8 @@ export function compileDistinctFrom(
   arena: OutputArena,
 ): Compiled {
   if (left.type.kind === "interval") return new IntervalCompare("=", left, right, arena, negated);
+  const structural = compileStructuralCompare("=", left, right, arena, negated);
+  if (structural !== null) return structural;
   checkComparable(left.type, null);
   if (layoutOf(left.type) !== layoutOf(right.type))
     throw new TypeError(`cannot compare ${left.type.kind} with ${right.type.kind}`);

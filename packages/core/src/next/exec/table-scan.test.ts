@@ -12,6 +12,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   createReach,
+  SCAN_READ_AHEAD_REACH,
   SCAN_WINDOW_RESIDENCY_REACH,
   RESULT_OWNED_REACH,
   OUTPUT_CLASS_SCAN_REACH,
@@ -34,7 +35,7 @@ import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { ChunkReader } from "../page/reader.js";
 import { writeGroup, type TestValue } from "../page/test-support.js";
 import type { PhysicalType } from "../types.js";
-import type { ByteBudget } from "../access/space.js";
+import type { ByteBudget, SpaceReader } from "../access/space.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import {
   F64,
@@ -57,7 +58,7 @@ import {
 import { OutputArena } from "./kernels/vectors.js";
 import { andThen } from "./pushdown.js";
 import type { ChunkPages, ChunkReads, ColumnChunkRef } from "./scan.js";
-import { chunkReads } from "./scan.js";
+import { chunkReads, directChunkReads } from "./scan.js";
 import { TableScan, type ScanStats, type TableScanOptions } from "./table-scan.js";
 
 /** `xs[i]`, which must exist. */
@@ -246,6 +247,16 @@ function readsOver(space: MemoryExtentSpace): ChunkReads {
     open: (_pages, chunk, options) => ChunkReader.open(space.view({ cache: true }), chunk, options),
   };
 }
+
+/** Whether one read names a page twice. */
+const namesPageTwice = (refs: Parameters<SpaceReader["read"]>[0]): boolean =>
+  new Set(refs.map((ref) => ref.extent.offset + ref.offset)).size !== refs.length;
+
+/** Whether a budget's refusal is what failed the scan. */
+const outOfMemory = (error: unknown): boolean =>
+  error instanceof Error &&
+  (/was refused by (its|the scan's) grant/u.test(error.message) ||
+    ("code" in error && /BUDGET|DENIED|MEMORY|BOUNDARY/u.test(String(error.code))));
 
 /** A budget that counts what is held. */
 function counting(): ByteBudget & { held: number } {
@@ -499,6 +510,231 @@ describe("table scan: pushdown, gather and late materialization never change the
       );
     },
   );
+
+  // Law: reading ahead is optional (page/read-ahead.ts). Over a store whose reads cost a
+  // transaction, a scan gives the same rows, and is refused for memory only where the same scan
+  // without it is.
+  it.each(seedsFor("next-scan-read-ahead", [0xb2c1, 0xb2c2]))(
+    "reading ahead changes neither the rows nor what fits (seed %i)",
+    async (seed) => {
+      const reach = createReach("next-scan-read-ahead", SCAN_READ_AHEAD_REACH);
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 200, max: 6000 }),
+          fc.boolean(),
+          fc.boolean(),
+          fc.option(fc.integer({ min: 1, max: 300 }), { nil: null }),
+          fc.integer(),
+          async (count, longText, predatesLate, demand, inner) => {
+            reach.beginHistory();
+            const source = rowsOf(mulberry32(inner), count, longText);
+            const space = new MemoryExtentSpace();
+            const table: TableSnapshot = {
+              tableId: 9,
+              schemaVersion: 1,
+              columns: DEFS,
+              liveRowCount: count,
+              segments: [await groupSegment(0, source, new Set(), predatesLate, space)],
+            };
+            const want = source.map((row) => expectedRow(row, predatesLate));
+            const run = async (transactional: boolean, limit: number) => {
+              let ahead = 0;
+              const budget = {
+                held: 0,
+                peak: 0,
+                allocate(bytes: number) {
+                  if (budget.held + bytes > limit) {
+                    if (ahead > 0) reach.reach("refusal beside pages read ahead");
+                    return false;
+                  }
+                  budget.held += bytes;
+                  budget.peak = Math.max(budget.peak, budget.held);
+                  return true;
+                },
+                free(bytes: number) {
+                  budget.held -= bytes;
+                },
+              };
+              const stored = space.view({ cache: false });
+              const pages: SpaceReader = {
+                ...(transactional ? { transactionalReads: true } : {}),
+                peek: () => null,
+                async read(refs, options) {
+                  const lease = await stored.read(refs, options);
+                  if (options.site !== "read-ahead") return lease;
+                  reach.reach("pages read ahead");
+                  if (refs.length > 2) reach.reach("several pages in one read");
+                  ahead += 1;
+                  return {
+                    bytes: lease.bytes,
+                    release() {
+                      ahead -= 1;
+                      lease.release();
+                    },
+                  };
+                },
+              };
+              if (demand !== null) reach.reach("row demand");
+              let rows: unknown[][] | null = null;
+              let scan: TableScan | null = null;
+              try {
+                scan = scanOf(table, space, null, {
+                  pages,
+                  reads: directChunkReads,
+                  budget,
+                  targetBytes: 16 * 1024,
+                  ...(demand === null ? {} : { rowsNeeded: () => demand }),
+                });
+                rows = await collect(scan);
+              } catch (error) {
+                if (!outOfMemory(error)) throw error;
+              } finally {
+                scan?.close();
+              }
+              // A scan refused in its constructor belongs to a grant that closes with it.
+              if (scan === null) return { rows, peak: budget.peak };
+              expect(budget.held).toBe(0);
+              return { rows, peak: budget.peak };
+            };
+            const plain = await run(false, Infinity);
+            expect(plain.rows).toEqual(want);
+            expect((await run(true, Infinity)).rows).toEqual(want);
+            for (const share of [0.4, 0.6, 0.8, 0.95, 1, 1.1, 1.4]) {
+              const limit = Math.ceil(plain.peak * share);
+              const alone = await run(false, limit);
+              const read = await run(true, limit);
+              if (alone.rows === null) {
+                if (read.rows === null) reach.reach("refused with and without read-ahead");
+                else expect(read.rows).toEqual(want);
+                continue;
+              }
+              expect(alone.rows).toEqual(want);
+              expect(read.rows, `under ${String(limit)} bytes`).toEqual(want);
+              reach.reach("completed under a tight budget");
+            }
+          },
+        ),
+        { seed, numRuns: 24 },
+      );
+      reach.assertReached();
+    },
+    120_000,
+  );
+
+  it("reads the pages of selected rows together when they leave one interval at a time", async () => {
+    const source = rowsOf(mulberry32(7), 6000, true),
+      space = new MemoryExtentSpace();
+    const table: TableSnapshot = {
+      tableId: 9,
+      schemaVersion: 1,
+      columns: DEFS,
+      liveRowCount: source.length,
+      segments: [await groupSegment(0, source, new Set(), false, space)],
+    };
+    const stored = space.view({ cache: false });
+    let reads = 0;
+    let duplicateRefs = 0;
+    const pages: SpaceReader = {
+      transactionalReads: true,
+      peek: () => null,
+      read(refs, options) {
+        reads++;
+        if (namesPageTwice(refs)) duplicateRefs++;
+        return stored.read(refs, options);
+      },
+    };
+    let held = 0;
+    const scan = scanOf(table, space, cmp("=", col(0, I32), lit(numbers(I32, [7]))), {
+      pages,
+      reads: directChunkReads,
+      intervalRows: 64,
+      yieldIntervalMs: Infinity,
+      budget: {
+        // The pages of all selected rows do not fit at once.
+        allocate: (bytes) => held + bytes <= 500_000 && ((held += bytes), true),
+        free: (bytes) => {
+          held -= bytes;
+        },
+      },
+      admitAhead: () => ({ allocate: () => true, free: () => undefined, close: () => undefined }),
+    });
+    const rows = await collect(scan);
+    scan.close();
+    expect(held).toBe(0);
+    expect(duplicateRefs).toBe(0);
+    expect(rows).toEqual(source.filter(({ i }) => i === 7).map((row) => expectedRow(row, false)));
+    // Not one for each of the 29 rows.
+    expect(reads).toBeLessThanOrEqual(12);
+  });
+
+  it("coalesces dense and sparse Top-N late reads under a tight scan budget", async () => {
+    const raw = rowsOf(mulberry32(19), 6000, true);
+    // First 512 rows match densely; the rest match sparsely (~1.5%) across 6,000 rows.
+    const source = raw.map((row, idx) => (idx < 512 ? { ...row, i: -100 } : row));
+    const space = new MemoryExtentSpace();
+    const table: TableSnapshot = {
+      tableId: 9,
+      schemaVersion: 1,
+      columns: DEFS,
+      liveRowCount: source.length,
+      segments: [await groupSegment(0, source, new Set(), false, space)],
+    };
+    const stored = space.view({ cache: false });
+    let reads = 0;
+    let duplicateRefs = 0;
+    const pages: SpaceReader = {
+      transactionalReads: true,
+      peek: () => null,
+      read(refs, options) {
+        reads++;
+        if (namesPageTwice(refs)) duplicateRefs++;
+        return stored.read(refs, options);
+      },
+    };
+    let held = 0;
+    const scan = scanOf(table, space, null, {
+      pages,
+      reads: directChunkReads,
+      intervalRows: 64,
+      yieldIntervalMs: Infinity,
+      budget: {
+        // One interval fits; all sparse survivors' pages do not fit at once.
+        allocate: (bytes) => held + bytes <= 500_000 && ((held += bytes), true),
+        free: (bytes) => {
+          held -= bytes;
+        },
+      },
+      admitAhead: () => ({ allocate: () => true, free: () => undefined, close: () => undefined }),
+      topN: {
+        column: 0,
+        gate: {
+          ready: true,
+          direction: "asc",
+          nulls: "last",
+          mayMatchStats: () => true,
+          filter(vector, ids, count, out) {
+            let kept = 0;
+            for (let k = 0; k < count; k++) {
+              const row = ids === null ? k : (ids[k] ?? 0);
+              const v = valueAt(vector, row);
+              if (typeof v === "number" && v <= -97) out[kept++] = row;
+            }
+            return kept;
+          },
+        },
+      },
+    });
+    const rows = await collect(scan);
+    scan.close();
+    expect(held).toBe(0);
+    expect(duplicateRefs).toBe(0);
+    expect(rows).toEqual(
+      source.filter(({ i }) => i !== null && i <= -97).map((row) => expectedRow(row, false)),
+    );
+    // Dense prefix plus sparse survivors across 6,000 rows coalesce into a few slab reads
+    // rather than one read per interval or survivor page.
+    expect(reads).toBeLessThanOrEqual(8);
+  });
 
   it.each(seedsFor("next-scan-windows", [0xb2a1, 0xb2a2]))(
     "one-pass row windows balance retries and cancellation (seed %i)",
@@ -822,7 +1058,7 @@ describe("table scan: pushdown, gather and late materialization never change the
     300_000,
   );
 
-  it("borrows a progress loan for one row the grant cannot hold, and repays it (R18.3)", async () => {
+  it("borrows a progress loan for one row the grant cannot hold, and repays it", async () => {
     const space = new MemoryExtentSpace();
     const rows = rowsOf(mulberry32(3), 40, false).map((r, k) =>
       k === 20 ? { ...r, t: `huge-${"y".repeat(200_000)}` } : r,
@@ -898,12 +1134,11 @@ describe("table scan: pushdown, gather and late materialization never change the
 });
 
 /**
- * Review B4-p2c-2: each finding's probe as a regression test. Law: memory/governor.ts (rule 3 batch
- * targets, rule 5 and `Loan`: repay after freeing, one loan per grant), exec/pipeline.ts and ruling
- * R23 (task yields within long synchronous work, cancellation checked when work resumes, scratch
- * charged to the instance), the scan's own contract (table-scan.ts header).
+ * Law: memory/governor.ts (rule 3 batch targets, rule 5 and `Loan`: repay after freeing, one loan
+ * per grant), exec/pipeline.ts (task yields within long synchronous work, cancellation checked when
+ * work resumes, scratch charged to the instance), the scan's own contract (table-scan.ts header).
  */
-describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
+describe("scan lifecycle, budget, and pacing", () => {
   /** 40 rows, row 20 holding a 200,005-byte text value (stored out of line). */
   async function hugeRowTable(space: MemoryExtentSpace): Promise<{
     table: TableSnapshot;
@@ -1014,7 +1249,10 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
     // The loan adds no room: the row is refused even after it.
     const { state, budget, loans } = cappedGrant({ headroom: false });
     const scan = scanOf(table, space, null, { budget, loans, targetBytes: 64 * 1024 });
-    await expect(collect(scan)).rejects.toThrow(/refused even after a loan/);
+    await expect(collect(scan)).rejects.toMatchObject({
+      sqlState: "53200",
+      message: expect.stringMatching(/refused even after a loan/) as string,
+    });
     expect(state.repaid).toBe(0);
     // The driver aborts its source on failure.
     scan.abort();
@@ -1099,7 +1337,7 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
         liveRowCount: 0,
         segments,
       };
-      // Pushed on group segments (B2 selects nothing); the whole filter on memory segments.
+      // Pushed on group segments (page pruning selects nothing); the whole filter on memory segments.
       const scan = scanOf(table, space, cmp("=", col(0, I32), lit(numbers(I32, [2]))), {
         columns: [1],
         // 1 ms per reading: every few rejected ranges end a 4 ms slice.
@@ -1128,7 +1366,7 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
     }
   });
 
-  it("R23.4: the slice runs on across next() calls a caller makes at once", async () => {
+  it("the slice runs on across next() calls a caller makes at once", async () => {
     // Each next() rejects one resident segment, then emits the next one's chunk. A caller that
     // asks again at once (await, a microtask) is no task yield, so the scan's slice must not
     // restart per call: a task queued before the loop runs long before its 200 calls end.
@@ -1312,7 +1550,14 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
     }
     // A refused charge throws and holds nothing.
     const refusing: ByteBudget = { allocate: () => false, free: () => undefined };
-    expect(() => scanOf(empty, space, null, { budget: refusing })).toThrow(/refused/);
+    let refusal: unknown = null;
+    try {
+      scanOf(empty, space, null, { budget: refusing });
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toMatchObject({ sqlState: "53200" });
+    expect(String(refusal)).toMatch(/refused/);
     // A memory segment's staging (re-point outputs and selection) is charged when first met.
     const rows = rowsOf(mulberry32(3), 10, false);
     const table: TableSnapshot = {
@@ -1333,11 +1578,11 @@ describe("review B4-p2c-2: the scan's lifecycle, budget and pacing", () => {
 });
 
 /**
- * Review B4-p2c-3: loan lifecycles under the real governor (memory/governor.ts rule 5 and `Loan`:
+ * Loan lifecycles under the real governor (memory/governor.ts rule 5 and `Loan`:
  * a loan covers one bounded step, its bytes are freed before it is repaid, and a grant repays
  * before borrowing again), and the scan's abort contract (table-scan.ts "Pacing and ending").
  */
-describe("review B4-p2c-3: loans under the real governor", () => {
+describe("scan loans under the real governor", () => {
   it.each(seedsFor("next-owned-result-budget", [0xb2ad, 0xb2ae]))(
     "result allocations wait for released credit, including abort seed %i",
     async (seed) => {
@@ -1437,9 +1682,12 @@ describe("review B4-p2c-3: loans under the real governor", () => {
               ...(outputBuffers ? { outputBuffers } : {}),
               transferOutputs: true,
             });
-            await expect(Promise.resolve().then(() => refused.next())).rejects.toThrow(
-              "result grant refused a one-row dedicated output",
-            );
+            await expect(Promise.resolve().then(() => refused.next())).rejects.toMatchObject({
+              sqlState: "53200",
+              message: expect.stringContaining(
+                "result grant refused a one-row dedicated output",
+              ) as string,
+            });
             refused.close();
             expect(budget.held).toBe(0);
             reach.reach("one-row result refusal");

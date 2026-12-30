@@ -13,8 +13,10 @@
  */
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
-import type { Batch, FlatVector, Selection, Vector, VectorData } from "../../vector/vector.js";
+import type { Batch, FlatVector, Selection, Vector } from "../../vector/vector.js";
+import { SHORT_COPY_BYTES } from "../../vector/varlen.js";
 import { truthAt } from "./logic.js";
+import { TextColumn } from "./json-parts.js";
 import { coefficientAt, scaleAt, specialAt, type DecimalData } from "./numeric.js";
 import {
   IDENTITY as IMPORTED_IDENTITY,
@@ -33,8 +35,6 @@ const TRUE = 1;
 const EMPTY = new Uint8Array(0);
 /** "No part" in the row-owner map (Uint16Array: more than 255 branches are fine). */
 const NONE = 0xffff;
-
-type VarlenData = Extract<VectorData, { layout: "varlen" }>;
 
 /** A source vector and the rows (ascending) whose value it supplies; reused across batches. */
 interface Part {
@@ -122,7 +122,7 @@ class Assembler {
       arena.onVarlenRetire(() => {
         const size = this.#bytes.length;
         this.#bytes = EMPTY;
-        if (size > 0) arena.give(size);
+        if (size > 0) arena.giveVarlen(size);
       });
       arena.take(4 * (capacity + 1));
       this.#offsets = new Int32Array(capacity + 1);
@@ -176,10 +176,18 @@ class Assembler {
       this.#arena.borrowVarlen &&
       this.#layout === "varlen" &&
       parts.length === 1 &&
-      part !== undefined &&
-      (missing === null || missing.count === 0)
-    )
-      return { ...part.vector, type: this.type, length };
+      part !== undefined
+    ) {
+      if (missing === null || missing.count === 0)
+        return { ...part.vector, type: this.type, length };
+      if (
+        part.vector.form === "dictionary" ||
+        (part.vector.form === "flat" && part.rows.count > 1)
+      ) {
+        const validity = this.#validityOf(parts, missing, partsAlreadyValid);
+        return { ...part.vector, type: this.type, length, validity };
+      }
+    }
     const validity = this.#validityOf(parts, missing, partsAlreadyValid);
     switch (this.#layout) {
       case "varlen":
@@ -310,37 +318,39 @@ class Assembler {
     if (offsets === null) throw new TypeError("no varlen output");
     const owner = this.#owner;
     owner.fill(NONE, 0, length);
+    const sources = parts.map((part) => new TextColumn(part.vector));
     let total = 0;
-    for (let p = 0; p < parts.length; p++) {
-      const part = parts[p];
-      if (part === undefined) continue;
-      for (let k = 0; k < part.rows.count; k++) {
-        const i = part.rows.rows[k] ?? 0;
+    for (const [p, source] of sources.entries()) {
+      const rows = parts[p]?.rows;
+      if (rows === undefined) continue;
+      for (let k = 0; k < rows.count; k++) {
+        const i = rows.rows[k] ?? 0;
         owner[i] = p;
-        if (!isValidSlot(part.vector, i)) continue;
-        const [flat, slot] = slotOf(part.vector, i);
-        const data = flat.data as VarlenData;
-        total += (data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0);
+        source.read(i);
+        total += source.end - source.start;
       }
     }
     if (this.#bytes.length < total) {
       const size = this.#arena.exactVarlenGrowth ? total : Math.max(total, 2 * this.#bytes.length);
-      this.#arena.take(size);
-      if (this.#bytes.length > 0) this.#arena.give(this.#bytes.length);
+      this.#arena.takeVarlen(size);
+      if (this.#bytes.length > 0) this.#arena.giveVarlen(this.#bytes.length);
       this.#bytes = new Uint8Array(size);
     }
     const bytes = this.#bytes;
     let at = 0;
     offsets[0] = 0;
     for (let i = 0; i < length; i++) {
-      const part = parts[owner[i] ?? NONE];
-      if (part !== undefined && isValidSlot(part.vector, i)) {
-        const [flat, slot] = slotOf(part.vector, i);
-        const data = flat.data as VarlenData;
-        const start = data.offsets[slot] ?? 0;
-        const end = data.offsets[slot + 1] ?? 0;
-        bytes.set(data.bytes.subarray(start, end), at);
-        at += end - start;
+      const source = sources[owner[i] ?? NONE];
+      if (source !== undefined) {
+        source.read(i);
+        const { start, end } = source;
+        // A short copy costs less in place than allocating a subarray view per row.
+        if (end - start <= SHORT_COPY_BYTES)
+          for (let k = start; k < end; k++) bytes[at++] = source.bytes[k] ?? 0;
+        else {
+          bytes.set(source.bytes.subarray(start, end), at);
+          at += end - start;
+        }
       }
       offsets[i + 1] = at;
     }

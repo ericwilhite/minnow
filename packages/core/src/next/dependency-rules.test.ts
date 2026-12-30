@@ -1,10 +1,11 @@
 /**
- * The module rules of the new core (next/README.md, "Dependency rules"), enforced so a stray
- * import fails CI instead of quietly coupling tracks:
+ * The module rules of the engine (next/README.md, "Dependency rules"), enforced so a stray
+ * import fails CI instead of quietly coupling layers:
  *
- * 1. Nothing outside `next/` imports `next/` until cut-over.
+ * 1. Nothing outside `next/` imports `next/`, except the test and tool code of `testing/`, which
+ *    the package does not ship.
  * 2. Inside `next/`, a module imports only the modules its layer allows (`ALLOWED`).
- * 3. Outside `next/`, non-test sources import the old code only as `import type`, except the
+ * 3. `next/` sources import code outside `next/` only as `import type`, except the
  *    modules that are bridges by design: `lower/` (calls the front end), `owner/` (the composition
  *    root) and `testing/` (the differential adapter).
  */
@@ -27,14 +28,13 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
   memory: [".", "vector"],
   keys: [".", "hash", "vector", "memory"],
   ir: [".", "vector"],
-  // Storage access contracts (track B3): the write path implements them; the executor, lowering
+  // Storage access contracts: the write path implements them; the executor, lowering
   // and the owner consume them.
   access: [".", "vector", "keys", "storage", "format", "memory"],
-  // Tracks — their layer, fixed now (write and lower are not written yet):
   exec: [".", "hash", "vector", "keys", "ir", "memory", "spill", "access", "page"],
   write: [".", "hash", "vector", "keys", "storage", "format", "memory", "access", "page"],
   lower: [".", "ir", "vector", "access"],
-  // B8 is an owner-adjacent consumer; owner references here are contracts only.
+  // Live queries are an owner-adjacent consumer; owner references here are contracts only.
   live: [".", "access", "memory", "storage", "owner"],
   owner: [
     "live",
@@ -72,19 +72,24 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "owner",
   ],
 };
-// Representation-neutral leaves shared with the front end or the old engine.
+// Representation-neutral leaves shared with the SQL front end.
 const SHARED_LEAVES = new Set([
   join(SRC, "date-value.js"),
+  // The base every Minnow error extends; the front end's SqlCompileError is branded with it too.
+  join(SRC, "minnow-error.js"),
+  // How a message renders an engine-made name; PlanningError uses it without the front end.
+  join(SRC, "display-names.js"),
   join(SRC, "numeric-input.js"),
   join(SRC, "numeric-math.js"),
-  // The one seam for engine-made names (#109): it imports nothing, so next/'s storage catalog
-  // mints the name of a foreign key's support index without loading the SQL front end (#111).
+  // The pattern of LIKE and SIMILAR TO with a computed ESCAPE.
+  join(SRC, "like-escape.js"),
+  // The one seam for engine-made names: it imports only display-names, so the storage catalog
+  // mints the name of a foreign key's support index without loading the SQL front end.
   join(SRC, "engine", "minted-names.js"),
   ...["semantics.js", "limits.js"].map((name) => join(SRC, "full-text", name)),
 ]);
 
-// What a non-bridge next/ source may import from a shared leaf that exports more: minted-names
-// also exports setNativeNames, the 0.x front end's process-wide mode switch (#111 r2 gate F4).
+// What a non-bridge next/ source may import from a shared leaf that exports more than it needs.
 const LEAF_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [join(SRC, "engine", "minted-names.js"), new Set(["mint"])],
 ]);
@@ -136,8 +141,10 @@ function moduleOf(path: string): string {
 const inNext = (path: string) => path.startsWith(NEXT + sep);
 
 describe("next/ dependency rules", () => {
-  it("nothing outside next/ imports it", () => {
-    for (const file of sourceFiles(SRC).filter((path) => !inNext(path)))
+  it("no shipped module outside next/ imports it", () => {
+    const testing = join(SRC, "testing") + sep;
+    const shipped = sourceFiles(SRC).filter((path) => !inNext(path) && !path.startsWith(testing));
+    for (const file of shipped)
       for (const edge of importsOf(file))
         expect(inNext(edge.target), `${relative(SRC, file)} imports next/`).toBe(false);
   });
@@ -152,8 +159,15 @@ describe("next/ dependency rules", () => {
         if (target === module) continue;
         if (module === "live" && target === "owner")
           expect(edge.typeOnly, "live may depend only on owner contracts").toBe(true);
-        // R23.5 owns the worker scheduler here; this is the sole write -> exec exception.
-        if (module === "write" && edge.target === join(NEXT, "exec/pipeline.js")) continue;
+        // The write path yields on the shared cooperative scheduler (`exec/pipeline.js`) and
+        // raises the executor's `ExecutionError` (`exec/errors.js`, which imports nothing of
+        // next/): a value past the stored limit is refused as 54000 (`write/columns.ts`).
+        if (
+          module === "write" &&
+          (edge.target === join(NEXT, "exec/pipeline.js") ||
+            edge.target === join(NEXT, "exec/errors.js"))
+        )
+          continue;
         expect(allowed, `${relative(SRC, file)} imports next/${target}`).toContain(target);
       }
     }
@@ -168,7 +182,7 @@ describe("next/ dependency rules", () => {
     }
   });
 
-  it("non-bridge next/ sources use the old code only as types", () => {
+  it("non-bridge next/ sources import the front end only as types", () => {
     for (const file of sourceFiles(NEXT)) {
       if (BRIDGES.has(moduleOf(file)) || file.endsWith(".test.ts")) continue;
       for (const edge of importsOf(file).filter(

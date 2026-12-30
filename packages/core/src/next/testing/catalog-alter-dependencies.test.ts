@@ -252,10 +252,10 @@ const dropCase: fc.Arbitrary<DropCase> = fc.record({
   checkpoint: fc.boolean(),
 });
 
-/** The statements that build a case's schema and rows; the same for both engines. */
+/** The statements that build a case's schema and rows; the same for Minnow and PostgreSQL. */
 function dropSchema(c: DropCase): { setup: string[]; onW: OnW[]; dropped: string[] } {
   // A key on `w` is needed for a reference to it; without a key on `id`, no self key to it.
-  // PostgreSQL merges a UNIQUE (w) into PRIMARY KEY (w) (transformIndexConstraints) and next/
+  // PostgreSQL merges a UNIQUE (w) into PRIMARY KEY (w) (transformIndexConstraints) and Minnow
   // keeps both (filed separately), so the two are not drawn together.
   const onW = c.onW.filter(
     (d) => !(c.pkOnW && (d === "self foreign key" || d === "unique on the column")),
@@ -365,7 +365,7 @@ for (const seed of seedsFor("next-drop-column-dependents", [0xb7a4, 0xb7a5]))
             await owner.close();
             owner = await publicOwner({ core });
             db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
-            // A surviving `serial` w would take nextval, which next/ does not run in DML yet
+            // A surviving `serial` w would take nextval, which Minnow does not run in DML yet
             // (0A000, sequences come with DML): name w, so the inserts test the constraints.
             const serialKept =
               c.other.includes("sequence") && !(drop.startsWith("ok") && c.end !== "rollback");
@@ -464,7 +464,7 @@ interface SupportCase {
   readonly alternate: "none" | "index" | "unique index";
   /** A second key `fk2` on the same columns, which shares `fk`'s support. */
   readonly second: boolean;
-  /** What holds the spelling next/ gave a support index it built before #111 r2 (S3). */
+  /** What holds the old unminted support-index name if a table or user index already uses it. */
   readonly name: "free" | "index on another table" | "table" | "index on t";
   readonly cascade: boolean;
   readonly end: "autocommit" | "commit" | "rollback";
@@ -494,15 +494,15 @@ const supportCase: fc.Arbitrary<SupportCase> = fc.record({
 const BASE = "t_fk_fkey_idx";
 
 /**
- * A foreign key's support index at CREATE TABLE and across DROP COLUMN (#111 review and r2
- * ruling). Law: PostgreSQL refuses to delete a referenced parent row (23503, sql-createtable
+ * A foreign key's support index at CREATE TABLE and across DROP COLUMN.
+ * Law: PostgreSQL refuses to delete a referenced parent row (23503, sql-createtable
  * REFERENCES), or cascades, whatever indexes the child has, and a row whose key holds NULL
  * references nothing (MATCH SIMPLE). PostgreSQL builds no index for a foreign key and lets a user
  * drop any index of the referencing table that no constraint owns, whatever foreign keys the table
- * has; DROP INDEX of a name no index holds is 42704. next/ finds referencing rows through the
+ * has; DROP INDEX of a name no index holds is 42704. Minnow finds referencing rows through the
  * support, whose postings omit a row with any NULL key component, so the support must hold every
  * referencing row, and it must be an index no DROP INDEX removes on its own: the table's primary
- * key when it starts with the key, else an index next/ built under a minted name (#109 S3), shared
+ * key when it starts with the key, else an index Minnow built under a minted name, shared
  * with another key only when its other columns are NOT NULL. The expected support below follows
  * from that rule alone; it is observed in the catalog after reopening, and every answer, the user
  * index's DROP INDEX and the parent deletes after it included, is compared with PGlite.
@@ -525,7 +525,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
             parent2 = (k: number) => (c.wide ? `(${String(k)}, 1, 1)` : `(${String(k)}, 1)`),
             parent3 = (k: number) => (c.wide ? `(${String(k)}, 1, 1, 1)` : `(${String(k)}, 1, 1)`),
             vNotNull = c.wider === "not null" || c.wider === "last of two nullable",
-            // `u` gets a value: next/ refuses a short VALUES list (filed parity gap, 42601).
+            // `u` gets a value: Minnow refuses a short VALUES list (filed parity gap, 42601).
             v = vNotNull ? `1${c.wider === "last of two nullable" ? ", NULL" : ""}` : "NULL",
             cascade = c.cascade ? " ON DELETE CASCADE" : "";
           await pg.exec("ROLLBACK; DROP SCHEMA public CASCADE; CREATE SCHEMA public");
@@ -561,7 +561,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
               "CREATE TABLE s (a int)",
               "CREATE UNIQUE INDEX si ON s (a)",
               "CREATE TABLE c3 (x int REFERENCES s (a))",
-              // Another child with two foreign keys whose supports next/ builds: two built
+              // Another child with two foreign keys whose supports the engine builds: two built
               // supports on one table, each under its own name.
               `CREATE TABLE t2 (id int PRIMARY KEY, x int, y int, v int, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols}), CONSTRAINT fk3 FOREIGN KEY (v) REFERENCES t2 (id))`,
               `CREATE TABLE t (id int${pk ? "" : " PRIMARY KEY"}, x int, y int, w int${c.source === "unique nullable" ? "" : " NOT NULL"}, z text NOT NULL, n int, v int${vNotNull ? " NOT NULL" : ""}${c.wider === "last of two nullable" ? ", u int" : ""}, ${pk ? `PRIMARY KEY (${key}, w)` : `CONSTRAINT t_src UNIQUE (${key}, w)`}, ${c.wider === "none" ? "" : c.wider === "last of two nullable" ? `CONSTRAINT fkw FOREIGN KEY (${key}, v, u) REFERENCES p3 (${cols}, c, d), ` : `CONSTRAINT fkw FOREIGN KEY (${key}, v) REFERENCES p2 (${cols}, c), `}CONSTRAINT fk FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}${c.second ? `, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}` : ""})`,
@@ -751,14 +751,14 @@ type LifetimeStep =
 const LONG = "x".repeat(13_107);
 
 /**
- * A foreign-key support index next/ built lives exactly as long as an enforced key uses it (#111
- * r2 gate F1). Law: PostgreSQL builds no index for a foreign key, so an ALTER that changes no key
+ * A foreign-key support index Minnow built lives exactly as long as an enforced key uses it.
+ * Law: PostgreSQL builds no index for a foreign key, so an ALTER that changes no key
  * is a catalog change there, and dropping a key leaves only the user's indexes; a referenced row
- * cannot be deleted, or its delete cascades. next/'s built support is its own: an unrelated ALTER keeps it, also
+ * cannot be deleted, or its delete cascades. Minnow's built support is its own: an unrelated ALTER keeps it, also
  * when a key too long for its index (13,107 characters) has made it invalid and an exact scan
  * serves the key (access/catalog.ts); a support no enforced key uses goes in the same change. The
- * steps run on both engines (a key's removal and SET NOT NULL as managed-schema migrations in
- * next/, as ALTER TABLE in PostgreSQL); after each one, and after a reopen, every built index of
+ * steps run on Minnow and PostgreSQL (a key's removal and SET NOT NULL as managed-schema migrations in
+ * Minnow, as ALTER TABLE in PostgreSQL); after each one, and after a reopen, every built index of
  * `t` is some key's complete support, and an unrelated step moves no support.
  */
 for (const seed of seedsFor("next-fk-support-lifetime", [0xb7cc, 0xb7cd]))

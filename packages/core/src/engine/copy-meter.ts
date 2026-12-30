@@ -1,7 +1,6 @@
 /**
- * Optional metering of syntax-tree copies, for the private 1.0 rebuild's admitted trigger
- * preparation (next/owner/native-command.ts). The released engine never installs a meter; every
- * hook below returns at once for it, and its parse and compile give the same results.
+ * Optional metering of syntax-tree copies, for the admitted preparation of trigger programs
+ * (next/owner/native-command.ts). Without a meter every hook below returns at once.
  *
  * While a meter is installed (synchronously, around one parse/compile/lowering call), each copy
  * helper charges the node it is about to copy before allocating the copy: `cloneTreeValue` per
@@ -24,7 +23,7 @@ const SLOT_BYTES = 8;
  * proved: calibrated by testing/native-preparation-bound.test.ts, whose generated bodies retain
  * at most about 0.6 of their metered charge across every copy site, and which fails loudly when
  * a site needs more. */
-export const COPY_IR_FACTOR = 8;
+const COPY_IR_FACTOR = 8;
 
 let meter: CopyMeter | null = null;
 let factor = 1;

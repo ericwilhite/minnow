@@ -3,7 +3,7 @@
  * PostgreSQL's answer, never by this module. Each case is a small batch evaluated both ways:
  * here over typed vectors, there as `select (expr)::text from (values …)`.
  *
- * Generator dimensions (review B4-p2a-1, lead rulings):
+ * Generator dimensions:
  * - types: SMALLINT, INTEGER, BIGINT (incl. values past 2^53 in the int64 representation),
  *   DOUBLE PRECISION, REAL, NUMERIC (every coefficient tier, scales 0–20);
  * - operations: + − × ÷ %, unary minus, comparisons, casts (NUMERIC ↔ float, float/numeric →

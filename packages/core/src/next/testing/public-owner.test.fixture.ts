@@ -1,6 +1,6 @@
 /** Real native write path and executor behind the owner protocol; no stand-in engine. */
 import { Governor } from "../memory/governor.js";
-import { ProtocolClient } from "../owner/client.js";
+import { ExportClient } from "./export-client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerServer } from "../owner/server.js";
 import { directChunkReads } from "../exec/scan.js";
@@ -11,9 +11,11 @@ export async function publicOwner(
     planCacheBytes?: number;
     capBytes?: number;
     transactionIdleTimeoutMs?: number;
+    abandonedStreamMs?: number;
     /** The write path's memtable rows and tuning (write/test-support.ts `Harness`). */
     memtableRows?: number;
     tuning?: ConstructorParameters<typeof StorageCore>[1];
+    keyForwarding?: StorageCore["harness"]["keyForwarding"];
     /** A closed core to open again (its store survives a close): the owner after a restart. */
     core?: StorageCore;
   } = {},
@@ -21,6 +23,7 @@ export async function publicOwner(
   const core = options.core ?? new StorageCore(options.memtableRows, options.tuning);
   if (options.capBytes !== undefined)
     Object.defineProperty(core.harness, "governor", { value: new Governor(options.capBytes) });
+  if (options.keyForwarding !== undefined) core.harness.keyForwarding = options.keyForwarding;
   await core.open();
   const engine = composeEngine({
     planner: core.lowerer,
@@ -29,6 +32,7 @@ export async function publicOwner(
     governor: core.harness.governor,
     spill: core.spill,
     reads: directChunkReads,
+    ...(core.harness.keyForwarding === null ? {} : { now: core.harness.keyForwarding.now }),
   });
   const server = new OwnerServer(engine, {
     ownerId: "public-owner",
@@ -37,9 +41,12 @@ export async function publicOwner(
     ...(options.transactionIdleTimeoutMs === undefined
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
+    ...(options.abandonedStreamMs === undefined
+      ? {}
+      : { abandonedStreamMs: options.abandonedStreamMs }),
   });
   const channel = new MessageChannel();
-  const client = new ProtocolClient();
+  const client = new ExportClient();
   server.accept(channel.port2);
   let closing: Promise<void> | undefined;
   const close = () =>

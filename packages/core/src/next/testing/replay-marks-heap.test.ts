@@ -1,23 +1,22 @@
 /**
- * Deletion marks replayed at open are charged while they live, measured against the heap (the #70
- * round 12 review's `memory-marks` and `sparse-marks` probes, kept as regressions).
+ * Deletion marks replayed at open are charged while they live, measured against the heap.
  *
  * - Deletes of rows still in a replayed memtable: the memtable's marks were a `Map` no grant saw
  *   (29.6 MB beside 1,048,576 deletes). They are a `MarkTable` charged to the write path's grant.
  * - Partial deletes across many durable groups: priced at 32 B a mark, `Map`s just past a growth
  *   point held 25 MB more than they paid for. Each group's marks are a `MarkTable` that charges
  *   each resize before it allocates.
- * - A version's replay step descriptors (#70 round 17 gate, P3-2): charged `stepBytes` with
- *   their mapping entry, which left small tables up to about 300 B short.
+ * - A version's replay step descriptors: charged `stepBytes` with
+ *   their mapping entry, covering small tables too.
  *
  * Law: memory/governor.ts rule 2 (an owner keeps a charge for as long as it keeps the memory).
  * Each case samples live memory (testing/replay-heap.ts) against what the write path's grants
- * hold, from the first mark replayed to the last: the gap stays within 8 MiB, the review's bound.
+ * hold, from the first mark replayed to the last: the gap stays within 8 MiB.
  */
 import { expect, it } from "vitest";
 import type { ColumnDef } from "../access/catalog.js";
 import type { Vector } from "../vector/vector.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { WriteCredits } from "../write/credits.js";
 import { WritePathImpl } from "../write/engine.js";
 import type { MarkTable } from "../write/mark-table.js";
@@ -154,7 +153,7 @@ it("charges the deletion marks of rows still in replayed memtables", async () =>
   };
   try {
     // 32 MiB: at 24 MiB the open is refused typed, as it needs 21.4 MiB with the marks charged.
-    const db = await openNativeOwner({ backend: harness.backend, memoryLimitBytes: 32 << 20 });
+    const db = await openOwner({ backend: harness.backend, memoryLimitBytes: 32 << 20 });
     await db.close();
     expect(db.governor.usedBytes).toBe(0);
     expect(count, "marks replayed").toBe(n);
@@ -204,7 +203,7 @@ it("charges partially occupied durable groups' deletion marks", async () => {
     if (sampled(++count, positions.length)) heap.sample();
   };
   try {
-    const db = await openNativeOwner({ backend: harness.backend, memoryLimitBytes: 128 << 20 });
+    const db = await openOwner({ backend: harness.backend, memoryLimitBytes: 128 << 20 });
     await db.close();
     expect(db.governor.usedBytes).toBe(0);
     expect(count, "marks replayed").toBe(positions.length);
@@ -217,7 +216,7 @@ it("charges partially occupied durable groups' deletion marks", async () => {
 
 /**
  * A version's step descriptors (write/engine.ts `#replayStepTables`) live as long as its mapping
- * entry, which charges them `stepBytes` (#70 round 17 gate, P3-2). Law: memtable rule 2
+ * entry, which charges them `stepBytes`. Law: memtable rule 2
  * (write/memtable.ts), every buffer is charged before it exists. The same objects, rebuilt as the
  * engine builds them and retained 1,000 times after full collections (`liveBytes`), hold at most that charge, for
  * one column through 1,024 and no index through 32.

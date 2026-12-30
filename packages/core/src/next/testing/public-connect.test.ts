@@ -7,7 +7,8 @@ import {
   PUBLIC_CONNECT_REACH,
   PUBLIC_CONNECT_CLOSE_REACH,
 } from "../../testing/reach.js";
-import { connectNativeClient } from "../owner/client-connect.js";
+import { deferred } from "../async.test-support.js";
+import { connectClient } from "../owner/client-connect.js";
 import type { OwnerHandle, StartOwner } from "../owner/connector.js";
 import type { OwnerHost } from "../owner/host.js";
 import type { HostContext } from "../owner/election.js";
@@ -16,17 +17,6 @@ import { startNativeOwnerHost } from "../owner/native-boot.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FakeLockRegistry } from "./fake-locks.js";
 
-function deferred<T>() {
-  let resolve: (value: T) => void = () => undefined,
-    reject: (reason: unknown) => void = () => undefined;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  // Gates may be retired before a test reaches its await.
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
 function nativeHosts(
   registry: FakeLockRegistry,
   backend: MemoryBackend,
@@ -100,7 +90,7 @@ for (const seed of seedsFor("next-public-connect", [0xb758, 0xb759]))
             await gate.promise;
           });
           const settings = { memoryLimitBytes: 32 << 20 };
-          const db = connectNativeClient({
+          const db = connectClient({
             database: `public-connect-${String(seed)}`,
             locks: registry.context(),
             openBroker: null,
@@ -194,7 +184,7 @@ for (const seed of seedsFor("next-public-connect-close", [0xb75a, 0xb75b]))
             if (reentrant) closing = db.close();
           },
         );
-        const db = connectNativeClient({
+        const db = connectClient({
           database: `public-close-${String(seed)}`,
           locks: registry.context(),
           openBroker: null,
@@ -236,3 +226,50 @@ for (const seed of seedsFor("next-public-connect-close", [0xb75a, 0xb75b]))
     );
     reach.assertReached();
   }, 60000);
+
+// Law: protocol.ts "Exactly-once" (a transaction ends with its connection; its statements are never
+// run outside it) and errors.ts `SessionLostError`: the caller is told, whichever moment the owner
+// chose, and the client goes on with the next owner.
+it.each(["between two statements", "while statements are under way"] as const)(
+  "tells an open transaction when its owner closes %s, and goes on with the next owner",
+  async (when) => {
+    const backend = new MemoryBackend(),
+      registry = new FakeLockRegistry(),
+      owners = nativeHosts(registry, backend);
+    const db = connectClient({
+      database: "public-connect-transaction",
+      locks: registry.context(),
+      openBroker: null,
+      startOwner: owners.startOwner,
+      context,
+      announcements: false,
+      settings: { memoryLimitBytes: 32 << 20 },
+      lifecycleTarget: null,
+    });
+    try {
+      await db.execute("CREATE TABLE t (id INT PRIMARY KEY)");
+      let seen: Array<PromiseSettledResult<unknown>> = [];
+      const work = db.transaction(async (tx) => {
+        await tx.execute("INSERT INTO t VALUES (1)");
+        const running =
+          when === "while statements are under way"
+            ? Array.from({ length: 300 }, (_, i) =>
+                tx.execute("INSERT INTO t VALUES ($1)", [i + 2]),
+              )
+            : [];
+        running.forEach((statement) => void statement.catch(() => undefined));
+        await owners.handles[0]?.stepDown?.("closing");
+        seen = await Promise.allSettled([...running, tx.execute("INSERT INTO t VALUES (1000)")]);
+      });
+      await expect(work).rejects.toMatchObject({ code: "MINNOW_SESSION_LOST" });
+      expect(seen.at(-1)).toMatchObject({ reason: { code: "MINNOW_SESSION_LOST" } });
+      expect((await db.query("SELECT count(*)::int FROM t")).tuples()).toEqual([[0]]);
+      await db.transaction((tx) => tx.execute("INSERT INTO t VALUES (1)"));
+      expect((await db.query("SELECT id FROM t")).tuples()).toEqual([[1]]);
+      expect(owners.started).toHaveLength(2);
+    } finally {
+      await db.close();
+    }
+  },
+  20_000,
+);

@@ -1,9 +1,8 @@
 /**
  * A delete's marks of durable rows are funded inside the row credit the writer already keeps, and
- * counted once when the governor decides what fits beside the writer (#70 round 12 review, P2,
- * the reviewer's `holder-floor` probe: the marks were lifetime holdings and counted again as
- * retained row credit, so what a statement could be served beside the writer fell by 65,664 B for
- * 2,048 deletes). Law: memory/governor.ts `LentHoldings.retained` (beyond the owner's registered
+ * counted once when the governor decides what fits beside the writer (counting marks both as
+ * lifetime holdings and again as retained row credit would cut what fits beside the writer by
+ * 65,664 B for 2,048 deletes). Law: memory/governor.ts `LentHoldings.retained` (beyond the owner's registered
  * lifetime holding, never more than stays).
  */
 import { expect, it } from "vitest";

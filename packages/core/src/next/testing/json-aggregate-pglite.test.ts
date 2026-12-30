@@ -11,6 +11,14 @@ beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
   core = await new StorageCore().open();
+  for (const table of ["stock", '"Stock Count"'])
+    for (const sql of [
+      `CREATE TABLE ${table}(id INTEGER PRIMARY KEY,b TEXT)`,
+      `INSERT INTO ${table} VALUES(1,'汉'),(2,'x'),(3,'x')`,
+    ]) {
+      await pg.query(sql);
+      await core.execute(sql);
+    }
 }, 60000);
 afterAll(async () => {
   await core.close();
@@ -23,6 +31,8 @@ async function compare(sql: string) {
   if (!("batches" in actual)) throw new Error("Expected JSON query");
   expect(oracleRows(actual), sql).toEqual(expected);
 }
+/** An uncorrelated scalar subquery runs as an initPlan, whose one value no result sink owns. */
+const asScalar = (sql: string) => `SELECT n,(${sql}) v FROM(VALUES(1),(2))outer_rows(n)`;
 it.each(seedsFor("next-json-aggregate-text", [0xb700, 0xb701]))(
   "matches ordered arrays, objects and NULL modes (seed %i)",
   async (seed) => {
@@ -57,6 +67,8 @@ it.each(seedsFor("next-json-aggregate-text", [0xb700, 0xb701]))(
           const sql = `SELECT ${fn}(${object ? "k,v" : "v"} ORDER BY n ${desc ? "DESC" : "ASC"})::text j
           FROM(VALUES ${rows})t(n,k,v) ${length === 0 ? "WHERE false" : ""}`;
           await compare(sql);
+          await compare(asScalar(sql));
+          reach.reach("scalar subquery value");
           reach.reach(object ? "object aggregation" : "array aggregation");
           if (object && length > 3) reach.reach("UTF8 key order");
           reach.reach(fn.includes("jsonb") ? "JSONB" : "JSON");
@@ -98,16 +110,31 @@ it.each(seedsFor("next-json-record-text", [0xb702, 0xb703]))(
         fc.integer({ min: -1000, max: 1000 }),
         fc.boolean(),
         fc.boolean(),
-        async (n, pretty, present) => {
+        fc.constantFrom("q", '"q"', '"Q r"'),
+        async (n, pretty, present, row) => {
           reach.beginHistory();
-          await compare(`SELECT row_to_json(q,${pretty ? "true" : "false"})::text r,
-          to_json(q)::text j,to_jsonb(q)::text b FROM(SELECT ${String(n)} id,NULL::text v)q`);
+          await compare(`SELECT row_to_json(${row},${pretty ? "true" : "false"})::text r,
+          to_json(${row})::text j,to_jsonb(${row})::text b FROM(SELECT ${String(n)} id,NULL::text v)${row}`);
+          // A stored table's columns are known when names are bound, a subquery's are not.
+          const table = row === "q" ? "stock" : row === '"q"' ? '"stock"' : '"Stock Count"';
+          await compare(`SELECT to_json(${table})::text j FROM ${table} ORDER BY ${table}.id`);
+          await compare(`SELECT b,json_agg(${table} ORDER BY ${table}.id DESC)::text a
+          FROM ${table} JOIN(VALUES(1),(2),(3))l(n) ON l.n=id GROUP BY b ORDER BY b`);
+          reach.reach(row === "q" ? "unquoted row name" : "quoted row name");
           await compare(`SELECT row_to_json(ROW(${String(n)},ROW('汉',NULL)))::text r`);
           await compare(`SELECT row_to_json(r)::text r,to_json(r)::text j
           FROM(VALUES(1))l(n) LEFT JOIN(SELECT NULL::int a,NULL::text b)r ON ${present ? "true" : "false"}`);
           await compare(
             `SELECT json_agg(r ORDER BY l.n)::text a,jsonb_agg(r ORDER BY l.n)::text b FROM(VALUES(1),(2))l(n) LEFT JOIN(SELECT 1 a,NULL::text b)r ON l.n=2`,
           );
+          for (const value of [
+            `SELECT row_to_json(q,${pretty ? "true" : "false"})::text FROM(SELECT ${String(n)} id,NULL::text v)q`,
+            `SELECT to_jsonb(q)::text FROM(SELECT ${String(n)} id)q WHERE ${present ? "true" : "false"}`,
+            `SELECT v||'汉' FROM(SELECT ${quote(String(n))}::text v)q`,
+            `SELECT string_agg(v,',' ORDER BY v) FROM(VALUES('b'),('a'),(${quote(String(n))}))q(v)`,
+          ])
+            await compare(asScalar(value));
+          reach.reach("scalar subquery value");
           reach.reach(pretty ? "pretty record" : "compact record");
           reach.reach("nested ROW");
           reach.reach("JSONB record");
@@ -120,8 +147,8 @@ it.each(seedsFor("next-json-record-text", [0xb702, 0xb703]))(
         seed,
         numRuns: 24,
         examples: [
-          [0, false, false],
-          [1, true, true],
+          [0, false, false, "q"],
+          [1, true, true, '"q"'],
         ],
       },
     );
@@ -129,3 +156,9 @@ it.each(seedsFor("next-json-record-text", [0xb702, 0xb703]))(
   },
   120000,
 );
+it("copies a scalar subquery value larger than one frame", async () => {
+  // PostgreSQL's own lengths and hashes: the value itself is a megabyte.
+  const value =
+    "SELECT string_agg(v||'-汉-'||n,',' ORDER BY n) FROM generate_series(1,40000)n,(VALUES('row'))q(v)";
+  await compare(`SELECT length((${value})) l,md5((${value})) h`);
+}, 120000);

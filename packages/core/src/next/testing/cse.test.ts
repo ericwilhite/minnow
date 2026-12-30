@@ -487,7 +487,7 @@ describe("lowering CSE: safety and PGlite exact semantics", () => {
         { id: 3, s: 11n },
       ]);
 
-      // Column-referencing volatile expressions MUST NOT be hoisted either (`VOLATILE_CSE_FNS`).
+      // Column-referencing volatile expressions MUST NOT be hoisted either (`VOLATILE_OR_SEQUENCE_FUNCTIONS`).
       const colRandRows = (
         await db.query("SELECT (f + random()) AS r1, (f + random()) AS r2 FROM v")
       ).rows() as Array<{ r1: number; r2: number }>;

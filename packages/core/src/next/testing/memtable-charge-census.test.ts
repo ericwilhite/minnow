@@ -1,5 +1,5 @@
 /**
- * The memtable charge bounds what an insert step allocates (statement-sizing review, PR 2).
+ * The memtable charge bounds what an insert step allocates.
  *
  * Law (memory governor contract, next/memory/README.md): every byte a write step allocates is
  * charged before it is allocated, within what the write path admitted for that step. An insert
@@ -262,9 +262,8 @@ it("bounds batches that double one arena several times in a step (the resize ove
 it("bounds one write-path batch that doubles a fresh arena several times", async () => {
   // The executor hands the write path byte-bounded batches; its `insert` takes any batch. 300
   // rows of 4,100 bytes in one: the fresh arena ends at 2 MiB with the 1 MiB one beside it, half
-  // again more than twice the input. One NULL keeps the batch on the value-by-value append, which
-  // doubles the arena as it goes (an all-non-null batch is copied at once, one resize:
-  // write/columns.ts `#appendDenseBytes`).
+  // again more than twice the input. A dictionary vector takes the value-by-value append, which
+  // doubles the arena as it goes (flat varlen batches, even with NULLs, pre-sum and resize once).
   const h = new Harness("strict", "memory", 1 << 16);
   Object.defineProperty(h, "governor", { value: new Governor(512 * MiB) });
   const path = await h.open();
@@ -281,14 +280,22 @@ it("bounds one write-path batch that doubles a fresh arena several times", async
         ).id ?? 0;
     });
     const ids = Array.from({ length: 300 }, (_, i) => i);
+    const dictValues = texts(["w".repeat(4100)]);
+    const codes = new Int32Array(300);
+    const validity = new Uint32Array(Math.ceil(300 / 32)).fill(0xffffffff);
+    validity[150 >>> 5] = (validity[150 >>> 5] ?? 0) & ~(1 << (150 & 31));
+    const dictVec = {
+      form: "dictionary" as const,
+      type: TEXT,
+      length: 300,
+      validity,
+      codes,
+      dictionary: dictValues,
+      dictionaryId: 1,
+    };
     watch.statement("write-path batch 300×4100");
     await autocommit(path, (s) =>
-      s
-        .table(t)
-        .insert(
-          batch(ints(ids), texts(ids.map((i) => (i === 150 ? null : "w".repeat(4100))))),
-          null,
-        ),
+      s.table(t).insert({ columns: [ints(ids), dictVec], length: 300, selection: null }, null),
     );
     watch.end();
     expect(watch.steps.length).toBe(1);
@@ -333,7 +340,7 @@ it("bounds one dense write-path batch that resizes a fresh arena once", async ()
   }
 }, 60_000);
 
-it("charges a fresh chunk's integer and decimal widening (Astra, review of #56)", async () => {
+it("charges a fresh chunk's integer and decimal widening", async () => {
   // BIGINT beyond 2^53 and a 30-digit NUMERIC into a table with no key: the fresh chunk widens in
   // the step (was admitted 16,692 / 20,788 bytes, peaked at 32,800 / 53,280).
   const reach = createReach("memtable census fresh widening", [
@@ -380,7 +387,7 @@ for (const seed of seedsFor("next-memtable-charge-census", [0x5d01, 0x5d02]))
         seed,
         numRuns: 24,
         examples: [
-          // Astra's review of #56: a fresh chunk widens (no key masks it).
+          // A fresh chunk widens (no key masks it).
           [[{ kind: "insert", rows: 1, width: 8, columns: 1, wide: true }], false, false],
           [[{ kind: "insert", rows: 300, width: 1024, columns: 1 }], false, true],
           // A later row's integer beyond 2^53 widens the live chunk's integers (16 KiB).

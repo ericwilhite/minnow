@@ -19,9 +19,10 @@ if (new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1)
   throw new Error("The executor's limb arithmetic assumes a little-endian platform");
 
 /**
- * Scratch limbs for intermediate values (offsets 0 … 7 are free for callers). R23: module-level, so it is written and read only within one synchronous call that never
- * suspends (no await, Promise or yield between): never live across a suspension point. Callers
- * never keep a value in it across a call that could suspend.
+ * Scratch limbs for intermediate values (offsets 0 … 7 are free for callers). Module-level, so it
+ * is written and read only within one synchronous call that never suspends (no await, Promise or
+ * yield between): never live across a suspension point. Callers never keep a value in it across a
+ * call that could suspend.
  */
 export const SCRATCH = new Uint32Array(4 * 16);
 
@@ -62,7 +63,7 @@ export function copy(t: Uint32Array, to: number, s: Uint32Array, from: number): 
   t[o + 3] = s[f + 3] ?? 0;
 }
 
-export function isNegative(t: Uint32Array, at: number): boolean {
+function isNegative(t: Uint32Array, at: number): boolean {
   return (t[at * 4 + 3] ?? 0) >>> 31 === 1;
 }
 
@@ -154,7 +155,7 @@ export function scaleUp(t: Uint32Array, at: number, e: number): boolean {
   return true;
 }
 
-/** `multiplyTo`'s scratch (one synchronous call; R23). */
+/** `multiplyTo`'s scratch (one synchronous call). */
 const HALVES_A = new Float64Array(8);
 const HALVES_B = new Float64Array(8);
 const COLUMNS = new Float64Array(17);

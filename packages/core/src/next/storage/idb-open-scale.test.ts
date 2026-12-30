@@ -1,4 +1,4 @@
-/** R25.5: opening data/log depends on their boundaries, never physical record count. */
+/** Opening data/log depends on their boundaries, never physical record count. */
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { expect, it } from "vitest";
 import { openIndexedDb, type IdbDatabaseLike, type IdbStoreLike } from "./idb-like.js";

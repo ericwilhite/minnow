@@ -1,7 +1,7 @@
 /**
- * Join keys in canonical form: what a hash join hashes, partitions and compares (track B7).
+ * Join keys in canonical form: what a hash join hashes, partitions and compares.
  *
- * ## Law (SQL equality, DECISIONS.md C7/C8)
+ * ## Law (SQL equality)
  * Two keys are equal exactly when their canonical forms are equal, and equal keys hash equally:
  * - int32, date, bool: one word, the value.
  * - int64, time, timestamp: two words (lo, hi) of the exact value, whatever the vector's
@@ -17,11 +17,11 @@
  *   bytes or enum column as a header byte (0 null, 1 a value), its byte length (4 bytes) and
  *   its bytes as stored. Each part is self-delimiting, so equal keys are exactly equal bytes.
  *   Text is not escaped (escaping exists for memcomparable order, which equality does not
- *   need: review B7-p2c-3 #4). The batch's keys get one buffer of their exact size (every part's
+ *   need). The batch's keys get one buffer of their exact size (every part's
  *   length is known first), charged before it exists, and each value is copied into it once in
- *   pieces of key work: no regrowth copies a written prefix (review B7-p2c-4).
- * - JSON, arrays and locators are not join keys here (`UnsupportedPlanError`): their equality is
- *   semantic (exec/semantic.ts), so lowering must not plan a hash join on them.
+ *   pieces of key work: no regrowth copies a written prefix.
+ * - JSONB and arrays take that encoding too (keys/structural-key.ts). JSON, arrays of JSON values and
+ *   locators are not join keys here (`UnsupportedPlanError`).
  * - NULL: a key column compared with `=` makes the row unmatched (`nulls` bit set). With
  *   `IS NOT DISTINCT FROM` (`nullSafe`) a null is a value: its words are 0 and the extra mask word
  *   (or the encoding's null header) tells it apart from every non-null value.
@@ -29,13 +29,19 @@
  * ## Hashing
  * `hashWords` (murmur-style mixing per word, then fmix32) and xxHash32 for bytes. Partitioning
  * uses the top bits of `levelHash(h, level)`; table slots use further bits of the same value, so
- * routing and buckets never share bits (design-joins-agg-spill.md "Radix").
+ * routing and buckets never share bits.
  *
  * Extraction reads flat, constant and dictionary vectors, writes caller-owned scratch, and
  * allocates nothing per row.
  */
 import { XxHash32Stream, xxHash32, xxHash32View } from "../hash/xxhash32.js";
-import { KeyBatch, encodeKeyBatch, type KeyColumn } from "../keys/key-encoding.js";
+import {
+  KeyBatch,
+  encodeKeyBatch,
+  equalityPartBound,
+  writeEqualityPart,
+  type KeyColumn,
+} from "../keys/key-encoding.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, Validity, Vector } from "../vector/vector.js";
@@ -46,7 +52,7 @@ import { Slice, runToEnd, type SlicedJob } from "./slices.js";
 
 export const HASH_SEED = 0x2f0b_3c4d;
 /** Most words a key keeps inline in its hash-table slot. */
-export const MAX_INLINE_WORDS = 6;
+const MAX_INLINE_WORDS = 6;
 
 export type KeyPart = "w1" | "w2i" | "w2f" | "w4" | "raw" | "enc";
 
@@ -73,7 +79,11 @@ function partOf(type: PhysicalType): KeyPart {
     case "interval":
       return "enc";
     case "json":
+      if (type.binary) return "enc";
+      throw new UnsupportedPlanError("a hash-join key of type json");
     case "array":
+      if (type.element.kind !== "json") return "enc";
+      throw new UnsupportedPlanError("a hash-join key of type json[]");
     case "locator":
       throw new UnsupportedPlanError(`a hash-join key of type ${type.kind}`);
   }
@@ -171,7 +181,7 @@ export function levelHash(hash: number, level: number): number {
 
 // --- extraction ------------------------------------------------------------------------------
 
-// Module scratch, sync-only (R23.1): written and read inside one synchronous extraction.
+// Module scratch, sync-only: written and read inside one synchronous extraction.
 const f64 = new Float64Array(1);
 const f64Words = new Int32Array(f64.buffer);
 
@@ -194,7 +204,7 @@ export class KeyScratch {
   rawData: { readonly bytes: Uint8Array; readonly offsets: Int32Array } | null = null;
   /**
    * `raw`: the slots index a dictionary (or a constant), so rows repeat slots: a lookup does one
-   * comparison per distinct slot (review B7-p2c-1 #3c).
+   * comparison per distinct slot.
    */
   rawShared = false;
   #rawViewBytes: Uint8Array | null = null;
@@ -209,6 +219,14 @@ export class KeyScratch {
   unmatchable = 0;
   /** When `extractKeys` stopped early: the bytes the encoder was refused (else 0). */
   requiredBytes = 0;
+  /**
+   * When `extractKeys` stopped early: room that is certain to hold the keys of every row asked for,
+   * and of the first row alone. A caller reserves one of them as one step and calls again.
+   */
+  batchBytes = 0;
+  rowBytes = 0;
+  /** The last call fell short: the next one sizes its buffer first, for its step's room to hold. */
+  sized = false;
   count = 0;
 
   constructor(
@@ -399,6 +417,8 @@ function extractNullMasks(
   if (count > out.capacity) throw new RangeError("More key rows than the scratch holds");
   out.count = count;
   out.requiredBytes = 0;
+  out.batchBytes = 0;
+  out.rowBytes = 0;
   keyNulls(keys, ids, from, count, out.nulls);
   const strict = ~out.layout.nullSafeMask;
   let unmatchable = 0;
@@ -533,7 +553,7 @@ const UNBOUNDED = new Slice(Infinity);
  * The `enc` keys of rows `from … from + count` into `out.encoded` (the module comment's form):
  * the persisted encoding of the non-varlen columns, then each text, bytes or enum column
  * length-prefixed and copied in steps of key work, so an oversized value spans steps. Returns
- * the rows done: fewer when the grant refused bytes (`out.requiredBytes`).
+ * the rows done: fewer when the grant refused bytes (`out.rowBytes`, `out.batchBytes`).
  */
 function* encodeJob(
   keys: readonly Vector[],
@@ -554,6 +574,10 @@ function* encodeJob(
       if (vector === undefined) throw new RangeError("Join key column out of range");
       return { vector, direction: "asc", nulls: "first" };
     });
+  out.requiredBytes = 0;
+  out.batchBytes = 0;
+  out.rowBytes = 0;
+  if (out.sized) return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
   if (layout.rawColumns.length === 0) {
     // No varlen column: the persisted encoding is the key.
     const result = encodeKeyBatch(
@@ -562,12 +586,10 @@ function* encodeJob(
       { length: Number.MAX_SAFE_INTEGER, selection },
       encoded,
     );
-    out.requiredBytes = result.done ? 0 : result.requiredBytes;
     if (work.spend(encoded.writer.length + 4 * result.encoded, slice)) yield;
-    return result.encoded;
+    if (result.done) return result.encoded;
+    return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
   }
-  let n = count;
-  out.requiredBytes = 0;
   const parts = out.encodedParts;
   if (parts !== null) {
     const result = encodeKeyBatch(
@@ -576,94 +598,125 @@ function* encodeJob(
       { length: Number.MAX_SAFE_INTEGER, selection },
       parts,
     );
-    if (!result.done) {
-      n = result.encoded;
-      out.requiredBytes = result.requiredBytes;
-    }
-    if (work.spend(parts.writer.length + 4 * n, slice)) yield;
+    if (work.spend(parts.writer.length + 4 * result.encoded, slice)) yield;
+    if (!result.done) return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
   }
   const writer = encoded.writer;
-  writer.reset();
-  writer.limit = Infinity;
-  encoded.count = 0;
-  if (!encoded.reserveOffsets(n + 1)) {
-    out.requiredBytes = 4 * (n + 1);
-    return 0;
-  }
-  encoded.offsets[0] = 0;
   const raw = layout.rawColumns;
   // Every part's encoded length is known before any copy (the persisted part, then per varlen
   // column a header, a 4-byte length and the bytes): the batch's keys get one buffer of their
-  // exact size, charged before it exists, so no regrowth ever copies a written prefix (review
-  // B7-p2c-3 #4 / B7-p2c-4). When the grant refuses, as many leading rows as fit (at least one).
-  const ends = new Float64Array(n + 1);
-  for (let k = 0; k < n; k++) {
-    const row = selection.rows[k] ?? 0;
-    let size = parts === null ? 0 : (parts.offsets[k + 1] ?? 0) - (parts.offsets[k] ?? 0);
-    for (const c of raw) {
-      const vector = keys[c];
-      if (vector === undefined) continue;
-      const slot = sourceSlot(vector, row);
-      if (slot < 0) size += 1;
-      else {
-        const offsets = (flatOf(vector).data as { offsets: Int32Array }).offsets;
-        size += 5 + (offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0);
-      }
+  // exact size, charged before it exists, so no regrowth ever copies a written prefix.
+  let total = 0;
+  for (let k = 0; k < count; k++) {
+    if (parts !== null) total += (parts.offsets[k + 1] ?? 0) - (parts.offsets[k] ?? 0);
+    for (const c of raw) total += rawPartBytes(keys[c], selection.rows[k] ?? 0);
+  }
+  if (work.spend(8 * count, slice)) yield;
+  if (!encoded.reserve(count + 1, total))
+    return yield* encodeSizedJob(keys, selection.rows, count, out, work, slice);
+  for (let k = 0; k < count; k++) {
+    if (parts !== null) {
+      const start = parts.offsets[k] ?? 0;
+      writer.fixed(parts.writer.bytes, start, (parts.offsets[k + 1] ?? 0) - start);
     }
+    yield* writeRawParts(keys, raw, selection.rows[k] ?? 0, writer, work, slice);
+    encoded.offsets[k + 1] = writer.length;
+    encoded.count = k + 1;
+    if (work.spend(16, slice)) yield;
+  }
+  return count;
+}
+
+/** Bytes of a text, bytes or enum part: a header, then its length and bytes unless it is null. */
+function rawPartBytes(vector: Vector | undefined, row: number): number {
+  if (vector === undefined) return 0;
+  const slot = sourceSlot(vector, row);
+  if (slot < 0) return 1;
+  const { offsets } = flatOf(vector).data as { offsets: Int32Array };
+  return 5 + (offsets[slot + 1] ?? 0) - (offsets[slot] ?? 0);
+}
+
+function* writeRawParts(
+  keys: readonly Vector[],
+  raw: readonly number[],
+  row: number,
+  writer: KeyBatch["writer"],
+  work: KeyWork,
+  slice: Slice,
+): SlicedJob<void> {
+  for (const c of raw) {
+    const vector = keys[c];
+    if (vector === undefined) continue;
+    const slot = sourceSlot(vector, row);
+    if (slot < 0) {
+      writer.byte(0);
+      continue;
+    }
+    const data = flatOf(vector).data as { bytes: Uint8Array; offsets: Int32Array };
+    const start = data.offsets[slot] ?? 0;
+    const end = data.offsets[slot + 1] ?? 0;
+    writer.byte(1);
+    writer.int32(end - start);
+    for (let at = start; at < end;) {
+      const piece = Math.min(end - at, Math.max(WORK_CHUNK, work.left));
+      writer.fixed(data.bytes, at, piece);
+      at += piece;
+      if (work.spend(piece, slice)) yield;
+    }
+  }
+}
+
+/**
+ * The same keys when memory is short: one buffer, of a size that is certain to hold them, for as
+ * many leading rows as fit. Returns those rows, 0 when not even one fits. Nothing grows here and
+ * no part is written twice, so `out.rowBytes` or `out.batchBytes` of room is always enough.
+ */
+function* encodeSizedJob(
+  keys: readonly Vector[],
+  rows: ArrayLike<number>,
+  count: number,
+  out: KeyScratch,
+  work: KeyWork,
+  slice: Slice,
+): SlicedJob<number> {
+  const encoded = out.encoded;
+  if (encoded === null) return count;
+  const { rawColumns, encodedColumns } = out.layout;
+  out.encodedParts?.writer.reset();
+  const writer = encoded.writer;
+  out.sized = true;
+  const ends = new Float64Array(count + 1);
+  for (let k = 0; k < count; k++) {
+    const row = rows[k] ?? 0;
+    let size = 0;
+    for (const c of encodedColumns) {
+      const vector = keys[c];
+      if (vector !== undefined) size += equalityPartBound(vector, row);
+    }
+    for (const c of rawColumns) size += rawPartBytes(keys[c], row);
     ends[k + 1] = (ends[k] ?? 0) + size;
   }
-  if (work.spend(8 * n, slice)) yield;
-  for (;;) {
-    const total = ends[n] ?? 0;
-    if (total <= writer.bytes.length) break;
-    if (out.encodedCharge.allocate(total)) {
-      // The writer is empty (reset): nothing is copied into the new buffer.
-      out.encodedCharge.free(writer.bytes.length);
-      writer.bytes = new Uint8Array(total);
-      break;
-    }
-    if (n === 1) {
-      out.requiredBytes = total;
-      return 0;
-    }
-    n = Math.max(1, n >> 1);
-    out.requiredBytes = total;
+  if (work.spend(8 * count, slice)) yield;
+  // The offsets may have to grow too, beside the ones they replace.
+  const room = (n: number): number => (ends[n] ?? 0) + 4 * (n + 1);
+  out.batchBytes = room(count);
+  out.rowBytes = room(Math.min(1, count));
+  let n = count;
+  while (!encoded.reserve(n + 1, ends[n] ?? 0)) {
+    out.requiredBytes = room(n);
+    if (n <= 1) return 0;
+    n >>= 1;
   }
+  if (n === count) out.sized = false;
   for (let k = 0; k < n; k++) {
-    const row = selection.rows[k] ?? 0;
-    const keyStart = writer.length;
-    try {
-      if (parts !== null) {
-        const start = parts.offsets[k] ?? 0;
-        writer.fixed(parts.writer.bytes, start, (parts.offsets[k + 1] ?? 0) - start);
-      }
-      for (const c of raw) {
-        const vector = keys[c];
-        if (vector === undefined) continue;
-        const slot = sourceSlot(vector, row);
-        if (slot < 0) {
-          writer.byte(0);
-          continue;
-        }
-        const data = flatOf(vector).data as { bytes: Uint8Array; offsets: Int32Array };
-        const start = data.offsets[slot] ?? 0;
-        const end = data.offsets[slot + 1] ?? 0;
-        writer.byte(1);
-        writer.int32(end - start);
-        for (let at = start; at < end;) {
-          const piece = Math.min(end - at, Math.max(WORK_CHUNK, work.left));
-          writer.fixed(data.bytes, at, piece);
-          at += piece;
-          if (work.spend(piece, slice)) yield;
-        }
-      }
-    } catch (error) {
-      // The writer's refusal (its grant denied the growth): stop before this row.
-      if (!(error instanceof Error) || !("requiredBytes" in error)) throw error;
-      writer.length = keyStart;
-      out.requiredBytes = Number(error.requiredBytes);
-      return k;
+    const row = rows[k] ?? 0;
+    const start = writer.length;
+    for (const c of encodedColumns) {
+      const vector = keys[c];
+      if (vector !== undefined) writeEqualityPart(writer, vector, row);
     }
+    if (work.spend(writer.length - start, slice)) yield;
+    yield* writeRawParts(keys, rawColumns, row, writer, work, slice);
     encoded.offsets[k + 1] = writer.length;
     encoded.count = k + 1;
     if (work.spend(16, slice)) yield;
@@ -671,12 +724,12 @@ function* encodeJob(
   return n;
 }
 
-/** Key bytes one bounded step of key work scans (hashing, encoding, comparing): R23.2. */
+/** Key bytes one bounded step of key work scans (hashing, encoding, comparing). */
 export const KEY_STEP_BYTES = 256 * 1024;
 
 /** Keys longer than this get a second hash (`HASH_SEED2`): 64 bits before any byte compare. */
 export const LONG_KEY_BYTES = 64;
-export const HASH_SEED2 = 0x6a09_e667;
+const HASH_SEED2 = 0x6a09_e667;
 
 /** Both hashes of one key, at once (the synchronous paths; the key fits a step). */
 function hashInto(
@@ -696,10 +749,10 @@ function hashInto(
 }
 
 /**
- * A budget of key bytes per step (review B7-p2c-2: every byte of hashing and equality counts).
+ * A budget of key bytes per step (every byte of hashing and equality counts).
  * `spend(bytes, slice)` returns true ("yield now") when the step is used up and the slice is
- * due; the budget then starts again. Every caller must yield on true before more key work
- * (review B7-p2c-3 #1): the next `spend` throws when no task began on the slice's clock since a
+ * due; the budget then starts again. Every caller must yield on true before more key work:
+ * the next `spend` throws when no task began on the slice's clock since a
  * "yield now" (the runner's yield begins one), so an ignored signal fails loudly rather than
  * running a chain in one step. `total` is the bytes spent overall (tests read it per step).
  */
@@ -741,7 +794,7 @@ const WORK_CHUNK = 4096;
  * steps of the budget: a key longer than what is left is streamed (XxHash32Stream), so an
  * oversized key spans many steps. Equal to `hashInto` for every key.
  */
-export function* hashKeyJob(
+function* hashKeyJob(
   bytes: Uint8Array,
   start: number,
   end: number,
@@ -1162,7 +1215,7 @@ export function keyNulls(
 }
 
 /** A selection view over explicit row ids for the key encoder (identity rows get a scratch). */
-// Module scratch (R23.1), safe across awaits: filled once with identity rows and never written
+// Module scratch, safe across awaits: filled once with identity rows and never written
 // again, so a view handed out stays valid when the array is later replaced by a longer one.
 let identity = new Uint16Array(0);
 function rowsSelection(

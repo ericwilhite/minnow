@@ -16,13 +16,8 @@ import {
   type SqlType,
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import {
-  integerInput,
-  MICROS_PER_DAY,
-  numericInput,
-  samePhysicalType,
-  type PhysicalType,
-} from "../types.js";
+import { integerInput, MICROS_PER_DAY, samePhysicalType, type PhysicalType } from "../types.js";
+import { numericInput } from "../numeric.js";
 import {
   DATE_NEG_INFINITY,
   DATE_POS_INFINITY,
@@ -34,7 +29,13 @@ import {
   MAX_ARRAY_DIMENSIONS,
   type ArrayElement,
 } from "../vector/array-value.js";
+import {
+  evalActiveScalarConst,
+  readsJsonNow,
+  type ScalarConstResult,
+} from "./active-const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
+import { plainDecimal, plainInput, plainNumeric } from "./plain-input.js";
 import { sqlTypeName } from "./result.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -105,42 +106,61 @@ export function orderOriginOf(expr: ScalarExpr): unknown {
   return orderOriginByExpr.get(expr);
 }
 
-const c11LoweredCastByExpr = new WeakSet<ScalarExpr>();
-
-/** Marks a lowered `CAST(... AS numeric)` emitted for Minnow's C11 `AVG(int)` merged-key rule. */
-export function markC11LoweredCast(expr: ScalarExpr): void {
-  c11LoweredCastByExpr.add(expr);
-}
-
-export function isC11LoweredCast(expr: ScalarExpr): boolean {
-  return c11LoweredCastByExpr.has(expr);
-}
+/** What `canonicalizeRelForOrder` made: only origins read these, so two origins may share one. */
+const canonicalForOrder = new WeakSet();
 
 /**
  * Strips sequential operator IDs / minted output names from a lowered IR relation or scalar
  * expression and substitutes bound correlation parameter slots with their outer expressions so
  * two semantically identical subqueries compare equal in `sameOrderExpression`.
+ *
+ * A nested subquery is reached twice: from its operator, and from the origin of its result
+ * column. So each object is made canonical once (`done`), and a canonical one that has nothing
+ * left to substitute is shared. Copied each time, origins would double with every level.
  */
 export function canonicalizeRelForOrder(
   value: unknown,
   slotToOuter: ReadonlyMap<number, unknown>,
 ): unknown {
+  return canonical(value, slotToOuter, new Map());
+}
+
+function canonical(
+  value: unknown,
+  slotToOuter: ReadonlyMap<number, unknown>,
+  done: Map<object, unknown>,
+): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
   if (ArrayBuffer.isView(value)) return value;
+  const known = done.get(value);
+  if (known !== undefined) return known;
+  const made = canonicalObject(value, slotToOuter, done);
+  done.set(value, made);
+  if (made !== null && typeof made === "object") canonicalForOrder.add(made);
+  return made;
+}
+
+function canonicalObject(
+  value: object,
+  slotToOuter: ReadonlyMap<number, unknown>,
+  done: Map<object, unknown>,
+): unknown {
+  const shared = canonicalForOrder.has(value);
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeRelForOrder(item, slotToOuter));
+    const items = value.map((item) => canonical(item, slotToOuter, done));
+    return shared && items.every((item, at) => item === value[at]) ? value : items;
   }
   const obj = value as Record<string, unknown>;
   const winWrap = windowWrapperInfoByRel.get(obj);
   if (winWrap !== undefined) {
     return {
       __windowWrapper: true,
-      base: canonicalizeRelForOrder(winWrap.base, slotToOuter),
-      windows: canonicalizeRelForOrder(winWrap.windows, slotToOuter),
+      base: canonical(winWrap.base, slotToOuter, done),
+      windows: canonical(winWrap.windows, slotToOuter, done),
     };
   }
   if ("__decorrelatedThunk" in obj && typeof obj.__decorrelatedThunk === "function") {
-    return canonicalizeRelForOrder((obj.__decorrelatedThunk as () => unknown)(), slotToOuter);
+    return canonical((obj.__decorrelatedThunk as () => unknown)(), slotToOuter, done);
   }
   if (obj.op === "param" && typeof obj.slot === "number") {
     const outerExpr = slotToOuter.get(obj.slot);
@@ -150,64 +170,73 @@ export function canonicalizeRelForOrder(
         : { __pendingOuter: outerExpr };
     }
   }
-  if (obj.op === "apply" && Array.isArray(obj.bindings)) {
-    const innerSlots = new Map<number, unknown>(slotToOuter);
-    const canonicalBindings: unknown[] = [];
-    for (let i = 0; i < obj.bindings.length; i++) {
-      const binding = obj.bindings[i] as { readonly slot?: number; readonly expr?: unknown };
-      if (typeof binding.slot === "number") {
-        innerSlots.set(binding.slot, { __applyBinding: i });
-      }
-      canonicalBindings.push({ expr: canonicalizeRelForOrder(binding.expr, slotToOuter) });
-    }
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(obj)) {
-      if (key === "id") continue;
-      if (key === "bindings") {
-        out[key] = canonicalBindings;
-      } else if (key === "inner") {
-        out[key] = canonicalizeRelForOrder(entry, innerSlots);
-      } else {
-        out[key] = canonicalizeRelForOrder(entry, slotToOuter);
-      }
-    }
-    return out;
-  }
+  let changed = !shared;
   const out: Record<string, unknown> = {};
+  // The slots an `apply` binds, for its inner relation; a canonical one names none any more.
+  const bound = new Map<number, unknown>();
+  let bindings: unknown[] | null = null;
+  if (obj.op === "apply" && Array.isArray(obj.bindings)) {
+    bindings = obj.bindings.map(
+      (binding: { readonly slot?: number; readonly expr?: unknown }, i) => {
+        if (typeof binding.slot === "number") {
+          bound.set(binding.slot, { __applyBinding: i });
+          changed = true;
+        }
+        const expr = canonical(binding.expr, slotToOuter, done);
+        if (expr !== binding.expr) changed = true;
+        return { expr };
+      },
+    );
+  }
   const isWinOrigin = "__win" in obj;
   for (const [key, entry] of Object.entries(obj)) {
-    if (key === "id" && typeof obj.op === "string") continue;
-    if (key === "name" && typeof entry === "string" && isMinted(entry)) continue;
-    // Inside separate subqueries, PostgreSQL equal() compares analyzed WindowClauses rather than
-    // raw WindowDef syntax (so `ORDER BY id`, `qv.id`, `"id"`, `id::int`, `id ASC`, `NULLS LAST`
-    // match across subqueries while still remaining distinct within the same query block).
-    if (isWinOrigin && (key === "partition" || key === "order")) continue;
-    out[key] = canonicalizeRelForOrder(entry, slotToOuter);
+    if (
+      (key === "id" && typeof obj.op === "string") ||
+      (bindings === null && key === "name" && typeof entry === "string" && isMinted(entry)) ||
+      // Inside separate subqueries, PostgreSQL equal() compares analyzed WindowClauses rather than
+      // raw WindowDef syntax (so `ORDER BY id`, `qv.id`, `"id"`, `id::int`, `id ASC`, `NULLS LAST`
+      // match across subqueries while still remaining distinct within the same query block).
+      (bindings === null && isWinOrigin && (key === "partition" || key === "order"))
+    ) {
+      changed = true;
+      continue;
+    }
+    if (bindings !== null && key === "bindings") {
+      out[key] = bindings;
+      continue;
+    }
+    out[key] =
+      bound.size > 0 && key === "inner"
+        ? canonical(entry, new Map([...slotToOuter, ...bound]), new Map())
+        : canonical(entry, slotToOuter, done);
+    if (out[key] !== entry) changed = true;
   }
-  if (typeof obj.op === "string") {
+  if (typeof obj.op === "string" && bindings === null) {
     const sOrig = obj as unknown as ScalarExpr;
     const sOut = out as unknown as ScalarExpr;
     const tag = orderCastTagOf(sOrig);
     if (tag !== undefined) {
-      rememberOrderCastTag(
-        sOut,
-        tag.tag,
+      const inner =
         tag.inner === undefined
           ? undefined
-          : (canonicalizeRelForOrder(tag.inner, slotToOuter) as ScalarExpr),
-      );
+          : (canonical(tag.inner, slotToOuter, done) as ScalarExpr);
+      if (inner !== tag.inner) changed = true;
+      rememberOrderCastTag(sOut, tag.tag, inner);
     }
     const unf = unfoldedScalarExpr(sOrig);
     if (unf !== sOrig) {
-      rememberUnfoldedExpr(sOut, canonicalizeRelForOrder(unf, slotToOuter) as ScalarExpr);
+      const unfolded = canonical(unf, slotToOuter, done) as ScalarExpr;
+      if (unfolded !== unf) changed = true;
+      rememberUnfoldedExpr(sOut, unfolded);
     }
     const orig = orderOriginOf(sOrig);
     if (orig !== undefined) {
-      rememberOrderOrigin(sOut, canonicalizeRelForOrder(orig, slotToOuter));
+      const origin = canonical(orig, slotToOuter, done);
+      if (origin !== orig) changed = true;
+      rememberOrderOrigin(sOut, origin);
     }
-    if (isC11LoweredCast(sOrig)) markC11LoweredCast(sOut);
   }
-  return out;
+  return changed ? out : value;
 }
 
 /**
@@ -259,6 +288,15 @@ export function sameOrderExpression(
       return sameOrderExpression(oa ?? sa, ob ?? sb, resolveDecorrelated);
     }
   }
+  return sameStructure(a, b, (x, y) => sameOrderExpression(x, y, resolveDecorrelated));
+}
+
+/** Structural equality over plain values, typed arrays, and own-property objects. */
+export function sameStructure(
+  a: unknown,
+  b: unknown,
+  recurse: (x: unknown, y: unknown) => boolean,
+): boolean {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
@@ -280,8 +318,7 @@ export function sameOrderExpression(
     x.length === y.length &&
     x.every(
       ([key, value]) =>
-        Object.hasOwn(b, key) &&
-        sameOrderExpression(value, (b as Record<string, unknown>)[key], resolveDecorrelated),
+        Object.hasOwn(b, key) && recurse(value, (b as Record<string, unknown>)[key]),
     )
   );
 }
@@ -298,7 +335,7 @@ export interface Typed {
   readonly varchar?: true;
   readonly expr: ScalarExpr;
   readonly nullable: boolean;
-  /** Renders as a JS bigint (ruling R17.1; lower/result.ts). */
+  /** Renders as a JS bigint (lower/result.ts). */
   readonly big: boolean;
   readonly pending?:
     | { readonly kind: "text"; readonly text: string }
@@ -391,7 +428,7 @@ export function canImplicitlyCast(from: PhysicalType, to: PhysicalType): boolean
 const NUMERIC_KINDS = new Set(["int32", "int64", "float32", "float64", "decimal"]);
 
 /** PostgreSQL's assignment context: implicit casts, numeric narrowing, anything to text. */
-function canAssign(from: PhysicalType, to: PhysicalType): boolean {
+export function canAssign(from: PhysicalType, to: PhysicalType): boolean {
   if (canImplicitlyCast(from, to)) return true;
   if (NUMERIC_KINDS.has(from.kind) && NUMERIC_KINDS.has(to.kind)) return true;
   if (to.kind === "text") return true;
@@ -710,9 +747,18 @@ function parsePgArrayLiteral(
   };
 }
 
+function isJsonText(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A pending constant as a constant of `type`: folded when lowering knows the value exactly, else
- * cast by the executor in `context` (an assignment never truncates: 22001, review finding 4).
+ * cast by the executor in `context` (an assignment never truncates: SQLSTATE 22001).
  */
 function constantOf(text: string, type: PhysicalType, context: CoercionContext): ScalarExpr {
   const assignment = context === "assignment";
@@ -726,16 +772,16 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
     case "json":
       if (!type.binary) {
         // Syntax validation only; retain duplicates, number spellings and whitespace.
-        try {
-          JSON.parse(text);
-        } catch {
+        if (!isJsonText(text))
           throw new PlanningError("invalid input syntax for type json", "22P02");
-        }
         return textLiteral(text, type);
       }
       // jsonb input reports its first defect in text order with its own codes (22P05 for
-      // \u0000): its cast checks it (exec/kernels/jsonb-canonical.ts), not lowering.
-      return castTo(textLiteral(text), type, assignment);
+      // \u0000): its cast checks it (exec/kernels/jsonb-canonical.ts), now unless that takes
+      // long and the runtime's own parser accepts it.
+      return !readsJsonNow(text) && isJsonText(text)
+        ? castTo(textLiteral(text), type, assignment)
+        : jsonbConstant(text, type, assignment);
     case "uuid":
       // PostgreSQL's uuid input: 32 hex digits, a hyphen allowed after any group of four, the
       // whole optionally in braces.
@@ -747,7 +793,7 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
     case "text":
       return type.maxLength === undefined
         ? textLiteral(text, type)
-        : castTo(textLiteral(text), type, assignment);
+        : textInput(text, type, assignment);
     case "bool": {
       const word = trimAsciiBoolSpace(text).toLowerCase();
       if (COERCE_BOOL_TRUE.has(word)) return boolLiteral(true);
@@ -781,11 +827,51 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
         typeof input === "string"
           ? numericSpecialLiteral(input, of)
           : decimalLiteral(input.coefficient, input.scale, of);
-      return type.scale === null ? value(type) : castTo(value(), type, assignment);
+      if (type.scale === null) return value(type);
+      const fits = typeof input !== "string" && plainNumeric(input.coefficient, input.scale, type);
+      return assignment && !fits
+        ? inputCast(value(), type, true)
+        : castTo(value(), type, assignment);
     }
     default:
-      return castTo(textLiteral(text), type, assignment);
+      return textInput(text, type, assignment);
   }
+}
+
+/**
+ * The cast of a constant to `type`, checked now with the executor's own kernel. PostgreSQL calls
+ * the type's input function while it analyses the statement (`coerce_type`), so a malformed
+ * constant fails even where no row reaches it: `WHERE false AND ts = 'bad'` is 22007.
+ */
+function inputCast(constant: ScalarExpr, type: PhysicalType, assignment: boolean): ScalarExpr {
+  const cast = castTo(constant, type, assignment);
+  readInput(cast);
+  return cast;
+}
+
+/** What the executor's kernel reads now; its refusal of a malformed constant is the statement's. */
+function readInput(cast: ScalarExpr): ScalarConstResult | undefined {
+  const input = evalActiveScalarConst(cast, true);
+  if (input?.ok === false && input.error?.sqlState.startsWith("22") === true)
+    throw new PlanningError(input.error.message, input.error.sqlState);
+  return input;
+}
+
+/** The cast of a quoted constant, checked now where its text does not say that it is well formed. */
+const textInput = (text: string, type: PhysicalType, assignment: boolean): ScalarExpr =>
+  plainInput(text, type)
+    ? castTo(textLiteral(text), type, assignment)
+    : inputCast(textLiteral(text), type, assignment);
+
+/**
+ * A quoted jsonb constant: the value that is read now, so that no row reads it again. One that is
+ * much longer than its text (`1e10000`) stays a cast, whose rows release it.
+ */
+function jsonbConstant(text: string, type: PhysicalType, assignment: boolean): ScalarExpr {
+  const cast = castTo(textLiteral(text), type, assignment);
+  const input = readInput(cast);
+  if (input?.ok !== true || input.json === undefined) return cast;
+  return input.json.length <= 2 * text.length ? textLiteral(input.json, type) : cast;
 }
 
 function castTo(
@@ -828,7 +914,7 @@ export function coerce(
     );
     return { expr: constantOf(text, type, context), nullable: typed.nullable, big: false };
   }
-  // R17.1: a bigint parameter or an explicit CAST AS BIGINT renders bigint; an implicit
+  // A bigint parameter or an explicit CAST AS BIGINT renders bigint; an implicit
   // widening keeps the operand's rendering; nothing else does.
   if (pending?.kind === "null") return { expr: nullLiteral(type), nullable: true, big: false };
   if (pending?.kind === "text")
@@ -857,7 +943,7 @@ export function coerce(
   }
   const from = typed.expr.type;
   if (samePhysicalType(from, type))
-    // R17.1: CAST AS BIGINT renders bigint even over an int8 (`count(*)::bigint`, finding 8).
+    // CAST AS BIGINT renders bigint even over an int8 (e.g. `count(*)::bigint`).
     return int64 && context === "explicit" && !typed.big ? { ...typed, big: true } : typed;
   // Dropping a modifier for a comparison is no cast: a VARCHAR(40) value is a text value.
   if (context === "implicit" && sameBase(from, type) && samePhysicalType(type, baseType(type)))
@@ -930,10 +1016,24 @@ export function coerce(
     }
   }
   return {
-    expr: castTo(typed.expr, type, context === "assignment", context === "implicit"),
+    // A constant that does not fit the column it is assigned to fails without a row too:
+    // PostgreSQL folds the length and range conversions of a target list while it plans.
+    expr:
+      context === "assignment" && typed.expr.op === "literal" && !fitsColumn(typed.expr, type)
+        ? inputCast(typed.expr, type, true)
+        : castTo(typed.expr, type, context === "assignment", context === "implicit"),
     nullable: typed.nullable,
     big,
   };
+}
+
+/** Whether a NUMERIC constant surely fits the NUMERIC column it is assigned to. */
+function fitsColumn(expr: ScalarExpr, type: PhysicalType): boolean {
+  if (expr.op !== "literal" || type.kind !== "decimal" || expr.value.validity !== null)
+    return false;
+  if (expr.value.data.layout === "decimal") return plainDecimal(expr.value.data, type);
+  const value = integerLiteralValue(expr);
+  return value !== null && plainNumeric(value, 0, type);
 }
 
 /** A pending value with no context left: text, or the placeholder's fixed type. */
@@ -949,8 +1049,8 @@ export function settle(typed: Typed, parameters: ParameterTypes): Typed {
 /** An operand's type as PostgreSQL's operator errors print it: `format_type_be`, without a type
  * modifier (`character varying`, `character`, `numeric`). */
 export function operandName(type: PhysicalType): string {
-  if (type.kind === "text" && type.maxLength !== undefined)
-    return type.fixed === true ? "character" : "character varying";
+  if (type.kind === "text" && type.fixed === true) return "character";
+  if (type.kind === "text" && type.maxLength !== undefined) return "character varying";
   return sqlTypeName(baseType(type));
 }
 
@@ -978,6 +1078,17 @@ export function comparisonType(
         "42883",
       );
   }
+  // The array operators take two arrays of one element type (anyarray), whatever cast joins them.
+  const arrays = values.filter(
+    (value) => value.pending === undefined && value.expr.type.kind === "array",
+  );
+  const [array] = arrays;
+  const other = arrays.find((value) => array !== undefined && !sameElements(array, value));
+  if (array !== undefined && other !== undefined)
+    throw new PlanningError(
+      `operator does not exist: ${nameOf(array)} ${operator} ${nameOf(other)}`,
+      "42883",
+    );
   let common: PhysicalType;
   try {
     common = commonType(values, "comparison");
@@ -991,7 +1102,7 @@ export function comparisonType(
         commonType([left, right], "comparison");
       } catch {
         throw new PlanningError(
-          `operator does not exist: ${operandName(left.expr.type)} ${operator} ${operandName(right.expr.type)}`,
+          `operator does not exist: ${nameOf(left)} ${operator} ${nameOf(right)}`,
           "42883",
         );
       }
@@ -1019,13 +1130,28 @@ export function comparisonType(
   return withoutNumericModifier(common);
 }
 
+function sameElements(left: Typed, right: Typed): boolean {
+  const { type: a } = left.expr,
+    { type: b } = right.expr;
+  return a.kind === "array" && b.kind === "array" && sameBase(a.element, b.element);
+}
+
+/**
+ * Refuses a key PostgreSQL has no operator for (42883): JSON (JSONB has them) can neither order rows
+ * nor put equal ones together.
+ */
+export function requireKeyType(type: PhysicalType, what: "ordering" | "equality"): void {
+  if (type.kind === "json" && !type.binary)
+    throw new PlanningError(`could not identify an ${what} operator for type json`, "42883");
+}
+
 /** numeric(p, s) as numeric; any other type as it is. */
 function withoutNumericModifier(type: PhysicalType): PhysicalType {
   return type.kind === "decimal" ? baseType(type) : type;
 }
 
 /** The type with typmod -1: numeric without its scale, text and CHAR without their length. */
-function withoutModifier(type: PhysicalType): PhysicalType {
+export function withoutModifier(type: PhysicalType): PhysicalType {
   if (type.kind === "text" && type.maxLength !== undefined)
     return type.fixed === true ? { kind: "text", fixed: true } : { kind: "text" };
   return withoutNumericModifier(type);
@@ -1042,7 +1168,75 @@ export function typedAs(type: PhysicalType): Typed {
 
 /** An operand as PostgreSQL's operator error names it: an untyped literal is `unknown`. */
 export function nameOf(value: Typed): string {
-  return value.pending === undefined ? operandName(value.expr.type) : "unknown";
+  if (value.pending !== undefined) return "unknown";
+  return value.varchar === true ? "character varying" : operandName(value.expr.type);
+}
+
+/** The functions of the table (ir/functions.ts) that lowering calls for an operator. */
+const OPERATORS: Readonly<Record<string, string>> = {
+  add: "+",
+  sub: "-",
+  neg: "-",
+  json_get: "->",
+  json_get_text: "->>",
+};
+
+/** What a statement calls, as PostgreSQL's errors name it. */
+export interface Callee {
+  readonly kind: "function" | "operator";
+  readonly name: string;
+}
+
+function calleeOf(fn: string): Callee {
+  const operator = OPERATORS[fn];
+  return operator === undefined
+    ? { kind: "function", name: fn }
+    : { kind: "operator", name: operator };
+}
+
+/** "text + integer", "- text" or "round(text, integer)": the call by its arguments' types. */
+function signatureOf(
+  callee: Callee,
+  args: readonly Typed[],
+  parameters: ParameterTypes | null,
+): string {
+  const names = args.map((arg) => {
+    const fixed =
+      arg.pending?.kind === "param" ? (parameters?.type(arg.pending.index) ?? null) : null;
+    return fixed === null ? nameOf(arg) : operandName(fixed);
+  });
+  if (callee.kind === "function") return `${callee.name}(${names.join(", ")})`;
+  return names.length === 1 ? `${callee.name} ${names.join("")}` : names.join(` ${callee.name} `);
+}
+
+/** No function or operator of the name takes arguments of these types (42883). */
+export function noSuchCall(
+  callee: Callee,
+  args: readonly Typed[],
+  parameters: ParameterTypes | null = null,
+): PlanningError {
+  const call = signatureOf(callee, args, parameters);
+  return new PlanningError(
+    callee.kind === "function"
+      ? `function ${call} does not exist`
+      : `operator does not exist: ${call}`,
+    "42883",
+  );
+}
+
+/** More than one takes them, and none is the better match (42725). */
+export function ambiguousCall(
+  callee: Callee,
+  args: readonly Typed[],
+  parameters: ParameterTypes | null = null,
+): PlanningError {
+  const call = signatureOf(callee, args, parameters);
+  return new PlanningError(
+    callee.kind === "function"
+      ? `function ${call} is not unique`
+      : `operator is not unique: ${call}`,
+    "42725",
+  );
 }
 
 /**
@@ -1090,7 +1284,7 @@ export function arrayElementType(
   readonly unconvertible: ReadonlyMap<number, string>;
 } {
   // json and jsonb never convert to each other implicitly in PostgreSQL: the running type is the
-  // first one's, whatever next/'s implicit json -> jsonb would make it, and the other kind is an
+  // first one's, whatever the engine's implicit json -> jsonb would make it, and the other kind is an
   // item the type cannot be converted from.
   const firstJson = items.find(
     (item) => item.pending === undefined && item.expr.type.kind === "json",
@@ -1177,9 +1371,9 @@ export function commonType(
 }
 
 /**
- * An implicit cast a common type may use: next/'s json -> jsonb cast is not one (PostgreSQL has
- * none, `json-to-jsonb-implicit-cast`), so json beside jsonb is one category neither converts to
- * (42846, "COALESCE could not convert type jsonb to json").
+ * An implicit cast a common type may use: the engine's json -> jsonb cast is not one (PostgreSQL casts
+ * json to jsonb only in an assignment or explicitly), so json beside jsonb is one category neither
+ * converts to (42846, "COALESCE could not convert type jsonb to json").
  */
 function resultCast(from: PhysicalType, to: PhysicalType): boolean {
   if (from.kind === "json" && to.kind === "json" && from.binary !== to.binary) return false;
@@ -1350,15 +1544,16 @@ interface Candidate {
  * unknown argument the string category if a candidate accepts it, else the one category every
  * candidate accepts; finally, when every known argument has one type, the candidate taking that
  * type at the unknown positions. Throws 42883 when nothing fits and 42725 when more than one
- * candidate is left (`'1' + '2'`, as PostgreSQL).
+ * candidate is left (`'1' + '2'`, as PostgreSQL), and names `callee` in both.
  */
 export function resolveFunction(
   fn: string,
   args: readonly Typed[],
   parameters: ParameterTypes,
+  callee: Callee = calleeOf(fn),
 ): Resolved {
   const overloads = FUNCTIONS[fn];
-  if (overloads === undefined) throw new PlanningError(`function ${fn} does not exist`, "42883");
+  if (overloads === undefined) throw noSuchCall(callee, args, parameters);
   const array = overloads.find((o) => o.arrayArgument !== undefined);
   if (array?.arrayArgument !== undefined && args.length === 2) {
     const at = array.arrayArgument,
@@ -1420,7 +1615,7 @@ export function resolveFunction(
     };
   }
   // A type-variable overload (coalesce, greatest…) takes the arguments' common type. A
-  // zero-argument overload is an ordinary exact match (review finding 5).
+  // zero-argument overload is an ordinary exact match.
   const generic = expanded.find(
     ({ params }) => params.length > 0 && params.every((param) => param === "T"),
   );
@@ -1433,8 +1628,7 @@ export function resolveFunction(
       throw new PlanningError("could not identify a comparison function for type json", "42883");
     return { fn, args: args.map(() => type), result: type };
   }
-  if (kinds.includes(null))
-    throw new PlanningError(`function ${fn} does not accept these argument types`, "42883");
+  if (kinds.includes(null)) throw noSuchCall(callee, args, parameters);
   const candidates: Candidate[] = expanded.flatMap(({ overload, params }) =>
     params.includes("T") || params.includes("any")
       ? []
@@ -1466,8 +1660,7 @@ export function resolveFunction(
       );
     }),
   );
-  if (viable.length === 0)
-    throw new PlanningError(`function ${fn}(${kinds.join(", ")}) does not exist`, "42883");
+  if (viable.length === 0) throw noSuchCall(callee, args, parameters);
   const keepMost = (score: (candidate: Candidate) => number): void => {
     const best = Math.max(...viable.map(score));
     viable = viable.filter((candidate) => score(candidate) === best);
@@ -1503,7 +1696,6 @@ export function resolveFunction(
     if (same.length === 1) viable = same;
   }
   const [only] = viable;
-  if (only === undefined || viable.length > 1)
-    throw new PlanningError(`function ${fn}(${kinds.join(", ")}) is not unique`, "42725");
+  if (only === undefined || viable.length > 1) throw ambiguousCall(callee, args, parameters);
   return resolved(only);
 }

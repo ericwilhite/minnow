@@ -1,4 +1,4 @@
-/** R4: pin-time capture is read-only, synchronous, and preserves reservation horizons. */
+/** Pin-time sequence capture is read-only, synchronous, and preserves reservation horizons. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -70,7 +70,7 @@ for (const seed of seedsFor("next-snapshot-sequences", [0xb285, 0xb286]))
                 captured = sequences.capture(definitions, grant);
               try {
                 expect(captured).not.toBeInstanceOf(Promise);
-                // R4/pg_dump: all already-emitted sequence state, independent of row MVCC.
+                // pg_dump semantics: all already-emitted sequence state, independent of row MVCC.
                 expect(captured.value).toEqual(expected(Infinity));
                 expect(Object.isFrozen(captured.value)).toBe(true);
                 expect(history.length).toBe(before);

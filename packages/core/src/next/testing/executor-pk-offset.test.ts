@@ -203,7 +203,7 @@ it.each(seedsFor("next-executor-pk-offset", [0xe141, 0xe142]))(
                 expect(stats.opens).toBe(0);
                 reach.reach("zero unopened");
               } else if (eligible) {
-                // Cursor contract (#27): a window of at most one cursor batch over a stored
+                // Cursor contract: a window of at most one cursor batch over a stored
                 // table is sized first, so it opens a sizing cursor, then the execution cursor,
                 // over the same window. Any other eligible query opens the execution cursor only.
                 // Every cursor is closed once and reads exactly the window.

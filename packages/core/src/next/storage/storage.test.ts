@@ -120,7 +120,7 @@ describe("fence acquisition", () => {
     expect(closed).toBe(1);
   });
 
-  it("fails, closes the fence and releases the lock when the open itself overruns (review probe)", async () => {
+  it("fails, closes the fence and releases the lock when the open itself overruns", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const locks = new SimLocks();
@@ -245,7 +245,7 @@ describe("stale owners", () => {
     await second.release();
   });
 
-  it("a fenced owner's publish never reaches the disk, at any crash (review probe)", async () => {
+  it("a fenced owner's publish never reaches the disk, at any crash", async () => {
     for (let seed = 1; seed <= 30; seed++)
       for (const fence of ["handle", "epoch"] as const) {
         const disk = new SimDisk({ seed });

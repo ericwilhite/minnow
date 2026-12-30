@@ -2,12 +2,15 @@
  * Correctness and edge-case tests for the synchronous JSON/JSONB extraction fast path
  * (`validateJsonSync`, `extractJsonFieldSync`, `decodeJsonStringSync`, and `JsonNode.evaluate`).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PhysicalType } from "../../types.js";
 import type { Batch } from "../../vector/vector.js";
 import { ExecutionError } from "../errors.js";
 import { JsonExpressions } from "../json-expressions.js";
 import type { Operator } from "../pipeline.js";
+import { Slice } from "../slices.js";
+import { DECLINED, jsonRowWriter, READ_BYTES } from "./json-parts.js";
+import { compileJson, installJsonHost, type JsonNode } from "./json.js";
 import { OutputArena } from "./vectors.js";
 import { decodeJsonStringSync, extractJsonFieldSync, validateJsonSync } from "./json-scan.js";
 import { I32, TEXT, batchOf, call, col, lit, numbers, texts, valueAt } from "./test-support.js";
@@ -269,5 +272,108 @@ describe("synchronous JSON/JSONB extraction fast path", () => {
         expect(rows).toEqual(["ok", null, null]);
         arena.close();
       });
+  });
+
+  it("reads 5 KiB to 64 KiB documents in one step and checks slice deadlines on input bytes", async () => {
+    // 5 KiB document with 300 fields, 64 KiB document at the limit, and 64 KiB + 1 past it.
+    const fields300 = `{${Array.from({ length: 300 }, (_, i) => `"f${String(i)}": "v${String(i)}"`).join(", ")}}`;
+    expect(fields300.length).toBeGreaterThan(4096);
+    expect(fields300.length).toBeLessThan(READ_BYTES);
+    const padAtLimit = "a".repeat(READ_BYTES - '{"pad": "", "k": "z"}'.length);
+    const docAtLimit = `{"pad": "${padAtLimit}", "k": "z"}`;
+    expect(docAtLimit.length).toBe(READ_BYTES);
+    const docPastLimit = `{"pad": "${padAtLimit}x", "k": "z"}`;
+    expect(docPastLimit.length).toBe(READ_BYTES + 1);
+
+    const docsVec = texts([fields300, docAtLimit, docPastLimit], JSONB_TYPE);
+    const keyVec = texts(["f299", "k", "k"]);
+    const writer = jsonRowWriter(
+      "json_get_text",
+      TEXT,
+      [docsVec, keyVec],
+      Uint16Array.of(0, 1, 2),
+      3,
+    );
+    expect(writer).not.toBeNull();
+    const out = new Uint8Array(64);
+    expect(writer?.write(0, out, 0)).toBe(4);
+    expect(decoder.decode(out.subarray(0, 4))).toBe("v299");
+    expect(writer?.write(1, out, 0)).toBe(1);
+    expect(decoder.decode(out.subarray(0, 1))).toBe("z");
+    expect(writer?.write(2, out, 0)).toBe(DECLINED);
+
+    // Wide document with a > 4 KiB extracted value still succeeds on single-row fast path fallback.
+    const longVal = "q".repeat(5000);
+    const docLongField = `{"k": "${longVal}", "s": "ok"}`;
+    expect(await evalJsonExpr(JSONB_TYPE, "json_get_text", [docLongField], "s")).toEqual(["ok"]);
+    expect(await evalJsonExpr(JSONB_TYPE, "json_get_text", [docLongField], "k")).toEqual([longVal]);
+    expect(await evalJsonExpr(JSONB_TYPE, "json_get", [docLongField], "k")).toEqual([
+      `"${longVal}"`,
+    ]);
+
+    // 20 rows (< 64 CHECK_ROWS) of 16 KiB documents with 1-byte output (20 bytes total output,
+    // 320 KiB total input): #writeRows must check slice.due() based on input bytes read.
+    const wideDoc = `{"pad": "${"p".repeat(16384)}", "k": "x"}`;
+    const manyDocs = Array.from({ length: 20 }, () => wideDoc);
+    const manyBatch = batchOf([texts(manyDocs, JSONB_TYPE)]);
+    const slice = new Slice(Infinity);
+    const dueSpy = vi.spyOn(slice, "due").mockReturnValue(true);
+    let held = 0;
+    const arena = new OutputArena(
+      {
+        allocate(bytes) {
+          held += bytes;
+          return true;
+        },
+        free(bytes) {
+          held -= bytes;
+        },
+      },
+      32,
+    );
+    installJsonHost(arena, {
+      slice,
+      memory: () => ({
+        // eslint-disable-next-line require-yield -- test host
+        *take(bytes: number) {
+          held += bytes;
+        },
+        tryTake(bytes: number) {
+          held += bytes;
+          return true;
+        },
+        free(bytes: number) {
+          held -= bytes;
+        },
+      }),
+      evaluate: () => {
+        throw new Error("Unexpected sync evaluate");
+      },
+    });
+    const node = compileJson(
+      TEXT,
+      "json_get_text",
+      [
+        {
+          type: JSONB_TYPE,
+          evaluate: (b) => {
+            const col = b.columns[0];
+            if (col === undefined) throw new Error("Missing JSONB input column");
+            return col;
+          },
+        },
+        { type: TEXT, evaluate: () => texts(Array.from({ length: 20 }, () => "k")) },
+      ],
+      arena,
+    ) as JsonNode;
+    const job = node.run(manyBatch, null);
+    let yields = 0;
+    for (let step = job.next(); !step.done; step = job.next()) yields++;
+    node.reset();
+    arena.close();
+    dueSpy.mockRestore();
+    expect(held).toBe(0);
+    // ~320 KiB input / 32 KiB CHECK_BYTES => ~10 deadline checks and yields.
+    expect(yields).toBeGreaterThanOrEqual(8);
   });
 });

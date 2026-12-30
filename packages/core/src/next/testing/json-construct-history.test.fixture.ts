@@ -3,7 +3,7 @@ import { afterEach, expect, vi } from "vitest";
 import type { Execution, PreparedPlan } from "../exec/executor.js";
 import { ResultBuffers } from "../exec/result-buffer.js";
 import { Governor } from "../memory/governor.js";
-import { StorageCore } from "./storage-core.js";
+import { StorageCore, spooledCore } from "./storage-core.js";
 
 // Capture once, before any seed installs observers. Never chain a previous history's spy.
 // eslint-disable-next-line @typescript-eslint/unbound-method -- used with its original receiver.
@@ -22,9 +22,10 @@ export class JsonCampaign {
   guard(): void {
     this.#controller.signal.throwIfAborted();
   }
-  async history(cap: number): Promise<JsonHistory> {
+  /** `spooled` pins the plan (exec/expansion.ts) for a control frozen on that plan. */
+  async history(cap: number, spooled = false): Promise<JsonHistory> {
     this.guard();
-    const history = new JsonHistory(cap, () => this.guard());
+    const history = new JsonHistory(cap, () => this.guard(), spooled);
     this.#histories.add(history); // Own even the asynchronous open before awaiting it.
     await history.ready;
     history.guard();
@@ -39,9 +40,9 @@ export class JsonCampaign {
 }
 
 export class JsonHistory {
-  readonly core = new StorageCore();
+  readonly core: StorageCore;
   readonly governor: Governor;
-  readonly ready = this.core.open();
+  readonly ready: Promise<StorageCore>;
   readonly #controller = new AbortController();
   readonly #executions = new Set<Execution>();
   readonly #observers = new Set<() => void>();
@@ -50,7 +51,10 @@ export class JsonHistory {
   constructor(
     cap: number,
     readonly campaignGuard: () => void,
+    spooled = false,
   ) {
+    this.core = spooled ? spooledCore() : new StorageCore();
+    this.ready = this.core.open();
     this.governor = new Governor(cap);
   }
   guard(): void {

@@ -587,3 +587,52 @@ for (const seed of seedsFor("next-result-wide-frame", [0xf301, 0xf302]))
     );
     reach.assertReached();
   });
+
+/**
+ * A sink at its admitted minimum waits for its consumer's frames, not in `channel.ready()`: for a
+ * stream paced by its caller (a cursor), that wait is on the caller too, so the channel reports
+ * the stream parked until the frame comes back (memory/governor.ts "waitForCaller").
+ */
+it.each([
+  { wait: "a progress loan's frame return", window: 64, value: 200_000 },
+  { wait: "credit for a frame below the window", window: 1024 * 1024, value: 600 },
+])("parks a caller-paced stream while it waits for $wait", async ({ window, value }) => {
+  const h = await pressured();
+  const changes: boolean[] = [];
+  const channel = new ResultChannel([{ name: "0", type: TEXT, nullable: false }], {
+    windowBytes: window,
+    onParked: (parked) => changes.push(parked),
+  });
+  channel.pacedByCaller();
+  const sink = new ResultSink([TEXT], h.grant, channel, 0, { now: () => 0 });
+  const expected = ["a", "b", "c"].map((c) => c.repeat(value));
+  const producer = (async () => {
+    if (sink.push({ length: 3, columns: [texts(expected)], selection: null }) === "blocked")
+      await sink.ready();
+    await sink.finish();
+  })();
+  const actual: unknown[] = [];
+  let frames = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const frame = await channel.next();
+    if (frame === null) break;
+    frames++;
+    // The producer cannot go on until this frame comes back: the stream waits for its caller.
+    expect(channel.parked).toBe(true);
+    const column = frame.payload.columns[0];
+    if (column?.form !== "flat") throw new Error("missing frame column");
+    for (let row = 0; row < frame.payload.rowCount; row++)
+      actual.push(valueAt({ ...column, type: TEXT }, row));
+    frame.release();
+  }
+  await producer;
+  await channel.delivered;
+  expect(actual).toEqual(expected);
+  expect(frames, "one row per frame: each waits for the one before").toBe(3);
+  expect(channel.parked).toBe(false);
+  expect(changes.length).toBeGreaterThan(0);
+  expect(changes.at(-1)).toBe(false);
+  h.grant.close();
+  h.hog.close();
+});

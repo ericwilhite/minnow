@@ -30,7 +30,7 @@ import { StorageCore } from "./storage-core.js";
 import { yieldTask } from "../task.js";
 import { oracleRows } from "./differential-adapter.js";
 
-/** NUMERIC parameters whose binding sizes differ: 1 and 2^64 (the review's repro). */
+/** NUMERIC parameters whose binding sizes differ: 1 and 2^64. */
 const SMALL = "1",
   LARGE = "18446744073709551616";
 const native = (value: string): bigint => BigInt(value);

@@ -10,8 +10,10 @@ import { seedsFor } from "../../testing/seeds.js";
 import { ProtocolClient } from "./client.js";
 import { callTask } from "./client-call.js";
 import { writeColumns } from "./client-input.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { MinnowDatabase } from "./database.js";
 import { MinnowDatabaseClient } from "./database-client.js";
-import { CancelledError, OutcomeUnknownError } from "./errors.js";
+import { CancelledError, ClientClosedError, OutcomeUnknownError } from "./errors.js";
 for (const seed of seedsFor("next-public-client-binding", [0xb73e, 0xb73f]))
   it(`preserves typed input validity and terminal authority (${String(seed)})`, async () => {
     const reach = createReach("client binding", PUBLIC_CLIENT_BINDING_REACH);
@@ -191,3 +193,18 @@ for (const seed of seedsFor("next-public-cursor-concurrency", [0xb746, 0xb747]))
     );
     reach.assertReached();
   }, 60000);
+
+// Law: errors.mdx, "ClientClosedError: a call was made after db.close()", and "Memory &
+// cancellation": a cancelled call rejects with the signal's own reason. `columns` opens a
+// standalone cursor as next() does, so it is refused as next() is.
+it("refuses the columns of a cursor not opened before its client closed or its signal aborted", async () => {
+  const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
+  const controller = new AbortController();
+  const aborted = db.cursor("SELECT 1 AS x", [], { signal: controller.signal });
+  const reason = new Error("not needed any more");
+  controller.abort(reason);
+  await expect(aborted.columns).rejects.toBe(reason);
+  const late = db.cursor("SELECT 1 AS x");
+  await db.close();
+  await expect(late.columns).rejects.toBeInstanceOf(ClientClosedError);
+});

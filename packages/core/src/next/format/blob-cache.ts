@@ -1,9 +1,9 @@
 /**
  * A cache of values decoded from verified blobs, keyed by the blob (`(address, length,
- * checksum)`): parsed chunk directories (ruling R15.7), inflated gzip pages (R15.5), and any
+ * checksum)`): parsed chunk directories, inflated gzip pages, and any
  * other decoded metadata a holder wants to keep across readers (group roots, directory pages).
  *
- * Accounting follows the space's lease rule (R5):
+ * Accounting follows the space's lease rule:
  * - An entry a holder uses is **pinned**: its size is charged to that holder's budget (the holder
  *   charges it, before it decodes on a miss, or when a pin succeeds on a hit), not to the cache,
  *   and it cannot be evicted.
@@ -14,8 +14,8 @@
  *   cache by `oldestUnusedAt` (memory/governor.ts rule 6).
  * One holder may pin an entry several times; each `pin` or `admit` is undone by one `unpin`.
  *
- * A one-pass scan's pin (`{ once: true }`, storage/extents.ts `ReadOptions.once`) is not a use
- * (review B2-p2h #2): while every pin of an entry is one, the entry keeps its place in the
+ * A one-pass scan's pin (`{ once: true }`, storage/extents.ts `ReadOptions.once`) is not a use:
+ * while every pin of an entry is one, the entry keeps its place in the
  * eviction order and its `usedAt` (it is skipped while pinned), and the last such unpin charges it
  * again where it is. An ordinary pin meanwhile counts as usual. Unpin with the same option.
  */
@@ -42,8 +42,10 @@ interface Entry<T> {
   oncePins: number;
   /** Charged to the cache (only while unpinned). */
   charged: boolean;
-  /** Present in `#unpinned` eviction order. */
+  /** Present in the eviction order, between `older` and `newer`. */
   listed: boolean;
+  older: Entry<T> | null;
+  newer: Entry<T> | null;
   /** When its last holder let go (`performance.now()`). */
   usedAt: number;
 }
@@ -73,10 +75,13 @@ export class BlobCache<T> implements EvictableCacheLike {
   readonly #byAddress = new Map<number, Entry<T>>();
   readonly #keyMode: 0 | 1 | 2;
   /**
-   * The evictable entries in release order, plus those pinned only by one-pass scans, which keep
-   * their place here (skipped by eviction while pinned).
+   * The ends of the eviction order: the evictable entries in release order, plus those pinned only
+   * by one-pass scans, which keep their place here (skipped by eviction while pinned). It is linked
+   * through the entries: the governor evicts one entry at a time, and the first entry of a Set is
+   * found only past all those deleted before it.
    */
-  readonly #unpinned = new Set<Entry<T>>();
+  #oldest: Entry<T> | null = null;
+  #newest: Entry<T> | null = null;
   #evictable = 0;
   #resident = 0;
   #closed = false;
@@ -116,11 +121,36 @@ export class BlobCache<T> implements EvictableCacheLike {
     return this.#entries.get(this.key(ref));
   }
 
+  /** Adds `entry` to the end of the eviction order, released now. */
+  #list(entry: Entry<T>): void {
+    entry.usedAt = performance.now();
+    entry.listed = true;
+    entry.older = this.#newest;
+    if (this.#newest === null) this.#oldest = entry;
+    else this.#newest.newer = entry;
+    this.#newest = entry;
+  }
+
+  #unlist(entry: Entry<T>): void {
+    if (!entry.listed) return;
+    entry.listed = false;
+    if (entry.older === null) this.#oldest = entry.newer;
+    else entry.older.newer = entry.newer;
+    if (entry.newer === null) this.#newest = entry.older;
+    else entry.newer.older = entry.older;
+    entry.older = null;
+    entry.newer = null;
+  }
+
+  /** The entry to evict next, or null. */
+  #victim(): Entry<T> | null {
+    let entry = this.#oldest;
+    while (entry !== null && entry.pins > 0) entry = entry.newer;
+    return entry;
+  }
+
   #remove(entry: Entry<T>): void {
-    if (entry.listed) {
-      entry.listed = false;
-      this.#unpinned.delete(entry);
-    }
+    this.#unlist(entry);
     this.#entries.delete(entry.key);
     if (this.#keyMode !== 0 && this.#byAddress.get(entry.address) === entry)
       this.#byAddress.delete(entry.address);
@@ -142,15 +172,14 @@ export class BlobCache<T> implements EvictableCacheLike {
 
   /** When the entry `evict` takes next was released (the governor's cross-cache order). */
   get oldestUnusedAt(): number | undefined {
-    for (const entry of this.#unpinned) if (entry.pins === 0) return entry.usedAt;
-    return undefined;
+    return this.#victim()?.usedAt;
   }
 
   evict(bytes: number): number {
     let freed = 0;
-    for (const entry of this.#unpinned) {
-      if (freed >= bytes) break;
-      if (entry.pins > 0) continue;
+    while (freed < bytes) {
+      const entry = this.#victim();
+      if (entry === null) break;
       this.#remove(entry);
       this.#evictable -= entry.size;
       freed += entry.size;
@@ -159,6 +188,11 @@ export class BlobCache<T> implements EvictableCacheLike {
       this.#memory.release(entry.size);
     }
     return freed;
+  }
+
+  /** The cached value, or null: not pinned, not a use, and valid only until the caller yields. */
+  peek(ref: BlobRef): T | null {
+    return this.#lookup(ref)?.value ?? null;
   }
 
   /** The entry for `ref`, pinned for the caller, or null. */
@@ -183,10 +217,7 @@ export class BlobCache<T> implements EvictableCacheLike {
       this.#evictable -= entry.size;
       this.#memory.release(entry.size);
     }
-    if (!once && entry.listed) {
-      entry.listed = false;
-      this.#unpinned.delete(entry);
-    }
+    if (!once) this.#unlist(entry);
     entry.pins++;
     if (once) entry.oncePins++;
   }
@@ -219,6 +250,8 @@ export class BlobCache<T> implements EvictableCacheLike {
       oncePins: 0,
       charged: false,
       listed: false,
+      older: null,
+      newer: null,
       usedAt: 0,
     };
     this.#entries.set(key, entry);
@@ -241,20 +274,12 @@ export class BlobCache<T> implements EvictableCacheLike {
     if (entry.pins > 0) {
       // The last ordinary pin went while one-pass pins remain: placed in the order now, as this
       // release would place it; charged when the last pin goes.
-      if (!once && !entry.listed && entry.pins === entry.oncePins) {
-        entry.usedAt = performance.now();
-        entry.listed = true;
-        this.#unpinned.add(entry);
-      }
+      if (!once && !entry.listed && entry.pins === entry.oncePins) this.#list(entry);
       return;
     }
     if (!this.#closed && this.#memory.charge(entry.size)) {
       entry.charged = true;
-      if (!entry.listed) {
-        entry.usedAt = performance.now();
-        entry.listed = true;
-        this.#unpinned.add(entry);
-      }
+      if (!entry.listed) this.#list(entry);
       this.#evictable += entry.size;
     } else {
       this.#remove(entry);

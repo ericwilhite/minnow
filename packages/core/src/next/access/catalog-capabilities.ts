@@ -1,5 +1,9 @@
 /** Transient inspection provenance shared by catalog decoders and all planning boundaries. */
+import { UnsupportedCatalogError } from "../errors.js";
 import { StoreCorruptionError } from "../storage/contract.js";
+
+/** Defined in next/errors.ts (a `DurableFormatError`); re-exported for the catalog readers. */
+export { UnsupportedCatalogError };
 
 // Capability provenance only: retain no unknown payload bytes or extension descriptors.
 const inspections = new WeakSet();
@@ -55,13 +59,5 @@ export function requireWritableCatalogInput(value: unknown): void {
     }
     active.delete(value);
     complete.add(value);
-  }
-}
-
-export class UnsupportedCatalogError extends Error {
-  readonly code = "MINNOW_CATALOG_UNSUPPORTED";
-  constructor(readonly feature: string) {
-    super(`Unsupported required catalog feature: ${feature}`);
-    this.name = "UnsupportedCatalogError";
   }
 }

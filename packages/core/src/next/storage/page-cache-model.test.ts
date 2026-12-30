@@ -1,9 +1,8 @@
 /**
- * A randomized state-machine model of the real PageCache's accounting (review B2-p2e-2, the
- * reviewer's model, committed and extended). A shadow tracks each entry generation's residency,
+ * A randomized state-machine model of the real PageCache's accounting. A shadow tracks each entry generation's residency,
  * pins and descriptor, and the outstanding leases; after every operation the cache's charge must
  * equal the fixed slabs, plus the bytes of every unpinned resident entry, plus the overhead of
- * every cached entry that still lives (resident or pinned: #70 round 9 review, a pin no longer
+ * every cached entry that still lives (resident or pinned: a pin never
  * hands its header to a lease that never charged it), plus the
  * descriptor of every live entry (resident or pinned), and the lease budget the blob bytes of
  * the outstanding leases. Operations: cold and hot reads (ordinary and one-pass), several leases
@@ -159,7 +158,7 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
         if (ref === undefined) throw new Error("no ref");
         let entry = entries.find((each) => each.id === id && each.resident);
         if (op === 0) {
-          // A third of the reads are one-pass (review B2-p2h #1): a hit pins the entry where it
+          // A third of the reads are one-pass: a hit pins the entry where it
           // is listed, a miss stays private to its lease and is never resident.
           const once = random(3) === 0;
           const lease = await cache.read([ref], { budget, once });
@@ -175,7 +174,7 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
         } else if (op === 1) {
           memory.deny = random(2) === 0;
           // A descriptor of the entry's own bytes, or of an equal private copy (a one-pass
-          // read's, review B2-p2g #3), which must never ride on the entry.
+          // read's), which must never ride on the entry.
           const foreign = random(4) === 0;
           const own = cache.peek(ref, { once: true });
           const of = foreign || own === null ? data.slice(id * 4096, id * 4096 + BLOB) : own;
@@ -283,7 +282,7 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
   }, 120_000);
 });
 
-describe("the page cache's accounting: the reviewer's race", () => {
+describe("the page cache's accounting under concurrent cold reads", () => {
   it("keeps a descriptor charged when a concurrent cold read pins the entry the first one admitted", async () => {
     const { cache, memory, budget, arm } = setup();
     const ref = refs[0];

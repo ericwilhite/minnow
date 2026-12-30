@@ -3,10 +3,9 @@
  * `#cutAdmits`, `#nextRootIf`): a flush, merge, log recycle or stage that waits at its root
  * selection while tables and indexes are created, altered and dropped publishes a root that
  * carries every table root it changes with every index the cut's catalog names, or abandons and
- * retries. #86's review (Astra): a flush of a dropped table whose selected catalog still required
- * an index the flush never encoded threw in root assembly, and the flush loop kept that exception
- * for every later write; a merge whose root no longer had its table handed an unowned run to the
- * extent list.
+ * retries: a flush of a dropped table whose selected catalog still names an index the flush never
+ * encoded must not throw in root assembly and fail later writes; a merge whose root no longer has
+ * its table must not hand an unowned run to the extent list.
  *
  * Law: format/manifest.ts "Checkpoints and replay" (a root's table carries every index its catalog
  * has); access/write-path.ts `ExtentDeltaSink` (a new root reaches every extent it adds, checked
@@ -20,8 +19,8 @@
  * held open until the maintenance finishes, then rolled back) × whether, before a merge, the
  * owner is truncated with its log flush held and the merge's cut resumes the moment that truncate
  * is durable, ahead of the truncate's own durability waiter (the appender publishes the durable
- * LSN, then settles waiters newest first; #88 r2 review P1: that root claimed the truncate's LSN
- * with the replaced storage, and a power loss brought the rows back). Afterwards: no write-path
+ * LSN, then settles waiters newest first; that root must not claim the truncate's LSN with the
+ * replaced storage, or a power loss would bring the rows back). Afterwards: no write-path
  * failure, an audit, rows and index probes match the model, the same on the disk a power loss at
  * the truncate's durability leaves, after a reopen (which cross-checks each root's extent list
  * against a walk) and after one more write and reopen.
@@ -61,7 +60,7 @@ const ACTIONS = [
   "drop sibling",
   "insert sibling",
   // A stage only: its transaction rolls back while the stage waits, then another transaction
-  // commits a row to the same table (#86 r3 review: the rolled-back rows became durable with it).
+  // commits a row to the same table (the rolled-back rows must not become durable with it).
   "roll back the stager",
   "truncate owner",
   "truncate sibling",
@@ -77,8 +76,7 @@ const anyCase = fc.record({
   keyless: fc.boolean(),
   /**
    * The maintained table's rows are inserted and deleted again before the maintenance, so a merge
-   * cancels every entry and writes no run (#86 r3 review: its dropped index's inputs were retired
-   * twice).
+   * cancels every entry and writes no run (its dropped index's inputs must not be retired twice).
    */
   emptied: fc.boolean(),
   /**
@@ -93,8 +91,7 @@ type Case = typeof anyCase extends fc.Arbitrary<infer T> ? T : never;
 /**
  * Most histories are drawn from everything; the rest stay random in every field but the one that
  * makes a rare interleaving likely, so each committed seed's random runs reach every state on
- * their own (#86 r4 review: the pinned examples met the reach, and a generator that never drew a
- * keyless owner still passed).
+ * their own (including keyless owners, not only via pinned examples).
  */
 const caseArb: fc.Arbitrary<Case> = fc.oneof(
   { weight: 4, arbitrary: anyCase },
@@ -319,7 +316,7 @@ async function apply(
     case "truncate owner rolled back": {
       // The maintenance finishes while the truncate is open (it may install into the replaced
       // generation), then the truncate rolls back: the rows it replaced are the table's again
-      // (#88 review: the rollback restored a released directory).
+      // (the rollback must not restore a released directory).
       if (!owner) return false;
       const id = tableId(path, "own") ?? 0;
       const tx = await path.begin();
@@ -384,7 +381,7 @@ async function check(path: WritePathImpl, model: Model, h: Harness, label: strin
   await path.quiesce();
   await h.space.audit();
   // The durable root agrees with its catalog (format/manifest.ts "Checkpoints and replay"): a
-  // table root carries runs only for an index that catalog has (#86 r2 review: a merge kept a
+  // table root carries runs only for an index that catalog has (a merge must not keep a
   // dropped index's runs). Checked when the root's catalog is the current one.
   const root = path.state().root;
   if (root.catalogVersion === path.catalog.version)
@@ -652,8 +649,8 @@ async function history(c: Case, reach: Reach<(typeof MAINTENANCE_CUT_DDL_REACH)[
       reach.reach("power loss at a truncate's durability");
     }
     if (stager.rolledBack) {
-      // The aborted staging leaves the root: a recycle's root names none (#86 r3 review: it
-      // stayed named, its extents and memory held).
+      // The aborted staging leaves the root: a recycle's root names none (leaving it named
+      // would keep its extents and memory held).
       await path.recycleLog();
       for (const table of path.state().root.tables)
         expect(table.staged, "no root names the rolled-back staging").toEqual([]);
@@ -687,8 +684,7 @@ async function history(c: Case, reach: Reach<(typeof MAINTENANCE_CUT_DDL_REACH)[
 
 for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
   it(`maintenance at its cut keeps every table root its catalog requires (seed ${String(seed)})`, async () => {
-    // Random histories alone meet the reach: the pinned ones run in their own test (#86 r4 review:
-    // the pinned examples met it, and a generator that never drew a keyless owner still passed).
+    // Random histories alone meet the reach; the pinned ones run in their own test.
     const reach = createReach("maintenance cut DDL", MAINTENANCE_CUT_DDL_REACH);
     await fc.assert(
       fc.asyncProperty(caseArb, (c) => history(c, reach)),
@@ -697,16 +693,16 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
     reach.assertReached();
   });
 
-it("maintenance at its cut keeps the reviews' pinned histories", async () => {
+it("maintenance at its cut keeps pinned interleaving histories", async () => {
   const reach = createReach("maintenance cut DDL, pinned", MAINTENANCE_CUT_DDL_REACH);
   for (const c of PINNED) await history(c, reach);
 });
 
-/** The review's two findings, and each kind with its owner dropped. */
+/** Pinned DDL, truncate, and drop-owner interleavings. */
 const PINNED: Case[] = [
-  // #88 r3 (found by this generator): the stage's transaction rolls back while the stage waits;
-  // an owner truncate held open lets it install into the state the truncate replaced, then rolls
-  // back. Its drop searched only current states, and the restored state kept the staging.
+  // The stage's transaction rolls back while the stage waits; an owner truncate held open lets it
+  // install into the state the truncate replaced, then rolls back. Dropping must search replaced
+  // states too so the restored state does not keep the staging.
   {
     kind: "stage",
     phase: "before",
@@ -716,7 +712,7 @@ const PINNED: Case[] = [
     window: false,
     actions: ["roll back the stager", "truncate owner rolled back"],
   },
-  // #88 r2 review P1: a merge's cut resumes the moment the owner's TRUNCATE is durable, before the
+  // A merge's cut resumes the moment the owner's TRUNCATE is durable, before the
   // truncate's waiter finalizes it (with and without an index on the owner).
   ...[true, false].map((indexed): Case => ({
     kind: "merge",
@@ -727,7 +723,7 @@ const PINNED: Case[] = [
     window: true,
     actions: ["insert sibling"],
   })),
-  // #86 r3 review: a merge that cancels every entry of the index being dropped (keyless: the
+  // A merge that cancels every entry of the index being dropped (keyless: the
   // secondary is the merge's index), and of the key index while a secondary is dropped.
   {
     kind: "merge",
@@ -747,7 +743,7 @@ const PINNED: Case[] = [
     window: false,
     actions: ["drop index owner"],
   },
-  // #86 r3 review: the staging transaction rolls back while its stage waits at either side of
+  // The staging transaction rolls back while its stage waits at either side of
   // the cut, and a later commit to the same table must not take its rows.
   {
     kind: "stage",
@@ -767,9 +763,9 @@ const PINNED: Case[] = [
     window: false,
     actions: ["roll back the stager", "index sibling"],
   },
-  // #88 review P1 1: a flush or merge prepared before a TRUNCATE published the replaced
-  // generation under the truncate's catalog (rows came back; the retirement walk released
-  // storage the merged root still named).
+  // A flush or merge prepared before a TRUNCATE must not publish the replaced
+  // generation under the truncate's catalog (which would bring rows back or retire storage the
+  // merged root still names).
   {
     kind: "flush",
     phase: "before",
@@ -806,7 +802,7 @@ const PINNED: Case[] = [
     window: false,
     actions: ["truncate owner"],
   },
-  // #88 review P1 2: a root assembled before another table's TRUNCATE is adopted into the
+  // A root assembled before another table's TRUNCATE is adopted into the
   // generation it carried, not the one the truncate made.
   {
     kind: "flush",
@@ -826,7 +822,7 @@ const PINNED: Case[] = [
     window: false,
     actions: ["truncate sibling"],
   },
-  // #88 review P1 4: maintenance installed into a generation an open TRUNCATE replaced, then the
+  // Maintenance installed into a generation an open TRUNCATE replaced, then the
   // truncate rolled back.
   {
     kind: "flush",
@@ -860,7 +856,7 @@ const PINNED: Case[] = [
       }),
     ),
   ),
-  // #86 r2 review: an index dropped while a merge waits (the merge's own index, or another).
+  // An index dropped while a merge waits (the merge's own index, or another).
   {
     kind: "merge",
     phase: "before",
@@ -889,7 +885,7 @@ const PINNED: Case[] = [
     window: false,
     actions: ["drop index owner"],
   },
-  // #86 finding 1: the sibling's unbuilt index holds the cut between the owner's new index and
+  // The sibling's unbuilt index holds the cut between the owner's new index and
   // its DROP, so the selected catalog keeps the owner with an index this flush never encoded.
   {
     kind: "flush",

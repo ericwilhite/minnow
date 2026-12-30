@@ -1,6 +1,6 @@
 /**
  * A replay step's key batch is charged what its buffers hold (write/step-charge.ts
- * `replayEntryBytes`, `keyWriterBytes`; #70 rounds 4 and 5), as replay charges it: from the
+ * `replayEntryBytes`, `keyWriterBytes`), as replay charges it: from the
  * estimate `keyBytes` gives replay, through `replayEntryBytes`.
  *
  * Law: the key batch's own growth (keys/key-encoding.ts `KeyBatch`, `KeyWriter.#ensure` and
@@ -15,8 +15,8 @@
  * beside a smaller buffer than the charge's half: then it is a bound.
  *
  * The bound the replay suite allows (testing/replay-admission.test-support.ts) is too wide to
- * see a key batch charged at twice its keys (round 3's: 0.5 MiB over a 1 MiB batch, and under
- * for keys just past a power of two); this checks it alone.
+ * catch a key batch charged at twice its keys (0.5 MiB over a 1 MiB batch, and under for keys
+ * just past a power of two); this checks it alone.
  */
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";

@@ -103,7 +103,7 @@ it.each(seedsFor("next-source-read-recipe", [0xb744, 0xb745]))(
                   await publish();
                   // A preparation that would wait releases what it holds, its source recipe and
                   // the recipe's grant among them, and waits holding nothing (exec/preparation.ts;
-                  // #82 round 5 review, P2: the recipe kept its state through the wait, uncharged).
+                  // the recipe must not keep its state through the wait uncharged).
                   expect(
                     core.harness.path.stats().borrowedChunkBytes,
                     "a waiting attempt keeps no lease",

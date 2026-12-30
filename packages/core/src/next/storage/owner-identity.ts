@@ -41,10 +41,33 @@ export function nextIdentity(previous: OwnerIdentity, takeover: boolean): OwnerI
     throw new StoreCorruptionError("The native owner identity is exhausted");
   return { epoch, generation, reader: DURABLE_READER_VERSION, writer: DURABLE_WRITER_VERSION };
 }
+/**
+ * The oldest fence capabilities this build opens. 1.0 has no released predecessor, so the
+ * supported range is exactly the current version. A later build that upgrades older stores on
+ * open lowers these to the oldest version it upgrades (and widens the `epochSlot` registry).
+ */
+export const OLDEST_SUPPORTED_READER_VERSION = DURABLE_READER_VERSION;
+export const OLDEST_SUPPORTED_WRITER_VERSION = DURABLE_WRITER_VERSION;
+/** Whether a record needing `reader` and `writer` is from before the oldest version this build opens. */
+export function predatesSupport(reader: number, writer: number): boolean {
+  return (
+    reader <= DURABLE_READER_VERSION &&
+    writer <= DURABLE_WRITER_VERSION &&
+    (reader < OLDEST_SUPPORTED_READER_VERSION || writer < OLDEST_SUPPORTED_WRITER_VERSION)
+  );
+}
+/** A capability outside the supported range, older or newer, is a format refusal, never damage. */
 export function requireIdentityCapabilities(identity: OwnerIdentity): void {
-  if (identity.reader > DURABLE_READER_VERSION || identity.writer > DURABLE_WRITER_VERSION)
+  const reader = identity.reader,
+    writer = identity.writer;
+  if (reader > DURABLE_READER_VERSION || writer > DURABLE_WRITER_VERSION)
     throw new DurableFormatError(
-      `Native fence requires reader ${String(identity.reader)} / writer ${String(identity.writer)}`,
+      `Native fence requires reader ${String(reader)} / writer ${String(writer)}`,
+    );
+  if (predatesSupport(reader, writer))
+    throw new DurableFormatError(
+      `Native fence was written by an unsupported older build (reader ${String(reader)} / writer ${String(writer)}; this build opens reader ${String(OLDEST_SUPPORTED_READER_VERSION)}–${String(DURABLE_READER_VERSION)} / writer ${String(OLDEST_SUPPORTED_WRITER_VERSION)}–${String(DURABLE_WRITER_VERSION)})`,
+      "older",
     );
 }
 export function encodeOwnerIdentity(identity: OwnerIdentity): Uint8Array {
@@ -78,14 +101,12 @@ export function decodeOwnerIdentity(bytes: Uint8Array): OwnerIdentity | null {
     reader: view.getUint32(24, true),
     writer: view.getUint32(28, true),
   };
-  if (
-    identity.epoch < 1 ||
-    identity.generation < identity.epoch ||
-    identity.reader < 1 ||
-    identity.writer < 1
-  )
-    throw new StoreCorruptionError("Malformed native fence identity");
+  // Capabilities first: a record from another version is refused as such, whatever its other
+  // fields say. The registry's reader/writer lanes then hold by construction, and only counters
+  // and reserved bits remain, which are damage under a supported version.
   requireIdentityCapabilities(identity);
+  if (identity.epoch < 1 || identity.generation < identity.epoch)
+    throw new StoreCorruptionError("Malformed native fence identity");
   requireHeader("epochSlot", bytes, StoreCorruptionError);
   return identity;
 }
@@ -132,7 +153,11 @@ export function identityFromNames(
     )
       found = { epoch, generation, reader, writer };
   }
-  if (found !== undefined) requireIdentityCapabilities(found);
+  if (
+    found !== undefined &&
+    (found.epoch !== 0 || found.generation !== 0 || found.reader !== 0 || found.writer !== 0)
+  )
+    requireIdentityCapabilities(found);
   return found;
 }
 
@@ -153,6 +178,10 @@ export interface DeleteLockManagerLike {
 export function deleteHostLockName(name: string): string {
   return `minnow:${name}:host`;
 }
+
+/** Like an owner's own lock (`owner/election.ts:ownerAliveLockName`): the host lock is in use. */
+const deleteAliveLockName = (name: string): string =>
+  `${deleteHostLockName(name)}:${crypto.randomUUID()}`;
 
 /** Whether any held Web Lock indicates an active storage fence, backend lease, or client liveness lock for `name`. */
 export function isStorageFenceHeld(name: string, heldNames: readonly string[]): boolean {
@@ -244,15 +273,19 @@ export async function withExclusiveDeleteLock<T>(
   }
 
   const hostLock = deleteHostLockName(name);
-  const deadline = Date.now() + inUseTimeoutMs;
-
-  if (inUseTimeoutMs === 0) {
-    let result!: T;
-    await locks.request(hostLock, { ifAvailable: true }, async (lock) => {
-      if (lock === null) throw inUseDeleteError(name, inUseTimeoutMs);
+  let result!: T;
+  const exclusive = () =>
+    locks.request(deleteAliveLockName(name), {}, async () => {
       await waitForStorageFencesToClear(name, locks, deadline, inUseTimeoutMs, signal);
       signal?.throwIfAborted();
       result = await run();
+    });
+  const deadline = Date.now() + inUseTimeoutMs;
+
+  if (inUseTimeoutMs === 0) {
+    await locks.request(hostLock, { ifAvailable: true }, async (lock) => {
+      if (lock === null) throw inUseDeleteError(name, inUseTimeoutMs);
+      await exclusive();
     });
     return result;
   }
@@ -271,14 +304,11 @@ export async function withExclusiveDeleteLock<T>(
   }, inUseTimeoutMs);
 
   try {
-    let result!: T;
     await locks.request(hostLock, { signal: lockAbort.signal }, async () => {
       state.entered = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onCallerAbort);
-      await waitForStorageFencesToClear(name, locks, deadline, inUseTimeoutMs, signal);
-      signal?.throwIfAborted();
-      result = await run();
+      await exclusive();
     });
     return result;
   } catch (error) {

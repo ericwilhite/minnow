@@ -1,11 +1,12 @@
-/** R23: the stop callback is honored at its first requested task slice, without more rows. */
+/** The stop callback is honored at its first requested task slice, without more rows. */
 import fc from "fast-check";
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, MERGE_STOP_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { UNCHARGED, need } from "./bytes.js";
 import { DEFAULT_MERGE_POLICY, MergeAbortedError, mergeRuns } from "./merge.js";
-import { encodeRun, RunEncoder, RunReader, runRef } from "./runs.js";
+import { RunEncoder, RunReader, runRef } from "./runs.js";
+import { encodeRun } from "./test-support.js";
 import { Harness } from "./test-support.js";
 const reach = createReach("merge stop at slice", MERGE_STOP_STATES);
 afterAll(() => reach.assertReached());

@@ -8,7 +8,7 @@ Run data-modifying statements through `db.execute(sql, params)`. Every write is 
 <Callout title="Primary keys & batch writes">
   SQL `UPDATE` and `DELETE` work on both keyed and keyless tables. Batch `db.upsert()`,
   `db.update()`, and `db.delete()` require a `PRIMARY KEY` (scalar or composite) to address rows by
-  key.
+  key, or a `UNIQUE NOT NULL` column in a table without one.
 </Callout>
 
 ## Insert
@@ -28,6 +28,9 @@ FROM orders
 WHERE status = 'completed' AND placed_at < TIMESTAMP '2025-01-01'
 ```
 
+The query can be any [subquery form](/docs/sql/select#subqueries): `WITH`, `VALUES`, or a `UNION`,
+with or without parentheses.
+
 Omitted columns receive their `DEFAULT` expression, `IDENTITY` / `SERIAL` value, or `NULL`. Stored generated columns are computed automatically and cannot be assigned directly.
 
 ## Upsert (`ON CONFLICT`)
@@ -44,7 +47,9 @@ WHERE products.unit_price <> EXCLUDED.unit_price
 RETURNING product_id, name, unit_price
 ```
 
-Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows.
+Use `ON CONFLICT DO NOTHING` to silently ignore conflicting rows. The assignments and the condition of
+`DO UPDATE` cannot contain a subquery, and cannot set a column of the conflict key or of the primary
+key (`0A000`): change a key with an `UPDATE`.
 
 ## Update
 
@@ -55,6 +60,17 @@ UPDATE products
 SET unit_price = ROUND(unit_price * 1.05, 2)
 WHERE category = 'Kitchen'
 RETURNING product_id, unit_price
+```
+
+A query can give several columns their values at once. No row sets them to `NULL`, and more than one
+row fails with `21000`:
+
+```sql
+UPDATE products
+SET (category, unit_price) = (
+  SELECT p.category, p.unit_price FROM products p WHERE p.product_id = 1
+)
+WHERE products.product_id = 2
 ```
 
 ```sql
@@ -82,6 +98,25 @@ WHERE o.customer_id = c.customer_id
   AND c.active = FALSE
 ```
 
+### `RETURNING` with other tables
+
+After `UPDATE ... FROM` and `DELETE ... USING`, `RETURNING *` returns the columns of the target, then
+those of the other tables. Write `RETURNING o.*` for the target's columns only.
+
+A column of another table is returned by its name alone, without the table's name before it. If two
+tables have a column of that name, give it a new one:
+
+```sql
+DELETE FROM orders o
+USING (SELECT customer_id AS id, name AS customer_name FROM customers) c
+WHERE o.customer_id = c.id
+  AND o.status = 'cancelled'
+RETURNING o.order_id, customer_name
+```
+
+A subquery in `RETURNING` cannot read a column of the changed row. Run a `SELECT` after the statement, in
+the same transaction.
+
 ## Merge & truncate
 
 Synchronize a target table from a source query in one statement with `MERGE INTO`, or clear a table with `TRUNCATE TABLE`:
@@ -96,13 +131,30 @@ WHEN NOT MATCHED THEN INSERT (product_id, sku, name, category, unit_price)
   VALUES (s.product_id, s.sku, s.name, s.category, s.unit_price)
 ```
 
+A subquery in `ON`, `WHEN`, or an action cannot read a column of the target or the source. Compute
+the value in the source query instead, as one more column.
+
+The source is a table, a view, or a query. Name its columns after the alias when it is a list of rows, as in `USING (VALUES ('TEA-1', 4.5)) AS s(sku, unit_price)`.
+
+One case fails with SQLSTATE `0A000` and changes nothing: a `MERGE` that deletes a row and gives its key to another row, while child rows still reference the deleted row through `ON DELETE CASCADE`, `SET NULL`, or `SET DEFAULT`. The same holds for a child row that such a `MERGE` deletes or clears while its key goes to another child row, when rows of a third table reference it with such an action. Delete the row in a statement of its own first, in the same transaction.
+
+Two more cases differ from PostgreSQL. A `MERGE` that deletes a row and gives another row a key whose child rows then take a `UNIQUE` value of the deleted row's children fails with `23505` and changes nothing; here too, delete the row first. And two foreign keys over one column can reference different keys of the parent table, so that one child row references two parent rows. When one `UPDATE` changes both, PostgreSQL gives the child row the new key of the parent row that it updated first. Minnow gives it the new key of the parent row that it references through the foreign key declared first; with a trigger on the child table, it can also be the one PostgreSQL takes. The references stay intact either way: when the new key is missing from the other column, the statement fails with `23503` and changes nothing.
+
+Take a foreign key over `(x)` and a later one over `(x, y)`, both without `ON UPDATE` or with `CASCADE`. When an `UPDATE` changes both parent columns, PostgreSQL moves `x` first and then refuses the statement with `23503`, as no parent has the new `x` with the old `y`. Minnow can move both columns together and accept the statement. Declare the key over `(x, y)` first if the schema also has to work in PostgreSQL.
+
+Minnow checks unique keys when the statement ends, so one row can take the key that another row of the same `UPDATE` leaves, in any order. Some schemas with several foreign keys over one column are an exception: see [when two foreign keys write one column](#when-two-foreign-keys-write-one-column).
+
+`ON UPDATE SET DEFAULT` can give a child row the key of a row that the same `MERGE` deletes. Minnow then takes the deleted row as gone before: the statement fails with `23503` and changes nothing, or, when another row took that key, the child row references that one. In PostgreSQL this depends on the order in which the join returns the rows, and the child row can also be deleted or cleared with the deleted row.
+
 ```sql
 TRUNCATE TABLE staged_products
 ```
 
+A read transaction or cursor that started before the `TRUNCATE` keeps seeing the rows it started with. PostgreSQL shows such a transaction an empty table instead.
+
 ## Rekeying offline records
 
-When an offline-first app creates rows with temporary client IDs (like `'tmp:42'`) and later receives permanent IDs from a server, you can rekey them cleanly with a regular `UPDATE`:
+An app that works offline creates rows with temporary keys (like `'tmp:42'`) and gets permanent ones from a server later. Change the key with an ordinary `UPDATE`:
 
 ```sql
 UPDATE orders
@@ -110,7 +162,58 @@ SET order_id = 'srv:9081'
 WHERE order_id = 'tmp:42'
 ```
 
-If child tables declare `FOREIGN KEY (order_id) REFERENCES orders (order_id) ON UPDATE CASCADE` (enforced or `NOT ENFORCED`), Minnow updates the parent and all referencing child rows atomically in the same statement. If the server already sent a copy of the permanent row, merge the child rows and delete the temporary parent inside one `db.transaction()` block.
+All rows that reference the order change in the same commit, and for 10 days the old key still finds the row: `WHERE order_id = 'tmp:42'` returns the order with its new key. A child row that is added later with the old key is stored with the new one.
+
+See [Changing primary keys](/docs/sql/changing-keys) for the rules, for keys held outside the database, and for a server row that is already there.
+
+### When two foreign keys write one column
+
+A new key can reach one column of a child table over two paths. A schema with tenants often has this shape:
+
+```sql
+CREATE TABLE tenants (id INT PRIMARY KEY);
+CREATE TABLE sites (
+  tenant_id INT REFERENCES tenants (id),
+  site INT,
+  PRIMARY KEY (tenant_id, site)
+);
+CREATE TABLE visits (
+  id INT PRIMARY KEY,
+  tenant_id INT REFERENCES tenants (id),
+  site INT,
+  FOREIGN KEY (tenant_id, site) REFERENCES sites (tenant_id, site)
+);
+```
+
+A new tenant ID reaches `visits.tenant_id` directly and through `sites`. An `UPDATE` can still give one tenant a new ID, or all of them, and all child rows follow. But when it changes several rows and the result could depend on their order, it fails with `0A000` and changes nothing. The error names both foreign keys. That is so when:
+
+- one row takes the key that another changed row had, as when two tenants swap their IDs;
+- a foreign key on one of the paths has `ON UPDATE SET NULL` or `SET DEFAULT`;
+- the paths start from different columns of the changed table, or their shared columns are only a part of its key. One example is an `UPDATE` that moves several projects to another tenant when one table references both the tasks and the members of a project. A key column counts as changed when `SET` names it, also when its value stays the same, so leave out key columns you do not change.
+
+A `NOT ENFORCED` foreign key counts as one that follows, whatever its `ON UPDATE` says.
+
+Change the rows one at a time instead, and give each row a key that no row had before:
+
+```sql
+UPDATE tenants SET id = 3 WHERE id = 1;
+UPDATE tenants SET id = 4 WHERE id = 2;
+```
+
+`1` and `2` are now [old keys](/docs/sql/changing-keys#what-the-old-key-does): they still find their rows, and no
+row can take them (`23505`). They are free again [after 10 days](/docs/sql/changing-keys#how-long-old-keys-work).
+So two rows cannot swap their keys in such a schema, unless you turn old keys off with
+`keyForwardRetentionMs: 0`. Then swap them in three steps, through a third key that is free.
+
+A trigger can change the second key instead: a child column references two tables, and a trigger on the first one changes the key in the second one too. Then one row can take the key of another in the same `UPDATE`, but rows cannot swap their keys (`0A000`): see [when a statement changes the keys of several rows](/docs/sql/triggers#when-a-statement-changes-the-keys-of-several-rows).
+
+One more case can fail, with `23503` and nothing changed: an `UPDATE` of several rows where a table references the changed table without an `ON UPDATE` clause, and also reaches it through other tables whose keys have `ON UPDATE CASCADE`, and one of these tables has a trigger. Write these keys in one form, all with `CASCADE` or all without a clause.
+
+Timing also matters when a table references two others over a shared column, both get their keys from the changed table, and one of the two foreign keys has `NO ACTION` or `RESTRICT`. PostgreSQL checks such a key at its turn, row by row. A key without an `ON UPDATE` clause moves its rows for all changed rows at once, so the check can come earlier or later here. If an `UPDATE` changes several rows, and the keys differ in form or one row takes the key that another one leaves, it can fail with `23503` or `23001` where PostgreSQL accepts it, or work where PostgreSQL refuses it. When it works, all references are intact; when it fails, nothing is changed. An `UPDATE` of one row is not affected.
+
+Two foreign keys can also share a column and reference different keys of one parent table, such as `(x)` and `(x)`, or `(x, y)` and `(y, z)`. If one of them has `SET NULL`, `SET DEFAULT`, `NO ACTION`, or `RESTRICT`, an `UPDATE` fails with `23505`, or with the code of the foreign key, when the row that takes the key of another one is changed first. PostgreSQL refuses that order of rows for every key. A child column that is `UNIQUE`, takes its value from two foreign keys, and is itself referenced can fail with `23505` whatever the actions are, when one row takes the key that another leaves.
+
+If two such keys share only some of their columns, such as `(x, z)` and `(y, z)`, and both have `CASCADE` or no clause, an `UPDATE` can work here that PostgreSQL refuses with `23503`. PostgreSQL checks the row after the first key has moved `z` and before the second one has. Minnow checks the references when the statement ends, and all of them are intact then.
 
 ## Bulk writes without SQL parsing
 
@@ -123,7 +226,7 @@ await db.update("products", [{ product_id: 1001, unit_price: 29.0 }]);
 await db.delete("products", [{ product_id: 1001 }]);
 ```
 
-All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
+All four methods take the same two input shapes: an array of row objects, or columns of equal length as `{ columns: { ... } }`. Every row object names the same columns (otherwise the call fails with `ParameterBindError`, SQLSTATE `08P01`); leave a column out of all rows to use its default. For a row that already exists, `upsert()` does not change the columns you leave out. When a key appears twice in one call, `insert()` fails with SQLSTATE `23505` and `upsert()` with `21000`, and `update()` throws a `TypeError`; `delete()` deletes that row once. The columnar form skips building one object per row, and plain arrays and typed arrays (`Float64Array`, `Int32Array`, `BigInt64Array`) both work:
 
 ```ts
 await db.update("products", {
@@ -131,4 +234,4 @@ await db.update("products", {
 });
 ```
 
-Batch writes honor every constraint, default, generated column, trigger, and full-text index. See [Batch writes & options](/docs/engine).
+Batch writes honor every constraint, default, generated column, trigger, and full-text index. A few [triggers](/docs/sql/triggers#writing-to-a-table-that-has-a-trigger) do not work with `db.upsert()` yet. See [Batch writes & options](/docs/engine), also for what happens with a key that is missing or listed twice.

@@ -28,6 +28,190 @@ interface Suite {
 /** Every suite whose corpus is generated from a seed. A suite with a fixed corpus gains nothing here. */
 const SUITES: Suite[] = [
   {
+    name: "next-aggregate-order",
+    file: "packages/core/src/next/testing/aggregate-order-pglite.test.ts",
+  },
+  { name: "next-collation", file: "packages/core/src/next/testing/collation-pglite.test.ts" },
+  {
+    name: "next-escape-strings",
+    file: "packages/core/src/next/testing/escape-strings-pglite.test.ts",
+  },
+  { name: "next-except-spill", file: "packages/core/src/next/testing/except-spill-pglite.test.ts" },
+  {
+    name: "json-object-pairs-pglite",
+    file: "packages/core/src/next/testing/json-object-pairs-pglite.test.ts",
+  },
+  {
+    name: "temporal-date-add-pglite",
+    file: "packages/core/src/next/testing/temporal-functions-pglite.test.ts",
+  },
+  { name: "next-index-build", file: "packages/core/src/next/testing/index-build-pglite.test.ts" },
+  { name: "next-name-scopes", file: "packages/core/src/next/testing/name-scopes-pglite.test.ts" },
+  {
+    name: "next-name-scopes-wide",
+    file: "packages/core/src/next/testing/name-scopes-pglite.test.ts",
+  },
+  {
+    name: "next-repeated-names",
+    file: "packages/core/src/next/testing/repeated-names-pglite.test.ts",
+  },
+  {
+    name: "next-operator-sqlstate",
+    file: "packages/core/src/next/testing/operator-sqlstate-pglite.test.ts",
+  },
+  { name: "next-plain-input", file: "packages/core/src/next/testing/plain-input.test.ts" },
+  {
+    name: "next-fast-point-pglite",
+    file: "packages/core/src/next/testing/fast-point-pglite.test.ts",
+  },
+  {
+    name: "next-quoted-names",
+    file: "packages/core/src/next/testing/quoted-names-pglite.test.ts",
+  },
+  {
+    name: "next-quoted-schema-names",
+    file: "packages/core/src/next/testing/quoted-names-pglite.test.ts",
+  },
+  { name: "next-kysely-names", file: "packages/kysely/src/quoted-names-pglite.test.ts" },
+  { name: "next-regex", file: "packages/core/src/next/testing/regex-pglite.test.ts" },
+  { name: "next-regex-bytes", file: "packages/core/src/next/exec/kernels/regex-bytes.test.ts" },
+  { name: "next-row-count", file: "packages/core/src/next/testing/row-count-pglite.test.ts" },
+  {
+    name: "next-subquery-forms-live",
+    file: "packages/core/src/next/testing/subquery-forms-pglite.test.ts",
+  },
+  {
+    name: "next-catalog-expression-types",
+    file: "packages/core/src/next/testing/catalog-expression-types.test.ts",
+  },
+  {
+    name: "next-executor-late-sort",
+    file: "packages/core/src/next/testing/executor-late-sort.test.ts",
+  },
+  {
+    name: "next-follow-nested-after",
+    file: "packages/core/src/next/testing/body-follow-nested-after.test.ts",
+  },
+  {
+    name: "next-live-queries-generated",
+    file: "packages/core/src/next/testing/live-queries-generated.test.ts",
+  },
+  {
+    name: "next-live-too-large-rekey",
+    file: "packages/core/src/next/testing/live-too-large-rekey-generated.test.ts",
+  },
+  {
+    name: "next-live-key-stream",
+    file: "packages/core/src/next/testing/live-key-stream.test.ts",
+  },
+  {
+    name: "next-mutable-keys",
+    file: "packages/core/src/next/testing/mutable-keys-generated.test.ts",
+  },
+  {
+    name: "next-mutable-keys-designs",
+    file: "packages/core/src/next/testing/mutable-keys-designs.test.ts",
+  },
+  {
+    name: "next-mutable-keys-live",
+    file: "packages/core/src/next/testing/mutable-keys-live.test.ts",
+  },
+  {
+    name: "next-mutable-keys-off",
+    file: "packages/core/src/next/testing/mutable-keys-off-pglite.test.ts",
+  },
+  { name: "next-native-credit", file: "packages/core/src/next/memory/native-credit.test.ts" },
+  {
+    name: "next-referential-batches",
+    file: "packages/core/src/next/testing/referential-batches-pglite.test.ts",
+  },
+  {
+    name: "next-referential-first-rule",
+    file: "packages/core/src/next/testing/referential-first-rule-pglite.test.ts",
+  },
+  {
+    name: "next-referential-order",
+    file: "packages/core/src/next/testing/referential-order-pglite.test.ts",
+  },
+  {
+    name: "next-merge-children",
+    file: "packages/core/src/next/testing/merge-children-pglite.test.ts",
+  },
+  {
+    name: "next-upsert-unique-pglite",
+    file: "packages/core/src/next/testing/upsert-unique-pglite.test.ts",
+  },
+  {
+    name: "next-merge-rekey-pglite",
+    file: "packages/core/src/next/testing/merge-rekey-pglite.test.ts",
+  },
+  {
+    name: "next-merge-rekey",
+    file: "packages/core/src/next/testing/merge-rekey-generated.test.ts",
+  },
+  {
+    name: "next-reused-key",
+    file: "packages/core/src/next/testing/reused-key-pglite.test.ts",
+  },
+  {
+    name: "next-shared-column",
+    file: "packages/core/src/next/testing/shared-column-pglite.test.ts",
+  },
+  {
+    name: "next-linked-keys",
+    file: "packages/core/src/next/testing/linked-keys-pglite.test.ts",
+  },
+  {
+    name: "next-trigger-key-shift",
+    file: "packages/core/src/next/testing/trigger-key-shift-pglite.test.ts",
+  },
+  {
+    name: "next-trigger-rounds",
+    file: "packages/core/src/next/testing/trigger-rounds-pglite.test.ts",
+  },
+  {
+    name: "next-crossed-keys",
+    file: "packages/core/src/next/testing/crossed-keys-pglite.test.ts",
+  },
+  {
+    name: "next-constraint-names",
+    file: "packages/core/src/next/testing/constraint-names-pglite.test.ts",
+  },
+  {
+    name: "next-rekey-paths",
+    file: "packages/core/src/next/testing/rekey-paths-pglite.test.ts",
+  },
+  {
+    name: "next-trigger-body-rows",
+    file: "packages/core/src/next/testing/trigger-body-rows-pglite.test.ts",
+  },
+  { name: "next-shared-rows", file: "packages/core/src/next/testing/shared-rows-pglite.test.ts" },
+  { name: "next-to-char", file: "packages/core/src/next/testing/to-char-pglite.test.ts" },
+  { name: "next-volatile-cte", file: "packages/core/src/next/testing/volatile-cte-pglite.test.ts" },
+  {
+    name: "next-window-faults",
+    file: "packages/core/src/next/exec/window-pglite.test.ts",
+  },
+  { name: "next-window-grouped", file: "packages/core/src/next/exec/window.test.ts" },
+  {
+    name: "next-window-interval",
+    file: "packages/core/src/next/testing/window-interval-pglite.test.ts",
+  },
+  {
+    name: "next-window-numeric",
+    file: "packages/core/src/next/testing/window-numeric-pglite.test.ts",
+  },
+  { name: "next-window-peers", file: "packages/core/src/next/exec/window.test.ts" },
+  {
+    name: "next-write-differential",
+    file: "packages/core/src/next/testing/write-differential.test.ts",
+  },
+  {
+    name: "sequence-sql",
+    file: "packages/core/src/next/testing/sequence-aggregate-pglite.test.ts",
+  },
+  { name: "text-output", file: "packages/core/src/next/testing/text-output-pglite.test.ts" },
+  {
     name: "next-live-store-canonical",
     file: "packages/core/src/next/testing/live-store-canonical.test.ts",
   },
@@ -48,7 +232,7 @@ const SUITES: Suite[] = [
     name: "next-live-store-capture",
     file: "packages/core/src/next/testing/live-store-binding.test.ts",
   },
-  { name: "next-native-kysely-live", file: "packages/kysely/next/src/live.test.ts" },
+  { name: "next-native-kysely-live", file: "packages/kysely/src/live.test.ts" },
   {
     name: "next-live-store-binding",
     file: "packages/core/src/next/testing/live-store-binding.test.ts",
@@ -60,10 +244,6 @@ const SUITES: Suite[] = [
   {
     name: "next-live-snapshot-import",
     file: "packages/core/src/next/testing/live-snapshot-import.test.ts",
-  },
-  {
-    name: "next-live-column-codec",
-    file: "packages/core/src/next/testing/live-column-codec.test.ts",
   },
   { name: "next-live-row-binary", file: "packages/core/src/next/live/rows-binary.test.ts" },
   { name: "next-live-row-identity", file: "packages/core/src/next/live/rows-identity.test.ts" },
@@ -101,21 +281,17 @@ const SUITES: Suite[] = [
     file: "packages/core/src/next/testing/refused-batch.test.ts",
   },
   { name: "differential-harness", file: "packages/core/src/testing/differential-harness.test.ts" },
-  { name: "block-format-properties", file: "packages/core/src/block-format/properties.test.ts" },
-  { name: "sql-conformance", file: "packages/core/src/engine/sql-conformance.test.ts" },
-  {
-    name: "sql-mutation-conformance",
-    file: "packages/core/src/engine/sql-mutation-conformance.test.ts",
-  },
-  { name: "differential", file: "packages/core/src/engine/differential.test.ts" },
   { name: "next-execution-retirement", file: "packages/core/src/next/exec/retirement.test.ts" },
-  { name: "deterministic-simulator", file: "packages/core/src/testing/simulator.test.ts" },
   {
     name: "interaction-simulator",
     file: "packages/core/src/testing/interaction-simulator.test.ts",
   },
   {
     name: "interaction-simulator-rekeying",
+    file: "packages/core/src/testing/interaction-simulator-rekeying.test.ts",
+  },
+  {
+    name: "interaction-simulator-rekeying-constraints",
     file: "packages/core/src/testing/interaction-simulator-rekeying.test.ts",
   },
   {
@@ -142,35 +318,14 @@ const SUITES: Suite[] = [
     name: "interaction-simulator-next-full-text",
     file: "packages/core/src/next/testing/interaction-simulator-next.test.ts",
   },
-  { name: "compaction-soak", file: "packages/core/src/engine/compaction-soak.test.ts" },
-  {
-    name: "auto-compaction-soak",
-    file: "packages/core/src/engine/auto-compaction-soak.test.ts",
-  },
-  {
-    name: "partitioned-compaction-soak",
-    file: "packages/core/src/engine/partitioned-compaction.test.ts",
-  },
-  {
-    name: "concurrency-simulation",
-    file: "packages/core/src/engine/concurrency-simulation.test.ts",
-  },
-  { name: "index-oracle", file: "packages/core/src/engine/index-oracle.test.ts" },
-  { name: "live-oracle", file: "packages/core/src/engine/live-oracle.test.ts" },
-  { name: "compaction-interleave", file: "packages/core/src/engine/compaction-interleave.test.ts" },
-  { name: "fts-oracle", file: "packages/core/src/engine/fts-oracle.test.ts" },
-  { name: "live-differential", file: "packages/core/src/engine/live-differential.test.ts" },
-  { name: "live-correctness", file: "packages/core/src/engine/live-correctness.test.ts" },
-  { name: "key-forwards", file: "packages/core/src/engine/key-forwards.test.ts" },
   { name: "json-values", file: "packages/core/src/engine/json-values.test.ts" },
-  {
-    name: "indexeddb-schema4-lookups",
-    file: "packages/core/src/storage/indexeddb-schema4.test.ts",
-  },
-  { name: "opfs-segment-names", file: "packages/core/src/storage/opfs/files.test.ts" },
   { name: "unicode-properties", file: "packages/core/src/block-format/unicode.test.ts" },
-  { name: "record-json-properties", file: "packages/core/src/storage/toolkit/wire.test.ts" },
-  { name: "temp-owner-lifecycle", file: "packages/core/src/storage/temp-owner-lifecycle.test.ts" },
+  {
+    name: "next-compaction-generated",
+    file: "packages/core/src/next/testing/compaction-generated.test.ts",
+  },
+  { name: "next-write-key-moves", file: "packages/core/src/next/write/key-moves.test.ts" },
+  { name: "next-write-merges", file: "packages/core/src/next/write/merge.test.ts" },
   {
     name: "next-write-extent-deltas",
     file: "packages/core/src/next/write/extent-deltas.test.ts",

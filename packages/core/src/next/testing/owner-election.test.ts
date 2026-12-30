@@ -6,16 +6,18 @@
  * across real tabs.
  */
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   BARRIER_RESOLUTION_STATES,
   BROKER_RESTART_STATES,
+  OWNER_BUILD_STATES,
   OWNER_DISCOVERY_STATES,
   BROKER_REGISTRATION_STATES,
   LEDGER_RESOLUTION_STATES,
   createReach,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { sleep, until as pollUntil } from "../async.test-support.js";
 import type { ChunkReads } from "../exec/scan.js";
 import { Governor } from "../memory/governor.js";
 import { Broker } from "../owner/broker.js";
@@ -23,13 +25,24 @@ import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerConnector, type OwnerHandle, type StartOwner } from "../owner/connector.js";
 import {
+  BROKER_PROTOCOL,
   LIVENESS_IDLE_RELEASE_MS,
+  helloTiming,
   hostLockName,
+  ownerAliveLockName,
+  ownerLockName,
   skewChannelName,
   type HostContext,
+  type SkewSignal,
 } from "../owner/election.js";
+import { ENGINE_VERSION } from "../owner/engine-version.js";
 import { SupersededError } from "../owner/errors.js";
-import { startOwnerHost, type OwnerEngineFactory, type OwnerHost } from "../owner/host.js";
+import {
+  startOwnerHost,
+  type OwnerEngineFactory,
+  type OwnerHost,
+  type OwnerHostStatus,
+} from "../owner/host.js";
 import { PROTOCOL_VERSION, type StepDown } from "../owner/protocol.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { FakeLockRegistry, type FakeLockContext } from "./fake-locks.js";
@@ -43,15 +56,9 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-async function until(condition: () => boolean, ms = 3_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!condition()) {
-    if (Date.now() > end) throw new Error("condition not reached");
-    await sleep(2);
-  }
-}
+/** Polled every 2 ms: some states these tests wait for last only a few milliseconds. */
+const until = (condition: () => boolean, timeoutMs = 3_000): Promise<void> =>
+  pollUntil(condition, timeoutMs, 2);
 
 interface World {
   readonly registry: FakeLockRegistry;
@@ -152,6 +159,8 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
       resolveStopped = resolve;
     });
     const entry: World["owners"][number] = { host: null, context, kill: () => undefined };
+    const reattach: Array<(instance: string) => void> = [];
+    let dead = false;
     const started = startOwnerHost({ ...init, t: "minnow:host" }, engines, {
       locks: context,
       ...(typeof init.settings.registrationTimeoutMs === "number"
@@ -162,9 +171,13 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
         : {}),
       post: (status) => {
         if (status.t === "minnow:stopped") resolveStopped(status.reason);
+        else if (status.t === "minnow:reattachBroker")
+          for (const listener of reattach) listener(status.instance);
       },
     }).then((host) => {
       entry.host = host;
+      // Killed while it started: a terminated worker runs no further.
+      if (dead) void host.stop("closing", false);
       const accept = host.server.accept.bind(host.server);
       host.server.accept = (port) => {
         ports.push(port as MessagePort);
@@ -173,7 +186,6 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
       return host;
     });
     started.catch(() => undefined);
-    let dead = false;
     entry.kill = () => {
       if (dead) return;
       dead = true;
@@ -201,8 +213,14 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
         });
       },
       terminate: () => {
-        void started.then((host) => host.stop("pagehide", false));
+        void started.then((host) => host.stop("pagehide", false)).catch(() => undefined);
         entry.kill();
+      },
+      reattachBroker: (port) => {
+        void started.then((host) => host.attachBroker?.(port));
+      },
+      onReattachBroker: (listener) => {
+        reattach.push(listener);
       },
       // Graceful (DECISIONS.md "Step-down"): the owner drains, closes and releases, then dies.
       stepDown: async (reason) => {
@@ -227,6 +245,11 @@ function tab(
   options: {
     readonly settings?: Readonly<Record<string, unknown>>;
     readonly protocol?: number;
+    readonly minProtocol?: number;
+    /** The build of this tab's page and owner worker (default `ENGINE_VERSION`). */
+    readonly engine?: number;
+    readonly appVersion?: number;
+    readonly minAppVersion?: number;
     readonly mobile?: boolean;
     readonly onSuperseded?: () => void;
     readonly silenceDeadlineMs?: number;
@@ -235,12 +258,19 @@ function tab(
     readonly brokerTimeoutMs?: number;
     readonly brokerBoundMs?: number;
     readonly retryMs?: number;
+    readonly canHost?: boolean;
+    /** The broker of this tab's build (default: the one all tabs share). */
+    readonly broker?: RestartingBroker;
   } = {},
 ): Tab {
   const locks = world.registry.context();
-  const client = new ProtocolClient(
-    options.protocol === undefined ? {} : { protocol: options.protocol },
-  );
+  const client = new ProtocolClient({
+    ...(options.protocol === undefined ? {} : { protocol: options.protocol }),
+    ...(options.minProtocol === undefined ? {} : { minProtocol: options.minProtocol }),
+    ...(options.engine === undefined ? {} : { engine: options.engine }),
+    ...(options.appVersion === undefined ? {} : { appVersion: options.appVersion }),
+    ...(options.minAppVersion === undefined ? {} : { minAppVersion: options.minAppVersion }),
+  });
   const state = { visible: true, superseded: false };
   const connector = new OwnerConnector({
     database: "db",
@@ -249,7 +279,7 @@ function tab(
     openBroker: () => {
       const { port1, port2 } = new MessageChannel();
       world.brokerPorts.set(client, (world.brokerPorts.get(client) ?? 0) + 1);
-      world.broker.accept(port1, port2);
+      (options.broker ?? world.broker).accept(port1, port2);
       // Count discovery: every `connect` this tab asks the broker.
       const serve = port1.onmessage;
       port1.onmessage = (event: MessageEvent) => {
@@ -263,14 +293,17 @@ function tab(
       });
       return port2;
     },
-    startOwner: inProcessOwner(world),
+    startOwner: options.canHost === false ? null : inProcessOwner(world),
     context: (): HostContext => ({
       kind: "page",
       visible: state.visible,
       platform: { mobile: options.mobile ?? false },
       superseded: state.superseded,
     }),
-    settings: options.settings ?? {},
+    settings: {
+      ...options.settings,
+      ...(options.engine === undefined ? {} : { engine: options.engine }),
+    },
     retryMs: options.retryMs ?? 50,
     ...(options.silenceDeadlineMs === undefined
       ? {}
@@ -298,6 +331,9 @@ function killTab(world: World, victim: Tab, owner: number | null): void {
   if (owner !== null) world.owners[owner]?.kill();
   victim.connector.close();
 }
+
+/** Element `index` of a list that is never empty, counted round. */
+const pick = <T>(list: readonly T[], index: number): T => list[index % list.length] as T;
 
 const value = async (client: ProtocolClient): Promise<unknown> =>
   (await client.query("SELECT * FROM t WHERE id = $1", [1])).rows()[0]?.[1];
@@ -395,7 +431,14 @@ describe("the broker's liveness check", () => {
   });
 });
 
-describe("owner death and resends", () => {
+describe.each([
+  ["a brokered port", false],
+  ["a channel to an owner on another broker", true],
+])("owner death and resends, over %s", (_, channel) => {
+  /** The tab that is not the owner's, reaching it the way this run is about. */
+  const second = (w: World) =>
+    tab(w, channel ? { broker: new RestartingBroker(w.registry.context()) } : {});
+
   it("replaces a killed host with a waiting client, which resends its in-flight write exactly once", async () => {
     const w = world();
     const gate = { held: false };
@@ -403,7 +446,7 @@ describe("owner death and resends", () => {
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
-    const b = tab(w);
+    const b = second(w);
     await b.connector.start();
     gate.held = true;
     const update = b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
@@ -435,7 +478,7 @@ describe("owner death and resends", () => {
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
-    const b = tab(w);
+    const b = second(w);
     await b.connector.start();
     await b.client.begin(1);
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
@@ -452,7 +495,7 @@ describe("owner death and resends", () => {
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
-    const b = tab(w);
+    const b = second(w);
     await b.connector.start();
     await b.client.begin(1);
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
@@ -514,9 +557,412 @@ describe("step-down and version skew", () => {
     expect(lateSuperseded).toBe(1);
     expect(late.connector.status).toBe("superseded");
   });
+
+  // A newer build that still speaks the owner's version connects at that version: a mixed deploy
+  // keeps one owner, and nobody reloads.
+  it("a newer build whose range overlaps the owner's connects without superseding it", async () => {
+    const w = world();
+    let olderSuperseded = 0;
+    const older = tab(w, {
+      onSuperseded: () => {
+        olderSuperseded++;
+      },
+    });
+    await older.connector.start();
+    await older.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+    const newer = tab(w, { protocol: PROTOCOL_VERSION + 1, minProtocol: PROTOCOL_VERSION });
+    await newer.connector.start();
+    expect(newer.connector.status).toBe("connected");
+    expect(newer.connector.hosting).toBe(false);
+    expect(newer.client.negotiatedProtocol).toBe(PROTOCOL_VERSION);
+    expect(newer.client.ownerId).toBe(older.client.ownerId);
+    expect((await newer.client.query("SELECT * FROM t")).rows()).toEqual([]);
+    await sleep(50);
+    expect(olderSuperseded).toBe(0);
+    expect(older.connector.status).toBe("connected");
+    expect(older.connector.hosting).toBe(true);
+  });
+
+  // The reverse of the above: the newer build boots the owner first. Its owner speaks the newer
+  // build's whole range, so an older tab still inside it connects at the older version.
+  it("an owner booted by a newer build with an overlapping range serves an older tab without superseding it", async () => {
+    const w = world();
+    let newerSuperseded = 0;
+    let olderSuperseded = 0;
+    const newer = tab(w, {
+      protocol: PROTOCOL_VERSION + 1,
+      minProtocol: PROTOCOL_VERSION,
+      onSuperseded: () => {
+        newerSuperseded++;
+      },
+    });
+    await newer.connector.start();
+    expect(newer.connector.hosting).toBe(true);
+    expect(newer.client.negotiatedProtocol).toBe(PROTOCOL_VERSION + 1);
+    await newer.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+    const older = tab(w, {
+      onSuperseded: () => {
+        olderSuperseded++;
+      },
+    });
+    await older.connector.start();
+    expect(older.connector.status).toBe("connected");
+    expect(older.connector.hosting).toBe(false);
+    expect(older.client.negotiatedProtocol).toBe(PROTOCOL_VERSION);
+    expect(older.client.ownerId).toBe(newer.client.ownerId);
+    expect((await older.client.query("SELECT * FROM t")).rows()).toEqual([]);
+    await sleep(50);
+    expect(olderSuperseded).toBe(0);
+    expect(newerSuperseded).toBe(0);
+    expect(newer.connector.hosting).toBe(true);
+    expect(newer.connector.status).toBe("connected");
+  });
+
+  it("an overlapping owner's startup announcement, read while settling skew, does not supersede an older tab", async () => {
+    const w = world();
+    const V = PROTOCOL_VERSION;
+    // The announcement a real [V, V + 1] owner makes when it starts, captured off its channel.
+    const announced = await new Promise<SkewSignal>((resolve) => {
+      const channel = new BroadcastChannel(skewChannelName("announcing"));
+      const client = new MessageChannel();
+      cleanups.push(() => {
+        channel.close();
+        client.port1.close();
+        client.port2.close();
+      });
+      channel.onmessage = (event: MessageEvent) => {
+        if ((event.data as SkewSignal).t === "owner") resolve(event.data as SkewSignal);
+      };
+      void startOwnerHost(
+        {
+          t: "minnow:host",
+          database: "announcing",
+          build: "newer",
+          clientPort: client.port2,
+          brokerPort: null,
+          settings: { protocol: V + 1, minProtocol: V },
+        },
+        factory(w),
+        { locks: w.registry.context(), post: () => undefined },
+      ).then((host) => cleanups.push(() => void host.stop("closing", false)));
+    });
+    expect(announced).toMatchObject({ t: "owner", protocol: V + 1, minProtocol: V });
+    // An older [V, V] tab is told the owner is unreachable, so it asks who owns (connector.ts
+    // `#settleSkew`); the announcement above arrives as its answer, as a starting owner's does.
+    const skew = new BroadcastChannel(skewChannelName("db"));
+    let asked = 0;
+    skew.onmessage = (event: MessageEvent) => {
+      if ((event.data as SkewSignal).t !== "whoOwns") return;
+      asked++;
+      skew.postMessage(announced);
+    };
+    const { server } = ownerHarness({ protocol: V + 1, minProtocol: V });
+    // That owner holds the host lock, as a live owner does (the connector watches it).
+    void w.registry
+      .context()
+      .request(hostLockName("db"), {}, () => new Promise<void>(() => undefined));
+    let connects = 0;
+    let superseded = 0;
+    const client = new ProtocolClient({ protocol: V, minProtocol: V });
+    const connector = new OwnerConnector({
+      database: "db",
+      client,
+      locks: w.registry.context(),
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        port1.postMessage({ t: "instance", v: BROKER_PROTOCOL, instance: "i" });
+        port1.onmessage = (event: MessageEvent) => {
+          const message = event.data as { t?: string; nonce?: number };
+          if (message.t !== "connect") return;
+          connects++;
+          if (connects === 1) {
+            port1.postMessage({ t: "unreachable", nonce: message.nonce });
+            return;
+          }
+          const channel = new MessageChannel();
+          server.accept(channel.port1);
+          cleanups.push(() => {
+            channel.port1.close();
+            channel.port2.close();
+          });
+          port1.postMessage(
+            { t: "port", nonce: message.nonce, ownerId: "owner-1", port: channel.port2 },
+            [channel.port2],
+          );
+        };
+        cleanups.push(() => {
+          port1.close();
+          port2.close();
+        });
+        return port2;
+      },
+      startOwner: null,
+      context: (): HostContext => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      announcements: false,
+      retryMs: 20,
+      onSuperseded: () => {
+        superseded++;
+      },
+    });
+    cleanups.push(() => {
+      skew.close();
+      connector.close();
+      client.close();
+    });
+    await connector.start();
+    expect(asked).toBeGreaterThanOrEqual(1);
+    expect(superseded).toBe(0);
+    expect(connector.status).toBe("connected");
+    expect(client.negotiatedProtocol).toBe(V);
+    expect(client.supersededError).toBeNull();
+  });
+
+  it("a broker that names an owner nobody has is asked ever less often", async () => {
+    const w = world();
+    let asked = 0;
+    const client = new ProtocolClient();
+    const connector = new OwnerConnector({
+      database: "db",
+      client,
+      locks: w.registry.context(),
+      startOwner: null,
+      context: (): HostContext => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      brokerBoundMs: 800,
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        port1.postMessage({ t: "instance", v: BROKER_PROTOCOL, instance: "i" });
+        port1.onmessage = ({ data }: MessageEvent<{ t: string; nonce: number }>) => {
+          if (data.t !== "connect") return;
+          asked++;
+          port1.postMessage({ t: "unreachable", nonce: data.nonce });
+        };
+        cleanups.push(() => {
+          port1.close();
+        });
+        return port2;
+      },
+    });
+    cleanups.push(() => {
+      connector.close();
+      client.close();
+    });
+    await expect(connector.start()).rejects.toThrow(
+      "a tab with a different build of this app may hold the database",
+    );
+    // After 10, 20, 40, 80, 160 and 320 ms.
+    expect(asked).toBeGreaterThan(3);
+    expect(asked).toBeLessThan(10);
+  });
+
+  it("an owner steps aside only for a newer build or one it cannot talk to", async () => {
+    const w = world();
+    let superseded = 0;
+    const older = tab(w, {
+      onSuperseded: () => {
+        superseded++;
+      },
+    });
+    await older.connector.start();
+    const signal = (message: Record<string, unknown>) => {
+      const channel = new BroadcastChannel(skewChannelName("db"));
+      channel.postMessage(message);
+      channel.close();
+    };
+    // Overlapping: this owner's version is in the sender's range.
+    const [protocol, engine] = [PROTOCOL_VERSION + 1, ENGINE_VERSION];
+    signal({ t: "supersede", protocol, minProtocol: PROTOCOL_VERSION, engine });
+    // An older build, and messages that say too little.
+    signal({ t: "supersede", protocol, minProtocol: PROTOCOL_VERSION, engine: engine - 1 });
+    signal({ t: "supersede", protocol, minProtocol: protocol });
+    signal({ t: "supersede", engine: engine + 1 });
+    await sleep(100);
+    expect(older.connector.hosting).toBe(true);
+    expect(superseded).toBe(0);
+    signal({ t: "supersede", protocol, minProtocol: protocol, engine });
+    await until(() => !older.connector.hosting);
+    // The one that asked never comes: the older build has the database back.
+    await until(() => older.connector.hosting);
+    expect(superseded).toBe(0);
+  });
+
+  it.each([
+    ["announces a format it cannot read", "instance"],
+    ["answers its register with versionMismatch", "versionMismatch"],
+  ])("an owner whose broker %s fails registration at once", async (_name, kind) => {
+    const w = world();
+    const broker = new MessageChannel();
+    const client = new MessageChannel();
+    cleanups.push(() => {
+      for (const port of [broker.port1, broker.port2, client.port1, client.port2]) port.close();
+    });
+    broker.port1.onmessage = (event: MessageEvent) => {
+      const message = event.data as { t?: string };
+      if (kind === "versionMismatch" && message.t === "register")
+        broker.port1.postMessage({
+          t: "versionMismatch",
+          v: BROKER_PROTOCOL + 1,
+          supportedMin: BROKER_PROTOCOL + 1,
+          supportedMax: BROKER_PROTOCOL + 1,
+        });
+    };
+    const statuses: OwnerHostStatus[] = [];
+    const stopped = new Promise<void>((resolve) => {
+      void startOwnerHost(
+        {
+          t: "minnow:host",
+          database: "db",
+          build: "test",
+          clientPort: client.port2,
+          brokerPort: broker.port2,
+          settings: {},
+        },
+        factory(w),
+        {
+          locks: w.registry.context(),
+          // The bound a silent broker would cost; the mismatch must fail long before it.
+          registrationBoundMs: 10_000,
+          post: (status) => {
+            statuses.push(status);
+            if (status.t === "minnow:stopped") resolve();
+          },
+        },
+      ).then((host) => cleanups.push(() => void host.stop("closing", false)));
+    });
+    const started = performance.now();
+    broker.port1.postMessage(
+      kind === "instance"
+        ? {
+            t: "instance",
+            v: BROKER_PROTOCOL + 1,
+            supportedMin: BROKER_PROTOCOL + 1,
+            instance: "i",
+          }
+        : { t: "instance", v: BROKER_PROTOCOL, instance: "i" },
+    );
+    await stopped;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    const failed = statuses.find((status) => status.t === "minnow:failed");
+    expect(failed?.t === "minnow:failed" ? failed.error.message : "").toMatch(/broker protocol/u);
+  });
+
+  it("an owner whose broker never announces itself fails at the registration bound and releases both locks", async () => {
+    const w = world();
+    const broker = new MessageChannel();
+    const client = new MessageChannel();
+    cleanups.push(() => {
+      for (const port of [broker.port1, broker.port2, client.port1, client.port2]) port.close();
+    });
+    // A broker port to nothing: no `instance` announcement ever arrives, so no registration
+    // starts (the registration's own deadline is never armed).
+    const registers: unknown[] = [];
+    broker.port1.onmessage = (event: MessageEvent) => {
+      registers.push(event.data);
+    };
+    const statuses: OwnerHostStatus[] = [];
+    const stopped = new Promise<void>((resolve) => {
+      void startOwnerHost(
+        {
+          t: "minnow:host",
+          database: "db",
+          build: "test",
+          clientPort: client.port2,
+          brokerPort: broker.port2,
+          settings: {},
+        },
+        factory(w),
+        {
+          locks: w.registry.context(),
+          registrationBoundMs: 60,
+          post: (status) => {
+            statuses.push(status);
+            if (status.t === "minnow:stopped") resolve();
+          },
+        },
+      ).then((host) => cleanups.push(() => void host.stop("closing", false)));
+    });
+    await stopped;
+    expect(statuses.map((status) => status.t)).toEqual([
+      "minnow:ready",
+      "minnow:failed",
+      "minnow:closing",
+      "minnow:stopped",
+    ]);
+    const failed = statuses.find((status) => status.t === "minnow:failed");
+    expect(failed?.t === "minnow:failed" ? failed.error.message : "").toMatch(
+      /broker did not announce itself within 60 ms/u,
+    );
+    expect(registers.filter((m) => (m as { t?: string }).t === "register")).toEqual([]);
+    // Both locks go with the stop (released as `minnow:stopped` is posted, freed a turn later).
+    await until(
+      () => !w.registry.held(hostLockName("db")) && !w.registry.held(ownerLockName("db")),
+      1_000,
+    );
+  });
+
+  it("an owner without a broker keeps serving past the registration bound", async () => {
+    const w = world();
+    const client = new MessageChannel();
+    cleanups.push(() => {
+      client.port1.close();
+      client.port2.close();
+    });
+    const statuses: OwnerHostStatus[] = [];
+    const host = await startOwnerHost(
+      {
+        t: "minnow:host",
+        database: "db",
+        build: "test",
+        clientPort: client.port2,
+        brokerPort: null,
+        settings: {},
+      },
+      factory(w),
+      {
+        locks: w.registry.context(),
+        registrationBoundMs: 20,
+        post: (status) => {
+          statuses.push(status);
+        },
+      },
+    );
+    cleanups.push(() => void host.stop("closing", false));
+    await sleep(80);
+    expect(statuses.map((status) => status.t)).toEqual(["minnow:ready"]);
+    expect(host.registration).toEqual({ instance: null, confirmed: false, error: null });
+    expect(w.registry.held(hostLockName("db"))).toBe(true);
+    expect(w.registry.held(ownerLockName("db"))).toBe(true);
+  });
+
+  it("a newer build whose oldest version is past the owner's supersedes it", async () => {
+    const w = world();
+    let olderSuperseded = 0;
+    const older = tab(w, {
+      onSuperseded: () => {
+        olderSuperseded++;
+      },
+    });
+    await older.connector.start();
+    const newer = tab(w, { protocol: PROTOCOL_VERSION + 2, minProtocol: PROTOCOL_VERSION + 1 });
+    await newer.connector.start();
+    expect(newer.connector.hosting).toBe(true);
+    expect(newer.client.negotiatedProtocol).toBe(PROTOCOL_VERSION + 2);
+    await until(() => olderSuperseded === 1);
+    expect(older.connector.status).toBe("superseded");
+    await expect(older.client.query("SELECT 1")).rejects.toBeInstanceOf(SupersededError);
+  });
 });
 
-describe("review of increment 2 (B5-p2b-review-1)", () => {
+describe("failover and session isolation during owner handoff", () => {
   const seedTable = async (client: ProtocolClient) => {
     await client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
@@ -634,7 +1080,10 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     unblock?.();
     await expect(starting).rejects.toMatchObject({ name: "OwnershipLostError" });
     // Checked right after the open: the host lock was never even requested.
-    expect(calls).toEqual(["minnow:steal"]);
+    expect(calls.map((name) => name.replace(/[0-9a-f]{16}$/u, "*"))).toEqual([
+      ownerAliveLockName("steal", "*"),
+      "minnow:steal",
+    ]);
     expect(closes).toBe(1);
     expect(posted).toEqual(["minnow:failed"]);
     // Never took the host lock, never served the page's client.
@@ -768,7 +1217,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     await sleep(20);
     killTab(w, a, 0);
     await b.client.query("SELECT * FROM t").catch(() => undefined);
-    // The lost session must be ended before it is used again (finding 1's ruling).
+    // The lost session must be ended before it is used again.
     await b.client.query("ROLLBACK");
     await b.client.query("BEGIN");
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
@@ -818,7 +1267,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     await until(() => ready !== undefined);
     connector.close();
     // Terminated at close, not when (if ever) it would have become ready; and start() settles at
-    // close although this owner never reports ready (review 2, finding 4).
+    // close although this owner never reports ready.
     expect(terminated).toBe(1);
     expect(await Promise.race([starting, sleep(200).then(() => "hung")])).toBe("ClientClosedError");
     await sleep(1);
@@ -826,7 +1275,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     expect({ terminated, hosting: connector.hosting }).toEqual({ terminated: 1, hosting: false });
   });
 
-  it("5: closing while queued for the host lock withdraws the request", async () => {
+  it("5: a tab waits for the host lock without asking for it, and closing ends that", async () => {
     const w = world();
     const holder = w.registry.context();
     let release: (() => void) | undefined;
@@ -863,13 +1312,9 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     const starting = connector.start();
     starting.catch(() => undefined);
     await sleep(10);
-    const queued = () =>
-      w.registry.query().pending.filter((lock) => lock.name === hostLockName("queued"));
-    expect(queued()).toHaveLength(1);
+    // Queued for it, a tab that stops would be granted it later, and keep it.
+    expect(w.registry.query().pending).toEqual([]);
     connector.close();
-    await sleep(1);
-    // Withdrawn at once, not left to be granted (and released) later.
-    expect(queued()).toHaveLength(0);
     release?.();
     await expect(starting).rejects.toMatchObject({ name: "ClientClosedError" });
     await sleep(10);
@@ -965,7 +1410,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
     await until(() => broker.heldPorts === 0);
   });
 
-  it("1: a lost session's in-flight requests all go back to the ledger, none resendable (review 3)", async () => {
+  it("1: a lost session's in-flight requests all go back to the ledger, none resendable", async () => {
     const sent: Array<Record<string, unknown>> = [];
     const fake = () => {
       const port = {
@@ -1042,7 +1487,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
             terminated++;
             handle.terminate();
           },
-          // Stopping it gracefully counts too (p2e: the page steps its owner down).
+          // Stopping it gracefully counts too (the page steps its owner down).
           stepDown: (reason) => {
             terminated++;
             return handle.stepDown?.(reason) ?? Promise.resolve();
@@ -1066,7 +1511,7 @@ describe("review of increment 2 (B5-p2b-review-1)", () => {
   });
 });
 
-describe("review 2 of increment 2 (B5-p2b-review-2)", () => {
+describe("prepared commit durability across owner loss", () => {
   it("2: a prepared COMMIT whose reply died with a durable commit is answered from the ledger", async () => {
     const w = world();
     const killOnSave = { armed: false };
@@ -1144,7 +1589,7 @@ function wiredClient(w: World, index: number) {
   return { client, drop, connect: () => client.connect(channel.port2), reconnectTo };
 }
 
-describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve through the ledger", () => {
+describe("pending requests resolve through the ledger", () => {
   async function setup(settings: Readonly<Record<string, unknown>> = {}) {
     const w = world();
     const saves = { count: 0, killAt: Number.POSITIVE_INFINITY };
@@ -1176,7 +1621,7 @@ describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve th
     return { w, a, wired, saves, killAtSave, failover };
   }
 
-  it("1: a durable autocommit after an unanswered COMMIT is answered from the ledger (the review's probe)", async () => {
+  it("1: a durable autocommit after an unanswered COMMIT is answered from the ledger", async () => {
     const { wired, saves, killAtSave, failover } = await setup();
     const c = wired.client;
     await c.begin(0);
@@ -1323,7 +1768,7 @@ describe("review 3 of increment 2 (B5-p2b-review-3): pending requests resolve th
   );
 });
 
-describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the resolution of its whole unanswered sequence", () => {
+describe("after a reconnect, a session's state is the resolution of its whole unanswered sequence", () => {
   type Op = "begin" | "inc" | "commit" | "rollback";
   interface Step {
     readonly session: 0 | 1;
@@ -1421,8 +1866,8 @@ describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the reso
           );
           const outcomes = await Promise.race([settled, sleep(3_000).then(() => null)]);
           if (outcomes === null) throw new Error("pipeline outcomes did not settle");
-          // The ruling, in send order: a loss cause for a session open at the loss and for each
-          // BEGIN; an end the owner confirmed left the session idle discharges the causes before it.
+          // The law, in send order: a loss cause for a session open at the loss and for each BEGIN;
+          // an end the owner confirmed left the session idle discharges the causes before it.
           const confirmedThenLost = [false, false];
           const expectLost = [0, 1].map((session) => {
             let lost = openFirst[session];
@@ -1461,7 +1906,7 @@ describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the reso
               steps.some((step) => step.session === session && step.op === "begin");
             if (expectLost[session]) {
               entered.add(fresh.ran ? "ran while lost" : "refused while lost");
-              // The review's case: a confirmed end, then a later BEGIN lost again.
+              // Confirmed end, then a later BEGIN lost again.
               if (confirmedThenLost[session]) entered.add("lost again after a confirmed end");
               expect(fresh).toEqual({ ran: false, transaction: "SessionLostError:none" });
               // The explicit end: a ROLLBACK the owner confirms makes the session usable again.
@@ -1487,7 +1932,7 @@ describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the reso
   );
 });
 
-describe("p2d: a client notices that its owner was replaced", () => {
+describe("a client notices that its owner was replaced", () => {
   /**
    * a hosts; b is connected to a's owner and idle. a's owner dies; a's page elects a new owner at
    * once (a request of its own). b's port to the dead owner never says so.
@@ -1561,7 +2006,7 @@ describe("p2d: a client notices that its owner was replaced", () => {
   });
 });
 
-describe("D1 (B5-p2d review 1): announcements are hints, checked before anything is torn down", () => {
+describe("announcements are hints, checked before anything is torn down", () => {
   /** A hosts with a table; b is connected with an open transaction on session 1. */
   async function liveTransaction(options: Parameters<typeof tab>[1] = {}) {
     const w = world();
@@ -1681,9 +2126,9 @@ describe("D1 (B5-p2d review 1): announcements are hints, checked before anything
   });
 });
 
-describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and eventually replaced", () => {
+describe("a silent connection is probed, backed off, and eventually replaced", () => {
   /**
-   * The review's probe: a hosts; b connects through an owner whose posts to b's ports (old and
+   * a hosts; b connects through an owner whose posts to b's ports (old and
    * new) can be dropped, while the owner and its locks live. `hide()` makes `locks.query` absent,
    * as on a platform that hides lock holders.
    */
@@ -1715,7 +2160,7 @@ describe("D2 (B5-p2d review 2): a silent connection is probed, backed off, and e
     return { w, a, b, host, drop, hide, connects };
   }
 
-  it("the review's probe at the production deadline: no rediscovery loop", async () => {
+  it("at the production deadline: no rediscovery loop", async () => {
     const { b, drop, hide, connects } = await silentOwner();
     hide();
     drop.on = true;
@@ -1891,6 +2336,44 @@ describe("a broker replaced under its ports (WebKit 26.6, owner/webkit-sharedwor
     expect(await value(c.client)).toBe(0);
   });
 
+  it("a broker that died without a word: a new tab still reaches the live owner", async () => {
+    const w = world();
+    const { a, owner } = await hosted(w);
+    await until(() => w.broker.current?.registrations.get("db") === owner.ownerId, 1_000);
+    // No port is reattached and nothing is announced: the owner cannot see that it is unknown.
+    w.broker.crash();
+    const c = tab(w);
+    expect(await within(c.connector.start(), 2_000)).toBeUndefined();
+    // The same owner, registered with the new instance: nobody's connection was given up for it.
+    expect(c.client.ownerId).toBe(owner.ownerId);
+    expect(w.broker.current?.registrations.get("db")).toBe(owner.ownerId);
+    expect(w.owners).toHaveLength(1);
+    expect(await value(c.client)).toBe(0);
+    expect(await value(a.client)).toBe(0);
+    // And again: the second death is a new instance, not a repeat of the first.
+    w.broker.crash();
+    const d = tab(w);
+    expect(await within(d.connector.start(), 2_000)).toBeUndefined();
+    expect(d.client.ownerId).toBe(owner.ownerId);
+  });
+
+  it("tabs of two other builds make the owner open one new broker port each, not one per question", async () => {
+    const w = world();
+    const { a, owner } = await hosted(w);
+    await until(() => w.broker.current?.registrations.get("db") === owner.ownerId, 1_000);
+    const before = w.brokerPorts.get(a.client) ?? 0;
+    const skew = new BroadcastChannel(skewChannelName("db"));
+    cleanups.push(() => {
+      skew.close();
+    });
+    for (let i = 0; i < 6; i++) {
+      const broker = `another build's ${String(i % 2)}`;
+      skew.postMessage({ t: "whoOwns", protocol: PROTOCOL_VERSION, broker });
+      await sleep(20);
+    }
+    expect((w.brokerPorts.get(a.client) ?? 0) - before).toBe(2);
+  });
+
   it("a stale owner (its host lock stolen) never registers again", async () => {
     const w = world();
     const { owner } = await hosted(w);
@@ -1969,7 +2452,7 @@ function silentTab(
     openBroker: () => {
       const { port1, port2 } = new MessageChannel();
       silent.ports++;
-      // A port opened while silent reaches the broker (and hears its announcement) only once the
+      // A port opened while silent hears that there is a broker, and reaches it only once the
       // silence ends; a port that reached it drops what it sends while silent.
       let route: ((event: MessageEvent) => void) | null = null;
       const reach = () => {
@@ -1986,8 +2469,10 @@ function silentTab(
         reach();
         route?.call(port1, event);
       };
-      if (silent.on) port1.onmessage = receive;
-      else reach();
+      if (silent.on) {
+        port1.onmessage = receive;
+        port1.postMessage({ t: "instance", v: BROKER_PROTOCOL, instance: "silent" });
+      } else reach();
       const post = port2.postMessage.bind(port2);
       port2.postMessage = ((message: unknown, transfer?: Transferable[]) => {
         silent.sent++;
@@ -2023,6 +2508,11 @@ function silentTab(
   return { connector, client, silent };
 }
 
+/** Until the tab has heard that there is a broker: it sends its request again then. */
+async function heard(silent: { readonly sent: number }): Promise<void> {
+  while (silent.sent < 2) await new Promise((resolve) => setImmediate(resolve));
+}
+
 /**
  * Tracks the timers the connector and the client set (not earlier tests' in-process owners, which
  * keep scheduling theirs in this worker). `pending` is what is still to fire; `restore()` puts the
@@ -2056,7 +2546,7 @@ function trackOwnerTimers() {
 
 describe("a broker request is bounded (connector.ts ConnectorStatus)", () => {
   it("a broker that never answers: OwnerUnreachableError at the bound, never left connecting", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     const w = world();
     const unreachable: Error[] = [];
     const { connector, silent } = silentTab(w, unreachable);
@@ -2072,13 +2562,15 @@ describe("a broker request is bounded (connector.ts ConnectorStatus)", () => {
       },
     );
     try {
+      await heard(silent);
       // Timer progress, rather than host scheduling latency, defines the 150 ms policy bound.
       await vi.advanceTimersByTimeAsync(149);
       expect(settled).toBe(false);
       expect(connector.status).toBe("connecting");
-      // Requests at 0, 20, 60 and 140 ms; the last two each open a fresh port. Count sends
-      // synchronously: delivery on real MessageChannels has an independent task queue.
-      expect(silent.sent).toBe(4);
+      // Requests at 0, 20, 60 and 140 ms (and when a port first speaks); the last two each open a
+      // fresh port. Count sends synchronously: delivery on real MessageChannels has an independent
+      // task queue.
+      expect(silent.sent).toBeGreaterThanOrEqual(5);
       expect(silent.ports).toBe(3);
       await vi.advanceTimersByTimeAsync(1);
       // Assert settlement before awaiting: a missing bound must fail here, never time out.
@@ -2144,7 +2636,7 @@ describe("a broker request is bounded (connector.ts ConnectorStatus)", () => {
   });
 
   it("close() mid-request leaves no timer and sends nothing more", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     const w = world();
     const timers = trackOwnerTimers();
     try {
@@ -2174,6 +2666,10 @@ describe("generated: a broker restart at any point never strands a tab", () => {
     dropMs: fc.integer({ min: 0, max: 200 }),
     duplicate: fc.constantFrom("none", "connect", "register"),
     newTab: fc.boolean(),
+    /** Start a non-hosting tab while no owner exists so the broker restarts with a real waiter. */
+    waitingClient: fc.boolean(),
+    /** After the switch the broker dies without a word (no port is told), then a tab opens. */
+    crash: fc.boolean(),
   });
 
   const SEEDS = seedsFor("next-owner-broker-restart", [0xb0b5]);
@@ -2185,68 +2681,94 @@ describe("generated: a broker restart at any point never strands a tab", () => {
         minimum: 3,
       });
       await fc.assert(
-        fc.asyncProperty(scenario, async ({ killOwner, restartAt, dropMs, duplicate, newTab }) => {
-          const entered = new Set<string>();
-          const w = world();
-          const { a } = await hosted(w, { brokerTimeoutMs: 30 });
-          const b = tab(w, { brokerTimeoutMs: 30 });
-          await b.connector.start();
-          if (duplicate !== "none") w.broker.duplicateNext(duplicate);
-          // b's write, in flight when the owner's tab closes (if it does).
-          const write = b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
-          const spin = b.client.query("SELECT spin($1)", [60]);
-          const events: Array<[number, () => void]> = [
-            [restartAt, () => void w.broker.restart({ dropMs })],
-          ];
-          if (killOwner) events.push([0, () => killTab(w, a, 0)]);
-          // A tab opened during the switch (set from a scheduled event, so held in an object).
-          const opened: { c: Tab | null } = { c: null };
-          if (newTab)
-            events.push([
-              restartAt + Math.floor(dropMs / 2),
-              () => {
-                const c = tab(w, { brokerTimeoutMs: 30 });
-                opened.c = c;
-                void c.connector.start().catch(() => undefined);
-              },
-            ]);
-          events.sort((x, y) => x[0] - y[0]);
-          let now = Math.min(0, ...events.map(([at]) => at));
-          for (const [at, run] of events) {
-            await sleep(at - now);
-            now = at;
-            run();
-          }
-          // Laws, within a bound: every live tab connected, all to one owner, registered with
-          // the broker instance of the moment; the write applied exactly once.
-          const live = [...(killOwner ? [] : [a]), b, ...(opened.c === null ? [] : [opened.c])];
-          await until(
-            () =>
-              w.broker.current !== null && live.every((t) => t.connector.status === "connected"),
-            3_000,
-          );
-          await Promise.all([write, spin]);
-          const ownerIds = new Set(live.map((t) => t.client.ownerId));
-          expect(ownerIds.size).toBe(1);
-          const ownerId = [...ownerIds][0] ?? null;
-          await until(() => w.broker.current?.registrations.get("db") === ownerId, 2_000);
-          expect(await value(b.client)).toBe(1);
-          // No second session from a duplicate: once unused handshakes ended, one connection per
-          // live tab.
-          const owner = w.owners.find((entry) => entry.host?.ownerId === ownerId)?.host;
-          await until(() => owner?.server.stats.connections === live.length, 2_000);
+        fc.asyncProperty(
+          scenario,
+          async ({ killOwner, restartAt, dropMs, duplicate, newTab, waitingClient, crash }) => {
+            const entered = new Set<string>();
+            const w = world();
+            let waiter: Tab | null = null;
+            if (waitingClient) {
+              waiter = tab(w, { canHost: false, brokerTimeoutMs: 30, retryMs: 25 });
+              void waiter.connector.start().catch(() => undefined);
+              await until(() => (w.broker.current?.heldPorts ?? 0) > 0, 1_000);
+              // Restart the broker while `waiter` is genuinely waiting in `#waiters`.
+              await w.broker.restart({ dropMs });
+            }
+            const { a } = await hosted(w, { brokerTimeoutMs: 30 });
+            const b = tab(w, { brokerTimeoutMs: 30 });
+            await b.connector.start();
+            if (duplicate !== "none") w.broker.duplicateNext(duplicate);
+            // b's write, in flight when the owner's tab closes (if it does).
+            const write = b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
+            const spin = b.client.query("SELECT spin($1)", [60]);
+            const events: Array<[number, () => void]> = [];
+            if (!waitingClient) events.push([restartAt, () => void w.broker.restart({ dropMs })]);
+            if (killOwner) events.push([0, () => killTab(w, a, 0)]);
+            // A tab opened during the switch (set from a scheduled event, so held in an object).
+            const opened: { c: Tab | null } = { c: null };
+            if (newTab)
+              events.push([
+                restartAt + Math.floor(dropMs / 2),
+                () => {
+                  const c = tab(w, { brokerTimeoutMs: 30 });
+                  opened.c = c;
+                  void c.connector.start().catch(() => undefined);
+                },
+              ]);
+            events.sort((x, y) => x[0] - y[0]);
+            let now = Math.min(0, ...events.map(([at]) => at));
+            for (const [at, run] of events) {
+              await sleep(at - now);
+              now = at;
+              run();
+            }
+            // Laws, within a bound: every live tab connected, all to one owner, registered with
+            // the broker instance of the moment; the write applied exactly once.
+            const live = [
+              ...(killOwner ? [] : [a]),
+              b,
+              ...(waiter === null ? [] : [waiter]),
+              ...(opened.c === null ? [] : [opened.c]),
+            ];
+            await until(
+              () =>
+                w.broker.current !== null && live.every((t) => t.connector.status === "connected"),
+              3_000,
+            );
+            await Promise.all([write, spin]);
+            const ownerIds = new Set(live.map((t) => t.client.ownerId));
+            expect(ownerIds.size).toBe(1);
+            const ownerId = [...ownerIds][0] ?? null;
+            await until(() => w.broker.current?.registrations.get("db") === ownerId, 2_000);
+            expect(await value(b.client)).toBe(1);
+            if (crash) {
+              // Every connection is up; only the broker is gone. The next tab must still find the
+              // same owner, which must be registered with the broker that answered it.
+              w.broker.crash();
+              const late = tab(w, { brokerTimeoutMs: 30 });
+              live.push(late);
+              await late.connector.start();
+              expect(late.client.ownerId).toBe(ownerId);
+              await until(() => w.broker.current?.registrations.get("db") === ownerId, 2_000);
+              entered.add("broker died without a word");
+            }
+            // No second session from a duplicate: once unused handshakes ended, one connection per
+            // live tab.
+            const owner = w.owners.find((entry) => entry.host?.ownerId === ownerId)?.host;
+            await until(() => owner?.server.stats.connections === live.length, 2_000);
 
-          const restart = w.broker.restarts[0];
-          if ((w.broker.dropped.get("connect") ?? 0) > 0 || w.broker.lostReplies > 0)
-            entered.add("restart during connect");
-          if (restart !== undefined && restart.registered > 0)
-            entered.add("restart while the owner is registered");
-          if (restart !== undefined && restart.waiting > 0)
-            entered.add("restart with a client waiting");
-          if (w.broker.duplicates > 0) entered.add("duplicate request delivered");
-          reach.recordHistory(entered);
-          for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-        }),
+            const restart = w.broker.restarts[0];
+            if ((w.broker.dropped.get("connect") ?? 0) > 0 || w.broker.lostReplies > 0)
+              entered.add("restart during connect");
+            if (restart !== undefined && restart.registered > 0)
+              entered.add("restart while the owner is registered");
+            if (restart !== undefined && restart.waiting > 0)
+              entered.add("restart with a client waiting");
+            if (w.broker.duplicates > 0) entered.add("duplicate request delivered");
+            reach.recordHistory(entered);
+            for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+          },
+        ),
         { seed, numRuns: 40 },
       );
       reach.assertReached();
@@ -2325,12 +2847,12 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
   });
 
   it("the deadline (fake timers): unreachable for unresponsiveAfterMs, then waiting requests fail", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     // Over the fake timers: counts only the connector's and the client's.
     const timers = trackOwnerTimers();
     try {
       const w = world();
-      const { connector, client } = silentTab(w, [], { unresponsiveAfterMs: 1_000 });
+      const { connector, client, silent } = silentTab(w, [], { unresponsiveAfterMs: 1_000 });
       // Never sent: there is no connection yet.
       const waiting = settledAs(client.query("SELECT 1"));
       let settled = false;
@@ -2338,6 +2860,7 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
         settled = true;
       });
       void connector.start().catch(() => undefined);
+      await heard(silent);
       await vi.advanceTimersByTimeAsync(150);
       expect(connector.status).toBe("unreachable");
       await vi.advanceTimersByTimeAsync(999);
@@ -2425,6 +2948,21 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
   });
 });
 
+/** `context` has the locks of an owner until `ends()` resolves. */
+async function owns(
+  context: FakeLockContext,
+  database: string,
+  ends: () => Promise<void>,
+): Promise<void> {
+  for (const name of [hostLockName(database), ownerAliveLockName(database, "other")])
+    await new Promise<void>((resolve) => {
+      void context.request(name, {}, () => {
+        resolve();
+        return ends();
+      });
+    });
+}
+
 /** FIFO delivery independent of the host poll phase; transfer/serialization use real-port suites. */
 function discoveryChannel(): { port1: MessagePort; port2: MessagePort } {
   const endpoint = () => ({
@@ -2454,7 +2992,7 @@ function discoveryChannel(): { port1: MessagePort; port2: MessagePort } {
 }
 
 /** Whole-attempt liveness, independent of whether individual discovery messages are answered. */
-describe("review P1: responsive discovery still has a deadline", () => {
+describe("responsive discovery still has a deadline", () => {
   const seeds = seedsFor("next-owner-discovery-bound", [0xd15c]);
   it.each(seeds)(
     "generated negative replies and failed handshakes (seed %i)",
@@ -2486,7 +3024,7 @@ describe("review P1: responsive discovery still has a deadline", () => {
             sent: fc.boolean(),
           }),
           async ({ mode, bound, unresponsive, sent }) => {
-            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
             try {
               const registry = new FakeLockRegistry();
               const held = registry.context();
@@ -2507,11 +3045,8 @@ describe("review P1: responsive discovery still has a deadline", () => {
               // startup that follows begins with almost no wall budget left.
               const grantAt = mode === "lock released late" ? bound - 5 : 0;
               if (mode === "lock released late")
-                await new Promise<void>((resolve) => {
-                  void held.request(hostLockName("bounded-discovery"), {}, () => {
-                    resolve();
-                    return new Promise<void>((release) => setTimeout(release, grantAt));
-                  });
+                await owns(held, "bounded-discovery", () => {
+                  return new Promise((release) => setTimeout(release, grantAt));
                 });
               const client = new ProtocolClient();
               let warm: ReturnType<typeof ownerHarness> | null = null;
@@ -2529,10 +3064,11 @@ describe("review P1: responsive discovery still has a deadline", () => {
                 warm.server.accept(channel.port1);
                 await client.connect(channel.port2);
               }
+              const pageLocks = registry.context();
               const connector = new OwnerConnector({
                 database: "bounded-discovery",
                 client,
-                locks: registry.context(),
+                locks: pageLocks,
                 announcements: false,
                 brokerBoundMs: bound,
                 brokerTimeoutMs: 5,
@@ -2634,8 +3170,14 @@ describe("review P1: responsive discovery still has a deadline", () => {
                         // Ready at 5 ms, gone 1 ms later without answering the hello (a worker
                         // that dies on the first hello, the same way each time).
                         // "silent then dies": ready at 5 ms, the hello ignored, gone 2 ms after the
-                        // page's 5 ms handshake timeout (#140 review 4, R10), each time.
-                        if (mode === "ready then dies" || mode === "silent then dies")
+                        // page's 5 ms handshake timeout, each time.
+                        if (mode === "ready then dies" || mode === "silent then dies") {
+                          const life = mode === "silent then dies" ? 12 : 6;
+                          void pageLocks.request(
+                            ownerAliveLockName("bounded-discovery", String(spawned)),
+                            {},
+                            () => new Promise<void>((release) => setTimeout(release, life)),
+                          );
                           return {
                             ready: new Promise<string>((ready) => {
                               setTimeout(() => {
@@ -2643,12 +3185,9 @@ describe("review P1: responsive discovery still has a deadline", () => {
                               }, 5);
                             }),
                             stopped: new Promise<StepDown["reason"]>((stop) => {
-                              setTimeout(
-                                () => {
-                                  stop("closing");
-                                },
-                                mode === "silent then dies" ? 12 : 6,
-                              );
+                              setTimeout(() => {
+                                stop("closing");
+                              }, life);
                             }),
                             progress(listener: (phase: string) => void) {
                               listeners.push(listener);
@@ -2660,6 +3199,8 @@ describe("review P1: responsive discovery still has a deadline", () => {
                               terminated++;
                             },
                           };
+                        }
+                        let over = false;
                         return {
                           ready:
                             mode === "startup fails"
@@ -2680,7 +3221,8 @@ describe("review P1: responsive discovery still has a deadline", () => {
                             return undefined;
                           },
                           terminate() {
-                            terminated++;
+                            if (!over) terminated++;
+                            over = true;
                           },
                         };
                       }
@@ -2735,6 +3277,12 @@ describe("review P1: responsive discovery still has a deadline", () => {
                   // from there, so the common steps below end exactly at its deadline.
                   await vi.advanceTimersByTimeAsync(2 * (bound - 1) - (bound + 1));
                   expect(startEnded, "ended before the no-progress bound").toBe(false);
+                }
+                // The next workers get 2, 4 and 8 times the bound to say their first word.
+                if (mode === "never ready") {
+                  await vi.advanceTimersByTimeAsync(15 * bound - 1);
+                  expect(startEnded, "ended before the longest patience").toBe(false);
+                  await vi.advanceTimersByTimeAsync(100);
                 }
                 // Let responsive discovery repeat with deterministic FIFO delivery. A late turn
                 // fires due timers synchronously, withholding promise continuations until afterward.
@@ -2901,12 +3449,7 @@ describe("this page's own owner startup is bounded by its progress, not the disc
     const w = world();
     // Another context holds the host lock for 100 ms of the 150 ms wall bound.
     const other = w.registry.context();
-    await new Promise<void>((resolve) => {
-      void other.request(hostLockName("db"), {}, () => {
-        resolve();
-        return sleep(100);
-      });
-    });
+    await owns(other, "db", () => sleep(100));
     // The owner's replies (its welcome included) take 80 ms: more than the wall budget left.
     const slow = slowOwner(w, 4, 100);
     const startOwner: StartOwner = (init) => {
@@ -2935,8 +3478,8 @@ describe("this page's own owner startup is bounded by its progress, not the disc
 
   it("a live own owner that misses one handshake is reached again, not failed as stopped", async () => {
     const w = world();
-    // R9 (#140 review 3): a 400 ms startup, then the page's first hello to it is dropped. The
-    // owner is alive and registered, so the broker hands the page the same owner again.
+    // A 400 ms startup, then the page's first hello to it is dropped. The owner is alive and
+    // registered, so the broker hands the page the same owner again.
     const slow = slowOwner(w, 4, 100);
     let started = 0;
     const startOwner: StartOwner = (init) => {
@@ -3027,12 +3570,13 @@ describe("this page's own owner startup is bounded by its progress, not the disc
       () => null,
       (failure: unknown) => failure as Error,
     );
-    expect(started).toBe(2);
-    expect(error?.message).toMatch(/no startup progress within 150 ms \(last: starting the owner/);
+    // After the refused one, four that say nothing have 150, 300, 600 and 1,200 ms.
+    expect(started).toBe(5);
+    expect(error?.message).toMatch(/no startup progress within 1200 ms \(last: starting the owner/);
   });
 });
 
-it("P1: recovery to the same owner after give-up creates a usable connection", async () => {
+it("recovery to the same owner after give-up creates a usable connection", async () => {
   const w = world();
   const { owner } = await hosted(w);
   const { connector, client, silent } = silentTab(w, [], {
@@ -3055,7 +3599,7 @@ it("P1: recovery to the same owner after give-up creates a usable connection", a
   expect((await client.query("SELECT 1")).rows()).toEqual([[1]]);
 });
 
-it("P2: losing one register after the instance announcement does not strand its owner", async () => {
+it("losing one register after the instance announcement does not strand its owner", async () => {
   const w = world();
   const { owner } = await hosted(w, {
     settings: { registrationTimeoutMs: 5, registrationBoundMs: 200 },
@@ -3068,7 +3612,7 @@ it("P2: losing one register after the instance announcement does not strand its 
   expect(w.broker.current?.registrations.get("db")).toBe(owner.ownerId);
 });
 
-describe("P2: acknowledged registration survives independent loss", () => {
+describe("acknowledged registration survives independent loss", () => {
   const seeds = seedsFor("next-owner-broker-registration", [0xb052]);
   it.each(seeds)(
     "generated registration and acknowledgement loss (seed %i)",
@@ -3157,5 +3701,190 @@ describe("P2: acknowledged registration survives independent loss", () => {
       reach.assertReached();
     },
     90_000,
+  );
+});
+
+describe("generated: tabs of different builds share one owner", () => {
+  /**
+   * Law (engine/workers.mdx "Different builds"): a SharedWorker is found by its script's URL, so
+   * each build has a broker of its own, and still every tab reaches the one owner, whichever tab
+   * closes or crashes and whichever broker is replaced. A write in flight then runs once. The
+   * newest build that is open hosts, and one that shares no protocol with an older one, or does
+   * not work beside its version of the app, ends it.
+   */
+  const { boundMs } = helloTiming;
+  beforeAll(() => {
+    helloTiming.boundMs = 1_000;
+  });
+  afterAll(() => {
+    helloTiming.boundMs = boundMs;
+  });
+  const skew = fc.constantFrom(
+    "one engine",
+    "rising engines",
+    "a new protocol",
+    "a new app version",
+  );
+  const build = fc.nat(2);
+  const step = fc.oneof(
+    { weight: 7, arbitrary: fc.record({ t: fc.constant("open" as const), build }) },
+    {
+      weight: 3,
+      arbitrary: fc.record({ t: fc.constant("close" as const), tab: fc.nat(), kill: fc.boolean() }),
+    },
+    {
+      weight: 2,
+      arbitrary: fc.record({ t: fc.constant("closeHost" as const), kill: fc.boolean() }),
+    },
+    { weight: 3, arbitrary: fc.record({ t: fc.constant("write" as const), tab: fc.nat() }) },
+    {
+      weight: 1,
+      arbitrary: fc.record({ t: fc.constant("restart" as const), build, dropMs: fc.nat(60) }),
+    },
+    { weight: 1, arbitrary: fc.record({ t: fc.constant("crash" as const), build }) },
+  );
+
+  it.each(seedsFor("next-owner-builds", [0xb11d, 0xb11e]))(
+    "every tab reaches the one owner and every write runs once (seed %i)",
+    async (seed) => {
+      const reach = createReach("next-owner-builds", OWNER_BUILD_STATES, { minimum: 3 });
+      await fc.assert(
+        fc.asyncProperty(
+          skew,
+          fc.array(step, { minLength: 6, maxLength: 14 }),
+          async (versionsAre, steps) => {
+            const entered = new Set<string>([versionsAre]);
+            /** The builds' versions: build 2 is the newest, and the only one that ends others. */
+            const endsOthers =
+              versionsAre === "a new protocol" || versionsAre === "a new app version";
+            const versions = (build: number) => ({
+              ...(versionsAre === "rising engines" || versionsAre === "a new protocol"
+                ? { engine: ENGINE_VERSION + build }
+                : {}),
+              ...(versionsAre === "a new app version"
+                ? { appVersion: build, minAppVersion: build === 2 ? 2 : 0 }
+                : {}),
+              ...(versionsAre === "a new protocol" && build === 2
+                ? { protocol: PROTOCOL_VERSION + 1 }
+                : {}),
+            });
+            const w = world();
+            const brokers = [0, 1, 2].map(() => new RestartingBroker(w.registry.context()));
+            type Open = Tab & { readonly build: number };
+            let tabs: Open[] = [];
+            const starts: Array<Promise<void>> = [];
+            try {
+              const open = (of: number): Open => {
+                const broker = pick(brokers, of);
+                const opened = {
+                  ...tab(w, { brokerTimeoutMs: 30, retryMs: 300, broker, ...versions(of) }),
+                  build: of,
+                };
+                tabs.push(opened);
+                starts.push(opened.connector.start().catch(() => undefined));
+                return opened;
+              };
+              const hosting = () => tabs.find((t) => t.connector.hosting);
+              const ownerIndex = (of: Tab) =>
+                w.owners.findIndex((entry) => entry.host?.ownerId === of.client.ownerId);
+              const first = open(0);
+              await first.connector.start();
+              await first.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+              await first.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
+              const writes: Array<{ readonly by: Open; readonly done: Promise<unknown> }> = [];
+              let mayHaveRun = 0;
+              for (const next of steps) {
+                if (next.t === "open") open(next.build);
+                else if (next.t === "write") {
+                  const by = pick(tabs, next.tab);
+                  writes.push({
+                    by,
+                    done: by.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]),
+                  });
+                  writes.at(-1)?.done.catch(() => undefined);
+                } else if (next.t === "restart") void brokers[next.build]?.restart(next);
+                else if (next.t === "crash") {
+                  if (brokers[next.build]?.current != null) brokers[next.build]?.crash();
+                } else if (tabs.length > 1) {
+                  const victim = next.t === "closeHost" ? hosting() : pick(tabs, next.tab);
+                  if (victim === undefined) continue;
+                  const owned = victim.connector.hosting ? ownerIndex(victim) : null;
+                  if (owned !== null && tabs.some((t) => t.build !== victim.build))
+                    entered.add("the owner's tab goes, another build's stays");
+                  tabs = tabs.filter((t) => t !== victim);
+                  // A write of a tab that goes may have run or not.
+                  const lost = writes.filter(({ by }) => by === victim);
+                  mayHaveRun += lost.length;
+                  for (const write of lost) writes.splice(writes.indexOf(write), 1);
+                  if (next.kill) killTab(w, victim, owned);
+                  else victim.connector.close();
+                }
+                await sleep(15);
+              }
+              if (endsOthers && tabs.every((t) => t.connector.status === "superseded")) open(2);
+              // An idle tab does not look for an owner: only one with a request hosts (election.ts).
+              for (const t of tabs) t.client.query("SELECT 1").catch(() => undefined);
+              const newest = Math.max(...tabs.map((t) => t.build));
+              await until(() => {
+                const host = hosting();
+                const newestHosts =
+                  versionsAre === "a new app version" ? newest === 2 : versionsAre !== "one engine";
+                if (host === undefined || (newestHosts && host.build !== newest)) return false;
+                return tabs.every((t) =>
+                  t.connector.status === "superseded"
+                    ? endsOthers && t.build !== 2
+                    : t.connector.status === "connected" &&
+                      t.client.ownerId === host.client.ownerId,
+                );
+              }, 8_000);
+              // Only a tab that build 2 ended may fail a write, which may have run.
+              const results: number[] = [];
+              for (const { by, done } of writes)
+                await done.then(
+                  () => results.push(1),
+                  (error: unknown) => {
+                    if (by.connector.status !== "superseded") throw error;
+                    mayHaveRun++;
+                  },
+                );
+              if (tabs.some((t) => t.connector.status === "superseded")) {
+                entered.add(
+                  versionsAre === "a new protocol"
+                    ? "an older protocol is superseded"
+                    : "an older app version is superseded",
+                );
+                tabs = tabs.filter((t) => t.connector.status !== "superseded");
+              }
+              const reader = pick(tabs, 0);
+              const seen = Number(await value(reader.client));
+              expect(seen).toBeGreaterThanOrEqual(results.length);
+              expect(seen).toBeLessThanOrEqual(results.length + mayHaveRun);
+              expect(new Set(tabs.map((t) => t.client.ownerId)).size).toBe(1);
+              const host = hosting();
+              expect(tabs.filter((t) => t.connector.hosting)).toHaveLength(1);
+              if (tabs.some((t) => t.build !== host?.build)) entered.add("a tab of another build");
+              if (host !== undefined && host.build !== 0) entered.add("a later build hosts");
+              if (new Set(tabs.map((t) => t.build)).size === 3) entered.add("three builds at once");
+              // One connection per tab, and no port to a broker for each time somebody asked.
+              const owner = w.owners[ownerIndex(reader)]?.host;
+              const connections = () => owner?.server.stats.connections;
+              await until(() => connections() === tabs.length, 3_000).catch(() => undefined);
+              expect(connections()).toBe(tabs.length);
+              const instances = brokers.reduce((sum, broker) => sum + broker.instances, 0);
+              for (const t of tabs)
+                expect(w.brokerPorts.get(t.client)).toBeLessThanOrEqual(8 + 3 * instances);
+              reach.recordHistory(entered);
+            } finally {
+              // Also after a failure: the tabs it leaves would answer those of the next history.
+              for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+              await Promise.all(starts);
+            }
+          },
+        ),
+        { seed, numRuns: 45 },
+      );
+      reach.assertReached();
+    },
+    200_000,
   );
 });

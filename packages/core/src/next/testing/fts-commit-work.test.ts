@@ -79,7 +79,7 @@ for (const seed of seedsFor("next-fts-commit-work", [0xb87b, 0xb87c]))
             pin.release();
           }
           reach.reach("exact rows");
-          // Isolate scheduling/cancellation from native R9's synchronous visibility install.
+          // Isolate scheduling/cancellation from synchronous visibility install.
           // No-effect synthetic entries represent work only, not a memory/pressure proof.
           for (const abort of [false, true]) {
             checkActive();

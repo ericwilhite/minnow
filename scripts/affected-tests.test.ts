@@ -90,15 +90,13 @@ it("maps built output back to its source, and reports output with none", () => {
   const exists = (path: string) =>
     [
       "packages/core/src/next/exec/run.ts",
-      "packages/react/next/src/index.ts",
+      "packages/react/src/index.ts",
       "packages/core/src/next/format/root-r25.fixture.json",
     ].includes(path);
   expect(sourceOf("packages/core/dist/next/exec/run.js", exists)).toBe(
     "packages/core/src/next/exec/run.ts",
   );
-  expect(sourceOf("packages/react/next/dist/index.d.ts", exists)).toBe(
-    "packages/react/next/src/index.ts",
-  );
+  expect(sourceOf("packages/react/dist/index.d.ts", exists)).toBe("packages/react/src/index.ts");
   expect(sourceOf("packages/core/dist/next/format/root-r25.fixture.json", exists)).toBe(
     "packages/core/src/next/format/root-r25.fixture.json",
   );

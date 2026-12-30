@@ -1,10 +1,10 @@
-/** R8 audit must compare roots and allocator state from one publication generation. */
+/** Audit must compare roots and allocator state from one publication generation. */
 import { expect, it, vi } from "vitest";
 import { MemoryBackend } from "./memory-store.js";
 import { openExtentSpace } from "./space.js";
 import { countingBudget, countingMemory } from "./space-test-support.js";
 
-it("serializes the reviewer's previous-root enumeration/publication race", async () => {
+it("serializes previous-root enumeration against concurrent publication", async () => {
   const backend = new MemoryBackend();
   const lease = await backend.acquire();
   const session = await backend.open(lease);
@@ -43,7 +43,7 @@ it("serializes the reviewer's previous-root enumeration/publication race", async
     auditing = space.audit();
     void auditing.catch(() => undefined);
     await enumerating;
-    // Same publication as the review probe; coordinate externally so a serialized
+    // Coordinate externally so a serialized
     // implementation is not forced to re-enter its own publication lock.
     vi.useFakeTimers();
     publishing = space.publish(Uint8Array.of(3), { writers: [], retired: [] });

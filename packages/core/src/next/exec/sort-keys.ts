@@ -1,7 +1,7 @@
 /**
- * Sort keys for the sort, top-N and per-group top-k operators (track B7, increment 2).
+ * Sort keys for the sort, top-N and per-group top-k operators.
  *
- * ## Law (PostgreSQL ORDER BY; DECISIONS.md C7/C8)
+ * ## Law (PostgreSQL ORDER BY)
  * - Each key is a column with ASC/DESC and NULLS FIRST/LAST; NaN sorts above every number,
  *   −0 = 0, NUMERIC by value (`1.0` = `1.00`), INTERVAL by its normalized span, an enum by its
  *   declaration rank, text in C collation (byte order) unless the key names an ICU collation.
@@ -9,32 +9,33 @@
  *   order is the order. Rows carry the bytes and their first `PREFIX_WORDS` big-endian 32-bit
  *   words, so the in-memory sort is a radix sort over the words with a full byte comparison only
  *   among rows whose prefixes tie, and a merge compares words first.
- * - **Ranks (C8).** A key with an ICU collation sorts by a query-wide rank: the distinct values,
+ * - **Ranks.** A key with an ICU collation sorts by a query-wide rank: the distinct values,
  *   ordered by `Intl.Collator(locale).compare` with ties broken by bytes, numbered; the rank
  *   (an int32) takes the text's place in the key bytes. Ranks need every distinct value first.
- * - **Compare mode (C8's external fallback, and JSON/array keys, C7).** When the ranks do not
+ * - **Compare mode (ICU external fallback, and JSON/array keys).** When the ranks do not
  *   fit, or a key is JSON or an array, rows are ordered by a comparator over the values
- *   themselves (`compareRows`): exec/semantic.ts for JSONB and arrays, `Intl.Collator` on decoded
- *   strings for ICU text (the one documented case that decodes, charged by the caller).
+ *   themselves (`compareRows`): kernels/structural-order.ts over the stored bytes of JSONB and
+ *   arrays, `Intl.Collator` on decoded strings for ICU text (the one case that decodes, charged by
+ *   the caller).
  * Ties are equal keys: the sorts are not stable, as SQL allows.
  */
 import { encodeKeyBatch, enumRank, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import type { Collation } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
-import { decodeArrayValue } from "../vector/array-value.js";
+import type { PhysicalType, StatValue } from "../types.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8, type ByteCharge } from "../vector/varlen.js";
-import type { FlatVector, Validity, Vector } from "../vector/vector.js";
-import { wordsOf } from "./column-store.js";
-import { SLICE_ROWS, type Slice } from "./slices.js";
 import {
-  compareArrays,
-  compareDecimals,
-  compareJsonb,
-  parseJsonb,
-  type JsonbValue,
-  type SqlArray,
-} from "./semantic.js";
+  scaleAt,
+  smallCoefficient,
+  specialAt,
+  type FlatVector,
+  type Validity,
+  type Vector,
+} from "../vector/vector.js";
+import { wordsOf } from "./column-store.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./kernels/structural-order.js";
+import { SLICE_ROWS, type Slice } from "./slices.js";
+import { compareDecimals } from "./semantic.js";
 
 export interface SortColumn {
   /** Input column the key reads (the executor projects key expressions first). */
@@ -78,24 +79,6 @@ export function sortMode(
     }
   }
   return ranks ? "ranks" : "keys";
-}
-
-/** Writes the first `PREFIX_WORDS × 4` bytes of `bytes[start … end)` as big-endian words (zero padded). */
-export function writePrefix(
-  bytes: Uint8Array,
-  start: number,
-  end: number,
-  out: Int32Array,
-  at: number,
-): void {
-  for (let w = 0; w < PREFIX_WORDS; w++) {
-    let word = 0;
-    for (let b = 0; b < 4; b++) {
-      const index = start + w * 4 + b;
-      word = (word << 8) | (index < end ? (bytes[index] ?? 0) : 0);
-    }
-    out[at + w] = word;
-  }
 }
 
 /** Unsigned byte order of two ranges: −1, 0, 1. */
@@ -247,7 +230,7 @@ function columnAt(columns: readonly Vector[], c: number): Vector {
   return column;
 }
 
-// Module scratch (R23.1), safe across awaits: filled once with identity rows and never written
+// Module scratch, safe across awaits: filled once with identity rows and never written
 // again, so a view handed out stays valid when the array is later replaced by a longer one.
 let identityRows = new Uint16Array(0);
 function identity(from: number, count: number): { rows: Uint16Array; count: number } {
@@ -258,11 +241,80 @@ function identity(from: number, count: number): { rows: Uint16Array; count: numb
   return { rows: identityRows.subarray(from, from + count), count };
 }
 
+const MERGE_SLICE_CMPS = 32;
+
+/** Classic TimSort minimum natural-run length in [16..32] for balanced run merges. */
+function minRunLength(n: number): number {
+  let r = 0;
+  while (n >= 32) {
+    r |= n & 1;
+    n >>>= 1;
+  }
+  return n + r;
+}
+
+/** First index in `ids[base..base+len)` strictly greater than `key` (left-stable trim). */
+function gallopRight(
+  key: number,
+  ids: Int32Array,
+  base: number,
+  len: number,
+  compare: (a: number, b: number) => number,
+): number {
+  if (len === 0 || compare(ids[base] ?? 0, key) > 0) return 0;
+  let lastOfs = 0;
+  let ofs = 1;
+  while (ofs < len && compare(ids[base + ofs] ?? 0, key) <= 0) {
+    lastOfs = ofs;
+    ofs = (ofs << 1) + 1;
+    if (ofs <= 0) ofs = len;
+  }
+  if (ofs > len) ofs = len;
+  let lo = lastOfs + 1;
+  let hi = ofs;
+  while (lo < hi) {
+    const mid = lo + ((hi - lo) >>> 1);
+    if (compare(ids[base + mid] ?? 0, key) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Count of leading elements in `ids[base..base+len)` strictly less than `key` (right-stable trim). */
+function gallopLeft(
+  key: number,
+  ids: Int32Array,
+  base: number,
+  len: number,
+  compare: (a: number, b: number) => number,
+): number {
+  if (len === 0 || compare(ids[base + len - 1] ?? 0, key) < 0) return len;
+  let lastOfs = 0;
+  let ofs = 1;
+  while (ofs < len && compare(ids[base + len - 1 - ofs] ?? 0, key) >= 0) {
+    lastOfs = ofs;
+    ofs = (ofs << 1) + 1;
+    if (ofs <= 0) ofs = len;
+  }
+  if (ofs > len) ofs = len;
+  let lo = len - ofs;
+  let hi = len - lastOfs - 1;
+  while (lo < hi) {
+    const mid = lo + ((hi - lo) >>> 1);
+    if (compare(ids[base + mid] ?? 0, key) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
- * Sorts `ids` by `compare` (stably) in slices: insertion sort of runs of 8, then bottom-up
- * merges through `temp` (at least `ids.length`, the caller's charged scratch). Every comparison
- * counts toward the slice (`Slice.tick`), since a comparison's cost is unbounded (wide keys,
- * decoded values); copies are checked every `SLICE_ROWS` elements.
+ * Sorts `ids` by `compare` (stably) in slices using a TimSort-style natural-run merge sort:
+ * detects ascending (`<=`) and descending (`>=`, reversing in place and restoring equal-key
+ * sub-runs for stability) natural runs, extends short runs via binary insertion sort, and merges
+ * balanced runs on a stack through `temp` (at least `ids.length`, the caller's charged scratch)
+ * with O(log N) boundary trimming. Comparisons are checked in batches of `MERGE_SLICE_CMPS`,
+ * since a comparison's cost is unbounded (wide keys, decoded values); copies and reversals are
+ * checked every `SLICE_ROWS` elements.
  */
 export function* mergeSortJob(
   ids: Int32Array,
@@ -271,53 +323,238 @@ export function* mergeSortJob(
   slice: Slice,
 ): Generator<void, void, void> {
   const n = ids.length;
-  const run = 8;
-  for (let lo = 0; lo < n; lo += run) {
-    const hi = Math.min(n, lo + run);
-    for (let i = lo + 1; i < hi; i++) {
-      const value = ids[i] ?? 0;
-      let j = i - 1;
-      for (; j >= lo; j--) {
-        const order = compare(ids[j] ?? 0, value);
-        if (slice.tick()) yield;
-        if (order <= 0) break;
-        ids[j + 1] = ids[j] ?? 0;
+  if (n <= 1) return;
+
+  const minRun = minRunLength(n);
+  // Maximum pending runs for 2^31 elements under TimSort's Fibonacci stack invariant is < 64.
+  const runBase = new Int32Array(64);
+  const runLen = new Int32Array(64);
+  let top = 0;
+  // One count across runs: short runs must not each start a fresh one.
+  let cmps = MERGE_SLICE_CMPS;
+
+  let lo = 0;
+  while (lo < n) {
+    // 1. Scan next natural run: skip leading equal elements, then follow ascending (<=) or
+    //    descending (>=, reversing in place and restoring equal-key sub-runs for stability).
+    let runHi = lo + 1;
+    if (runHi < n) {
+      let sawEq = false;
+      let firstCmp = compare(ids[lo] ?? 0, ids[runHi] ?? 0);
+      while (firstCmp === 0 && ++runHi < n) {
+        sawEq = true;
+        firstCmp = compare(ids[runHi - 1] ?? 0, ids[runHi] ?? 0);
+        if (--cmps === 0) {
+          cmps = MERGE_SLICE_CMPS;
+          if (slice.due()) yield;
+        }
       }
-      ids[j + 1] = value;
+      if (runHi < n) {
+        runHi++;
+        if (firstCmp > 0) {
+          while (runHi < n) {
+            const c = compare(ids[runHi - 1] ?? 0, ids[runHi] ?? 0);
+            if (c < 0) break;
+            if (c === 0) sawEq = true;
+            runHi++;
+            if (--cmps === 0) {
+              cmps = MERGE_SLICE_CMPS;
+              if (slice.due()) yield;
+            }
+          }
+          for (let l = lo, r = runHi - 1; l < r;) {
+            const steps = Math.min(SLICE_ROWS >>> 1, (r - l + 1) >>> 1);
+            for (let s = 0; s < steps; s++, l++, r--) {
+              const t = ids[l] ?? 0;
+              ids[l] = ids[r] ?? 0;
+              ids[r] = t;
+            }
+            if (l < r && slice.due()) yield;
+          }
+          if (sawEq) {
+            let eqStart = lo;
+            for (let i = lo + 1; i <= runHi; i++) {
+              let same = false;
+              if (i < runHi) {
+                same = compare(ids[eqStart] ?? 0, ids[i] ?? 0) === 0;
+                if (--cmps === 0) {
+                  cmps = MERGE_SLICE_CMPS;
+                  if (slice.due()) yield;
+                }
+              }
+              if (!same) {
+                for (let l = eqStart, r = i - 1; l < r;) {
+                  const steps = Math.min(SLICE_ROWS >>> 1, (r - l + 1) >>> 1);
+                  for (let s = 0; s < steps; s++, l++, r--) {
+                    const t = ids[l] ?? 0;
+                    ids[l] = ids[r] ?? 0;
+                    ids[r] = t;
+                  }
+                  if (l < r && slice.due()) yield;
+                }
+                eqStart = i;
+              }
+            }
+          }
+        } else {
+          while (runHi < n) {
+            if (compare(ids[runHi - 1] ?? 0, ids[runHi] ?? 0) > 0) break;
+            runHi++;
+            if (--cmps === 0) {
+              cmps = MERGE_SLICE_CMPS;
+              if (slice.due()) yield;
+            }
+          }
+        }
+      }
     }
-  }
-  if (n <= run) return;
-  let from: Int32Array = ids;
-  let to: Int32Array = temp.subarray(0, n);
-  for (let width = run; width < n; width *= 2) {
-    for (let lo = 0; lo < n; lo += 2 * width) {
-      const mid = Math.min(n, lo + width);
-      const hi = Math.min(n, lo + 2 * width);
-      let i = lo;
-      let j = mid;
-      let k = lo;
-      while (i < mid && j < hi) {
-        to[k++] = compare(from[i] ?? 0, from[j] ?? 0) <= 0 ? (from[i++] ?? 0) : (from[j++] ?? 0);
-        if (slice.tick()) yield;
+
+    // 2. Extend short runs to `minRun` with stable binary insertion sort.
+    const force = Math.min(n - lo, minRun);
+    if (runHi - lo < force) {
+      const targetEnd = lo + force;
+      for (let i = runHi; i < targetEnd; i++) {
+        const pivot = ids[i] ?? 0;
+        let left = lo;
+        let right = i;
+        while (left < right) {
+          const mid = left + ((right - left) >>> 1);
+          if (compare(pivot, ids[mid] ?? 0) < 0) right = mid;
+          else left = mid + 1;
+          if (--cmps === 0) {
+            cmps = MERGE_SLICE_CMPS;
+            if (slice.due()) yield;
+          }
+        }
+        for (let k = i; k > left; k--) ids[k] = ids[k - 1] ?? 0;
+        ids[left] = pivot;
       }
-      while (i < mid) {
-        to[k++] = from[i++] ?? 0;
-        if ((k & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
-      }
-      while (j < hi) {
-        to[k++] = from[j++] ?? 0;
-        if ((k & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
-      }
+      runHi = targetEnd;
     }
-    const swap = from;
-    from = to;
-    to = swap;
-  }
-  if (from !== ids)
-    for (let at = 0; at < n; at += SLICE_ROWS) {
-      ids.set(from.subarray(at, Math.min(n, at + SLICE_ROWS)), at);
+
+    // 3. Push run, maintain the 4-run TimSort balance invariant, and force-drain at `lo === n`.
+    runBase[top] = lo;
+    runLen[top] = runHi - lo;
+    top++;
+    lo = runHi;
+    while (top > 1) {
+      let m = top - 2;
+      if (lo < n) {
+        const lm = runLen[m] ?? 0;
+        const lm1 = runLen[m + 1] ?? 0;
+        const lmPrev = m > 0 ? (runLen[m - 1] ?? 0) : 0;
+        const lmPrev2 = m > 1 ? (runLen[m - 2] ?? 0) : 0;
+        if ((m > 0 && lmPrev <= lm + lm1) || (m > 1 && lmPrev2 <= lmPrev + lm)) {
+          if (lmPrev < lm1) m--;
+        } else if (lm > lm1) {
+          break;
+        }
+      } else if (m > 0 && (runLen[m - 1] ?? 0) < (runLen[m + 1] ?? 0)) {
+        m--;
+      }
+
+      let base1 = runBase[m] ?? 0;
+      let len1 = runLen[m] ?? 0;
+      const base2 = runBase[m + 1] ?? 0;
+      let len2 = runLen[m + 1] ?? 0;
+      runLen[m] = len1 + len2;
+      if (m === top - 3) {
+        runBase[m + 1] = runBase[m + 2] ?? 0;
+        runLen[m + 1] = runLen[m + 2] ?? 0;
+      }
+      top--;
+
+      // Already ordered across the boundary: zero copies.
+      if (compare(ids[base1 + len1 - 1] ?? 0, ids[base2] ?? 0) <= 0) {
+        if (slice.due()) yield;
+        continue;
+      }
+
+      // O(log N) boundary trim: skip elements already in final sorted position.
+      const k = gallopRight(ids[base2] ?? 0, ids, base1, len1, compare);
+      base1 += k;
+      len1 -= k;
       if (slice.due()) yield;
+      if (len1 === 0) continue;
+
+      len2 = gallopLeft(ids[base1 + len1 - 1] ?? 0, ids, base2, len2, compare);
+      if (slice.due()) yield;
+      if (len2 === 0) continue;
+
+      if (len1 <= len2) {
+        if (len1 <= SLICE_ROWS) {
+          temp.set(ids.subarray(base1, base1 + len1), 0);
+        } else {
+          for (let off = 0; off < len1; off += SLICE_ROWS) {
+            const chunk = Math.min(SLICE_ROWS, len1 - off);
+            temp.set(ids.subarray(base1 + off, base1 + off + chunk), off);
+            if (off + chunk < len1 && slice.due()) yield;
+          }
+        }
+        let i = 0;
+        let j = base2;
+        const end2 = base2 + len2;
+        let dest = base1;
+        // After boundary trim, `ids[j] < temp[0]` is guaranteed.
+        ids[dest++] = ids[j++] ?? 0;
+        while (i < len1 && j < end2) {
+          let mCmps = MERGE_SLICE_CMPS;
+          while (mCmps-- > 0 && i < len1 && j < end2) {
+            ids[dest++] =
+              compare(temp[i] ?? 0, ids[j] ?? 0) <= 0 ? (temp[i++] ?? 0) : (ids[j++] ?? 0);
+          }
+          if (slice.due()) yield;
+        }
+        const rem = len1 - i;
+        if (rem > 0) {
+          if (rem <= SLICE_ROWS) {
+            ids.set(temp.subarray(i, i + rem), dest);
+          } else {
+            for (let off = 0; off < rem; off += SLICE_ROWS) {
+              const chunk = Math.min(SLICE_ROWS, rem - off);
+              ids.set(temp.subarray(i + off, i + off + chunk), dest + off);
+              if (off + chunk < rem && slice.due()) yield;
+            }
+          }
+        }
+      } else {
+        if (len2 <= SLICE_ROWS) {
+          temp.set(ids.subarray(base2, base2 + len2), 0);
+        } else {
+          for (let off = 0; off < len2; off += SLICE_ROWS) {
+            const chunk = Math.min(SLICE_ROWS, len2 - off);
+            temp.set(ids.subarray(base2 + off, base2 + off + chunk), off);
+            if (off + chunk < len2 && slice.due()) yield;
+          }
+        }
+        let i = base1 + len1 - 1;
+        let j = len2 - 1;
+        let dest = base2 + len2 - 1;
+        // After boundary trim, `ids[i] > temp[j]` is guaranteed.
+        ids[dest--] = ids[i--] ?? 0;
+        while (i >= base1 && j >= 0) {
+          let mCmps = MERGE_SLICE_CMPS;
+          while (mCmps-- > 0 && i >= base1 && j >= 0) {
+            ids[dest--] =
+              compare(ids[i] ?? 0, temp[j] ?? 0) <= 0 ? (temp[j--] ?? 0) : (ids[i--] ?? 0);
+          }
+          if (slice.due()) yield;
+        }
+        const rem = j + 1;
+        if (rem > 0) {
+          if (rem <= SLICE_ROWS) {
+            ids.set(temp.subarray(0, rem), base1);
+          } else {
+            for (let off = 0; off < rem; off += SLICE_ROWS) {
+              const chunk = Math.min(SLICE_ROWS, rem - off);
+              ids.set(temp.subarray(off, off + chunk), base1 + off);
+              if (off + chunk < rem && slice.due()) yield;
+            }
+          }
+        }
+      }
     }
+  }
 }
 
 /**
@@ -458,7 +695,7 @@ function resolveRow(vector: Vector, row: number): [FlatVector, number] {
   return [vector.dictionary, bit(vector.dictionary.validity, code) ? code : -1];
 }
 
-// A cache, not scratch (R23.1): collators hold no per-call state.
+// A cache, not scratch: collators hold no per-call state.
 const collators = new Map<string, Intl.Collator>();
 /** The collator of an ICU collation name (one per name). */
 export function collatorFor(collation: string): Intl.Collator {
@@ -487,8 +724,8 @@ function int64Of(data: Extract<FlatVector["data"], { layout: "int64" }>, slot: n
   );
 }
 
-/** An operand compare mode decodes once per row: ICU text, a JSONB tree, an array. */
-export type Operand = string | JsonbValue | SqlArray;
+/** An operand compare mode decodes once per row: ICU text. */
+export type Operand = string;
 
 /**
  * Decoded operands of a set of rows (the resident rows, one merge page, one held row): per key,
@@ -501,13 +738,9 @@ export interface Operands {
   bytes: number;
 }
 
-/** Whether key `key` of `types` is decoded in compare mode. */
+/** Whether key `key` of `types` is decoded in compare mode: JSONB and arrays compare as stored. */
 function decodes(type: PhysicalType | undefined, key: SortColumn): boolean {
-  return (
-    type?.kind === "json" ||
-    type?.kind === "array" ||
-    (type?.kind === "text" && !isByteCollation(key.collation))
-  );
+  return type?.kind === "text" && !isByteCollation(key.collation);
 }
 
 /** Whether compare mode decodes any of these keys. */
@@ -532,8 +765,7 @@ export function emptyOperands(
 
 /**
  * Bytes `decodeOperands` charges for rows `from … to` of `columns`: a conservative size (JS
- * strings at two bytes per UTF-8 byte; JSONB trees and arrays at a per-byte allowance), from the
- * encoded lengths alone.
+ * strings at two bytes per UTF-8 byte), from the encoded lengths alone.
  */
 export function operandBytes(
   types: readonly PhysicalType[],
@@ -547,13 +779,12 @@ export function operandBytes(
     const type = types[key.column];
     if (!decodes(type, key)) continue;
     const vector = columnAt(columns, key.column);
-    const perByte = type?.kind === "text" ? 2 : type?.kind === "json" ? 24 : 32;
     for (let row = from; row < to; row++) {
       const [flat, slot] = resolveRow(vector, row);
       bytes += 8;
       if (slot < 0) continue;
       const data = flat.data as { offsets: Int32Array };
-      bytes += 32 + perByte * ((data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0));
+      bytes += 32 + 2 * ((data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0));
     }
   }
   return bytes;
@@ -590,16 +821,7 @@ export function decodeOperands(
           continue;
         }
         const data = flat.data as { bytes: Uint8Array; offsets: Int32Array; layout: "varlen" };
-        if (type.kind === "json") out.push(parseJsonb(decodeUtf8(data, slot)));
-        else if (type.kind === "array") {
-          const element = type.element;
-          const start = data.offsets[slot] ?? 0;
-          const value = decodeArrayValue(
-            element,
-            data.bytes.subarray(start, data.offsets[slot + 1] ?? 0),
-          );
-          out.push({ element, ...value });
-        } else out.push(decodeUtf8(data, slot));
+        out.push(decodeUtf8(data, slot));
       }
     }
   } catch (error) {
@@ -631,7 +853,7 @@ function compareValues(
   b: FlatVector,
   j: number,
   collation: Collation,
-  // Missing (undefined) unless the caller decoded them: JSONB `null` is a decoded operand.
+  // Missing (undefined) unless the caller decoded them (ICU text).
   p?: Operand | null,
   q?: Operand | null,
 ): number {
@@ -645,6 +867,10 @@ function compareValues(
     case "f64":
       return compareNumbers(x.values[i] ?? 0, (y as typeof x).values[j] ?? 0);
     case "int64": {
+      const r = x.values;
+      const t = (y as typeof x).values;
+      if (r.repr === "safe" && t.repr === "safe")
+        return compareNumbers(r.values[i] ?? 0, t.values[j] ?? 0);
       const p = int64Of(x, i);
       const q = int64Of(y as typeof x, j);
       return p < q ? -1 : p > q ? 1 : 0;
@@ -669,6 +895,12 @@ function compareValues(
       return p < q ? -1 : p > q ? 1 : 0;
     }
     case "decimal": {
+      const z = y as typeof x;
+      if (scaleAt(x, i) === scaleAt(z, j) && specialAt(x, i) === 0 && specialAt(z, j) === 0) {
+        const p = smallCoefficient(x, i);
+        const q = smallCoefficient(z, j);
+        if (p === p && q === q) return p < q ? -1 : p > q ? 1 : 0;
+      }
       const key = (d: typeof x, s: number) => {
         const special = d.specials?.[s] ?? 0;
         if (special !== 0) {
@@ -707,21 +939,16 @@ function compareValues(
         const q = enumRank(type, yd.bytes, bs, be);
         return p - q;
       }
+      if (type.kind === "json" || type.kind === "array") {
+        const by = structuralOrder(type);
+        if (by === null) throw new TypeError(`${type.kind} values have no order`);
+        return by.order(slotSpan(a, i), slotSpan(b, j));
+      }
       // Decoded operands come from the caller's charged cache (decoded once per row).
-      if (type.kind === "json") {
-        if (p === undefined || q === undefined)
-          throw new RangeError("JSONB keys compare decoded operands");
-        return compareJsonb(p as JsonbValue, q as JsonbValue);
-      }
-      if (type.kind === "array") {
-        if (p === undefined || q === undefined)
-          throw new RangeError("Array keys compare decoded operands");
-        return compareArrays(p as SqlArray, q as SqlArray);
-      }
       if (type.kind === "text" && !isByteCollation(collation)) {
-        if (p === undefined || q === undefined)
+        if (p === undefined || q === undefined || p === null || q === null)
           throw new RangeError("ICU keys compare decoded operands");
-        const order = collatorFor(collation ?? "").compare(p as string, q as string);
+        const order = collatorFor(collation ?? "").compare(p, q);
         if (order !== 0) return order < 0 ? -1 : 1;
       }
       return compareRanges(x.bytes, as, ae, yd.bytes, bs, be);
@@ -731,8 +958,7 @@ function compareValues(
 
 /**
  * Compare mode: the order of row `i` of `left` and row `j` of `right` (column vectors of one
- * schema) under the sort columns, with NULLS FIRST/LAST and DESC. Decoded keys (JSONB, arrays,
- * ICU text) read their operands at rows `oi` / `oj` of `leftOperands` / `rightOperands`.
+ * schema) under the sort columns, with NULLS FIRST/LAST and DESC. Decoded keys (ICU text) read their operands at rows `oi` / `oj` of `leftOperands` / `rightOperands`.
  */
 export function compareRows(
   types: readonly PhysicalType[],
@@ -818,7 +1044,7 @@ export function directWidth(
   return width <= 4 * PREFIX_WORDS ? width : null;
 }
 
-// Module scratch, sync-only (R23.1): written and read inside one synchronous `encode` call.
+// Module scratch, sync-only: written and read inside one synchronous `encode` call.
 const f64 = new Float64Array(1);
 const f64Words = new Uint32Array(f64.buffer);
 
@@ -962,10 +1188,26 @@ export class DirectKeyEncoder {
   }
 }
 
+/** Read-only view of a Top-N sorter's leading-key threshold shared with its input TableScan.
+ * TableScan never mutates the gate (only SortOperator updates it), so heap observations stay exact.
+ */
+export interface TopNScanGate {
+  readonly ready: boolean;
+  readonly direction: "asc" | "desc";
+  readonly nulls: "first" | "last";
+  filter(vector: Vector, ids: Uint16Array | null, count: number, out: Uint16Array): number;
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean;
+}
+
 /** Conservative first-key Top-N gate. Ties always reach the full key comparator.
  * The owner reserves BYTES for this fixed scalar snapshot; no input buffers are retained.
  */
-export class FirstKeyThreshold {
+export class FirstKeyThreshold implements TopNScanGate {
   static readonly BYTES = 128;
   static readonly MAX_HEAP_KEEP = 1024;
   static readonly HEAP_BYTES = FirstKeyThreshold.MAX_HEAP_KEEP * 8;
@@ -993,6 +1235,56 @@ export class FirstKeyThreshold {
     this.#heapDisabled = keep === 0;
   }
 
+  get direction(): "asc" | "desc" {
+    return this.key.direction;
+  }
+
+  get nulls(): "first" | "last" {
+    return this.key.nulls;
+  }
+
+  mayMatchStats(
+    rowCount: number,
+    nullCount: number,
+    min: StatValue | null,
+    max: StatValue | null,
+  ): boolean {
+    if (!this.ready) return true;
+    if (rowCount <= 0) return false;
+    const nullsFirst = this.key.nulls === "first";
+    if (nullCount > 0) {
+      if (this.#null || nullsFirst) return true;
+      if (nullCount >= rowCount) return false;
+    }
+    if (this.#null) return !nullsFirst;
+    if (min === null || max === null) return true;
+    const desc = this.key.direction === "desc";
+    if (this.#integer) {
+      const lo =
+        typeof min === "bigint"
+          ? min
+          : typeof min === "number" && Number.isInteger(min)
+            ? BigInt(min)
+            : null;
+      const hi =
+        typeof max === "bigint"
+          ? max
+          : typeof max === "number" && Number.isInteger(max)
+            ? BigInt(max)
+            : null;
+      if (lo === null || hi === null) return true;
+      const bound = (BigInt(this.#hi) << 32n) | BigInt(this.#lo >>> 0);
+      return desc ? hi >= bound : lo <= bound;
+    }
+    const lo = typeof min === "number" ? min : typeof min === "boolean" ? (min ? 1 : 0) : null;
+    const hi = typeof max === "number" ? max : typeof max === "boolean" ? (max ? 1 : 0) : null;
+    if (lo === null || hi === null) return true;
+    const bound = this.#value;
+    if (bound !== bound) return !desc || hi !== hi;
+    if (desc) return hi !== hi || hi >= bound;
+    return lo === lo && lo <= bound;
+  }
+
   /**
    * Updates an exact binary heap of the best `keep` values of key 0 seen across batches, establishing
    * or tightening the conservative first-key threshold before encoding or copying any batch rows.
@@ -1001,11 +1293,13 @@ export class FirstKeyThreshold {
   observeBatch(vector: Vector, ids: Uint16Array | null, count: number): void {
     const heap = this.#heap;
     if (this.#heapDisabled || heap === null || count === 0) return;
-    if (vector.form !== "flat") {
-      this.#heapDisabled = true;
-      return;
-    }
-    const data = vector.data;
+    const flat =
+      vector.form === "flat"
+        ? vector
+        : vector.form === "dictionary"
+          ? vector.dictionary
+          : vector.value;
+    const data = flat.data;
     let values: ArrayLike<number>;
     let isInt64 = false;
     let mayHaveNaN = false;
@@ -1023,7 +1317,6 @@ export class FirstKeyThreshold {
     }
     const desc = this.key.direction === "desc";
     const nullsFirst = this.key.nulls === "first";
-    const validity = vector.validity;
     const keep = this.#heapKeep;
     let size = this.#heapSize;
     let nullBest = this.#nullBestCount;
@@ -1113,59 +1406,141 @@ export class FirstKeyThreshold {
       heap[i] = v;
     };
 
-    if (validity === null && !mayHaveNaN) {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        const v = values[row] ?? 0;
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
-      }
-    } else if (validity === null) {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        const v = values[row] ?? 0;
-        if (v !== v) {
-          if (desc) {
-            nanBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
-          }
-          continue;
+    if (vector.form === "constant") {
+      const isNull = flat.validity !== null && ((flat.validity[0] ?? 0) & 1) === 0;
+      if (isNull) {
+        if (nullsFirst) {
+          nullBest += count;
+          need = Math.max(0, keep - nullBest - nanBest);
+          while (size > need) popWorst();
         }
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
-      }
-    } else {
-      for (let i = 0; i < count; i++) {
-        const row = ids === null ? i : (ids[i] ?? 0);
-        if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
-          if (nullsFirst) {
-            nullBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
-          }
-          continue;
-        }
-        const v = values[row] ?? 0;
+      } else {
+        const v = values[0] ?? 0;
         if (mayHaveNaN && v !== v) {
           if (desc) {
-            nanBest++;
-            if (need > 0) {
-              need--;
-              if (size > need) popWorst();
-            }
+            nanBest += count;
+            need = Math.max(0, keep - nullBest - nanBest);
+            while (size > need) popWorst();
           }
-          continue;
+        } else {
+          const times = Math.min(count, need);
+          for (let i = 0; i < times; i++) {
+            if (size >= need && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0))) break;
+            pushVal(v);
+          }
         }
-        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
-          continue;
-        pushVal(v);
+      }
+    } else if (vector.form === "dictionary") {
+      const codes = vector.codes;
+      const validity = vector.validity;
+      const dictValidity = flat.validity;
+      if (validity === null && dictValidity === null && !mayHaveNaN) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[codes[row] ?? 0] ?? 0;
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const code = codes[row] ?? 0;
+          if (
+            dictValidity !== null &&
+            (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+          ) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const v = values[code] ?? 0;
+          if (mayHaveNaN && v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      }
+    } else {
+      const validity = vector.validity;
+      if (validity === null && !mayHaveNaN) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[row] ?? 0;
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else if (validity === null) {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          const v = values[row] ?? 0;
+          if (v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          const row = ids === null ? i : (ids[i] ?? 0);
+          if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+            if (nullsFirst) {
+              nullBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          const v = values[row] ?? 0;
+          if (mayHaveNaN && v !== v) {
+            if (desc) {
+              nanBest++;
+              if (need > 0) {
+                need--;
+                if (size > need) popWorst();
+              }
+            }
+            continue;
+          }
+          if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+            continue;
+          pushVal(v);
+        }
       }
     }
 
@@ -1239,6 +1614,122 @@ export class FirstKeyThreshold {
     const desc = this.key.direction === "desc";
     const nullsFirst = this.key.nulls === "first";
     let n = 0;
+    if (vector.form === "constant") {
+      if (!this.accepts(vector, 0)) return 0;
+      if (ids === null) {
+        for (let i = 0; i < count; i++) out[i] = i;
+      } else {
+        for (let i = 0; i < count; i++) out[i] = ids[i] ?? 0;
+      }
+      return count;
+    }
+    if (this.#null && !nullsFirst) {
+      if (ids === null) {
+        for (let i = 0; i < count; i++) out[i] = i;
+      } else {
+        for (let i = 0; i < count; i++) out[i] = ids[i] ?? 0;
+      }
+      return count;
+    }
+    if (vector.form === "dictionary" && !this.#null) {
+      const dict = vector.dictionary;
+      const data = dict.data;
+      const codes = vector.codes;
+      const validity = vector.validity;
+      const dictValidity = dict.validity;
+      if (
+        !this.#integer &&
+        (data.layout === "f64" ||
+          data.layout === "f32" ||
+          data.layout === "i32" ||
+          data.layout === "bool")
+      ) {
+        const values = data.values;
+        const bound = this.#value;
+        const nanBound = bound !== bound;
+        if (validity === null && dictValidity === null) {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            const value = values[codes[row] ?? 0] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const code = codes[row] ?? 0;
+            if (
+              dictValidity !== null &&
+              (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+            ) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[code] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        }
+        return n;
+      }
+      if (
+        this.#integer &&
+        this.#safeInt &&
+        data.layout === "int64" &&
+        data.values.repr === "safe"
+      ) {
+        const values = data.values.values;
+        const bound = this.#value;
+        if (validity === null && dictValidity === null) {
+          if (desc) {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[codes[row] ?? 0] ?? 0) >= bound) out[n++] = row;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[codes[row] ?? 0] ?? 0) <= bound) out[n++] = row;
+            }
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const code = codes[row] ?? 0;
+            if (
+              dictValidity !== null &&
+              (((dictValidity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0
+            ) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[code] ?? 0;
+            if (desc ? value >= bound : value <= bound) out[n++] = row;
+          }
+        }
+        return n;
+      }
+    }
     const plain = vector.form === "flat" ? vector : null;
     if (plain !== null && !this.#null) {
       const data = plain.data;
@@ -1469,19 +1960,34 @@ export class FirstKeyThreshold {
 /** Tuple stride: the prefix words then the row id. */
 export const TUPLE_WORDS = PREFIX_WORDS + 1;
 /** Compact 4-word tuple stride for columnar text sort: 3 prefix words (12 bytes) + row id. */
-export const TEXT_PREFIX_WORDS = 3;
-export const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
+const TEXT_PREFIX_WORDS = 3;
+const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
 
 /**
  * An MSD/LSD sort's histogram and bucket starts (65,537 words each), owned and charged by the
- * operator (R23.1: a sort job pauses between slices).
+ * operator (a sort job pauses between slices). Arrays are allocated lazily on first use — and
+ * 8-bit MSD passes (all sorts below 65,536 rows) use 257-word scratch instead of 65,537 words.
  */
 export class RadixScratch {
   static readonly BYTES = 2 * 65_537 * 4 + 4 * PREFIX_WORDS;
-  readonly counts = new Int32Array(65_537);
-  readonly starts = new Int32Array(65_537);
+  #counts: Int32Array | null = null;
+  #starts: Int32Array | null = null;
+  #smallCounts: Int32Array | null = null;
+  #smallStarts: Int32Array | null = null;
   /** Per prefix word, the bits in which some tuple of a range differs from its first. */
   readonly diffs = new Uint32Array(PREFIX_WORDS);
+  get counts(): Int32Array {
+    return (this.#counts ??= new Int32Array(65_537));
+  }
+  get starts(): Int32Array {
+    return (this.#starts ??= new Int32Array(65_537));
+  }
+  countsFor(buckets: number): Int32Array {
+    return buckets <= 256 ? (this.#smallCounts ??= new Int32Array(257)) : this.counts;
+  }
+  startsFor(buckets: number): Int32Array {
+    return buckets <= 256 ? (this.#smallStarts ??= new Int32Array(257)) : this.starts;
+  }
 }
 
 /** Synchronous bounded MSD kernels: called from the sliced generator so V8 compiles tight loops. */
@@ -1688,13 +2194,12 @@ export function* msdSort(
     if (hi <= wantLo || lo >= wantHi) return;
     if (hi - lo <= LEAF_ROWS) {
       msdLeaf6(tuples, lo, hi);
-    } else {
+    } else if (refine !== null) {
       // Every prefix byte was already consumed (all prefixes in [lo, hi) are equal).
-      if (refine !== null) {
-        yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
-        return;
-      }
-      msdLeaf6(tuples, lo, hi);
+      yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
+      return;
+    } else {
+      return;
     }
     if (refine !== null)
       yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
@@ -1724,8 +2229,8 @@ export function* msdSort(
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
-    const counts = radix.counts;
-    const starts = radix.starts;
+    const counts = radix.countsFor(buckets);
+    const starts = radix.startsFor(buckets);
     counts.fill(0, 0, buckets + 1);
     for (let at = lo; at < hi; at += step) {
       msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
@@ -1746,6 +2251,7 @@ export function* msdSort(
       if (slice.due()) yield;
     }
     tuples.set(scratch.subarray(lo * S, hi * S), lo * S);
+    let leafRows = 0;
     for (let d = 0; d < buckets; d++) {
       const start = lo + (starts[d] ?? 0);
       const end = lo + (starts[d + 1] ?? 0);
@@ -1766,7 +2272,11 @@ export function* msdSort(
             wantLo,
             wantHi,
           );
-        if ((d & 63) === 63 && slice.due()) yield;
+        leafRows += end - start;
+        if (leafRows >= SLICE_ROWS) {
+          leafRows = 0;
+          if (slice.due()) yield;
+        }
       }
     }
     if (slice.due()) yield;
@@ -1835,8 +2345,8 @@ export function* msdSort4(
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
-    const counts = radix.counts;
-    const starts = radix.starts;
+    const counts = radix.countsFor(buckets);
+    const starts = radix.startsFor(buckets);
     counts.fill(0, 0, buckets + 1);
     for (let at = lo; at < hi; at += step) {
       msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
@@ -1857,6 +2367,7 @@ export function* msdSort4(
       if (slice.due()) yield;
     }
     tuples.set(scratch.subarray(lo * S, hi * S), lo * S);
+    let leafRows = 0;
     for (let d = 0; d < buckets; d++) {
       const start = lo + (starts[d] ?? 0);
       const end = lo + (starts[d + 1] ?? 0);
@@ -1877,7 +2388,11 @@ export function* msdSort4(
             wantLo,
             wantHi,
           );
-        if ((d & 63) === 63 && slice.due()) yield;
+        leafRows += end - start;
+        if (leafRows >= SLICE_ROWS) {
+          leafRows = 0;
+          if (slice.due()) yield;
+        }
       }
     }
     if (slice.due()) yield;
@@ -1950,7 +2465,10 @@ function* refineRuns(
           eq = false;
           break;
         }
-      if (eq) continue;
+      if (eq) {
+        if (((i - lo) & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+        continue;
+      }
     }
     const length = i - start;
     if (length > 1 && i > wantLo && start < wantHi) {
@@ -1971,14 +2489,24 @@ function* refineRuns(
         const base = scratch.byteOffset + start * stride * 4;
         const ids = new Int32Array(scratch.buffer, base, length);
         const temp = new Int32Array(scratch.buffer, base + length * 4, length);
-        for (let k = 0; k < length; k++) ids[k] = tuples[(start + k) * stride + prefixWords] ?? 0;
+        for (let k = 0; k < length; k++) {
+          ids[k] = tuples[(start + k) * stride + prefixWords] ?? 0;
+          if ((k & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
         yield* mergeSortJob(ids, temp, refine, slice);
-        for (let k = 0; k < length; k++) tuples[(start + k) * stride + prefixWords] = ids[k] ?? 0;
+        for (let k = 0; k < length; k++) {
+          tuples[(start + k) * stride + prefixWords] = ids[k] ?? 0;
+          if ((k & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        }
       }
     }
     start = i;
   }
 }
+
+/** The equality of a type whose equal values can have different bytes, else null. */
+const severalForms = (type: PhysicalType): StructuralOrder | null =>
+  type.kind === "json" || type.kind === "array" ? structuralOrder(type) : null;
 
 /**
  * Marks `changed[r] = 1` for each row r in 1 … count − 1 of `columns` whose `keys` differ from
@@ -2038,6 +2566,7 @@ export function markChanges(
     }
     if (data !== null && data.layout === "varlen") {
       const { bytes, offsets } = data;
+      const several = severalForms(type);
       for (let r = 1; r < count; r++) {
         if (changed[r] === 1) continue;
         if (differs(r)) {
@@ -2048,6 +2577,11 @@ export function markChanges(
         const s = offsets[r] ?? 0;
         const e = offsets[r + 1] ?? 0;
         const ps = offsets[r - 1] ?? 0;
+        if (several !== null) {
+          if (!several.same({ bytes, start: ps, end: s }, { bytes, start: s, end: e }))
+            changed[r] = 1;
+          continue;
+        }
         if (e - s !== s - ps) {
           changed[r] = 1;
           continue;
@@ -2068,8 +2602,9 @@ export function markChanges(
 /**
  * Whether row `i` of `left` and row `j` of `right` have equal values under every key (NULL
  * equals NULL): window partitions and peers. Numbers compare as numbers (−0 = 0, NaN = NaN);
- * text, bytes, JSONB and arrays by their bytes (deterministic collations: equal values are
- * equal bytes; stored JSONB is normalized); other types by `compareValues`.
+ * text and bytes by their bytes (deterministic collations: equal values are equal bytes); JSONB
+ * and arrays by `jsonb_eq` and `array_eq`, whose equal values can differ in bytes (`1.0` = `1`);
+ * other types by `compareValues`.
  */
 export function keysEqual(
   types: readonly PhysicalType[],
@@ -2111,7 +2646,10 @@ export function keysEqual(
       }
       case "varlen": {
         const yd = y as typeof x;
-        if (
+        const several = severalForms(type);
+        if (several !== null) {
+          if (!several.same(slotSpan(fa, sa), slotSpan(fb, sb))) return false;
+        } else if (
           compareRanges(
             x.bytes,
             x.offsets[sa] ?? 0,

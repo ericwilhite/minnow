@@ -42,7 +42,7 @@ export function splitStatements(text: string): string[] {
   return out.map((statement) => statement.trim()).filter((statement) => statement !== "");
 }
 
-/** Inside next/'s `CREATE TRIGGER ... BEGIN ... END` body, whose statements end in semicolons. */
+/** Inside Minnow's `CREATE TRIGGER ... BEGIN ... END` body, whose statements end in semicolons. */
 function openTriggerBody(statement: string): boolean {
   return (
     /^\s*CREATE\s+TRIGGER\b[\s\S]*\bBEGIN\b/iu.test(statement) && !/\bEND\s*$/iu.test(statement)
@@ -104,7 +104,7 @@ function consoleQueries(): CorpusSource {
 }
 
 /**
- * PostgreSQL's own forms of statements next/ reads differently or not at all, as its documentation
+ * PostgreSQL's own forms of statements Minnow reads differently or not at all, as its documentation
  * writes them: without them no mutation reaches the trigger, view and query forms only PostgreSQL
  * has. Which of their mutations PostgreSQL's grammar reads is still decided by PostgreSQL.
  */
@@ -132,12 +132,12 @@ const POSTGRES_FORMS = [
 ];
 
 /**
- * Fixed forms from the reviews of #59 (Neon, 2026-11-23): valid PostgreSQL that #59's token rules
- * claimed PostgreSQL rejects, statements PostgreSQL takes no snapshot for (each first word of
- * `PlannedStmtRequiresSnapshot`'s refusals but transaction control, which the probe cannot run),
- * text before the first word PostgreSQL's scanner skips, and several statements in one text.
+ * Fixed PostgreSQL scanner, utility, and multi-statement forms: valid PostgreSQL syntax edge
+ * cases, statements PostgreSQL takes no snapshot for (each first word of
+ * `PlannedStmtRequiresSnapshot`'s refusals except transaction control, which the probe cannot
+ * run), text before the first word PostgreSQL's scanner skips, and several statements in one text.
  */
-const REVIEW_FORMS = [
+const EDGE_CASE_FORMS = [
   "SELECT (ARRAY[1, 2, 3])[1:2]",
   "SELECT v[1:2] FROM t",
   "SELECT substr(string := 'abc', start := 2)",
@@ -184,8 +184,8 @@ const REVIEW_FORMS = [
   "SELECT 1; SELEC 2",
   "SET search_path = public; SELECT 1",
   "INSERT INTO t VALUES (2, 2, 'b'); SELECT 1",
-  // Neon's re-check of #59 (f361faf1): statements analysed at Parse, utility statements, the
-  // PREPARE forms (TRANSACTION is an unreserved keyword), and a keyword folded beyond ASCII.
+  // Statements analysed at Parse, utility statements, PREPARE forms (TRANSACTION is an
+  // unreserved keyword), and a keyword folded beyond ASCII.
   "EXPLAIN SELECT 1",
   "EXPLAIN (COSTS OFF) SELECT v FROM t",
   "DECLARE c CURSOR FOR SELECT 1",
@@ -218,7 +218,7 @@ export function repositorySources(): CorpusSource[] {
     documentation(),
     consoleQueries(),
     { name: "PostgreSQL forms", statements: POSTGRES_FORMS },
-    { name: "review forms", statements: REVIEW_FORMS },
+    { name: "edge-case forms", statements: EDGE_CASE_FORMS },
   ];
 }
 

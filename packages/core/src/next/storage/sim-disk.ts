@@ -13,6 +13,8 @@
  *   last flush plus a seeded choice for each later operation, in order: a write is kept, lost or
  *   torn (512-byte sectors mixed old/new, one sector cut mid-way); a truncate is applied or not.
  *   Handles die and locks are released.
+ * - **Kill (`kill`, `killAtStep`)**: the process ends, the machine goes on. Files keep every write
+ *   made, and what was not flushed still is not: a later `powerLoss` may take it.
  * - **Flush modes.** `honest`: a completed flush is durable. `lying`: a completed flush only
  *   queues its writes; at a crash each file keeps an in-order prefix of the queued writes and
  *   loses the rest, plus everything after (a write-back cache lost at power-off).
@@ -43,9 +45,9 @@ export class SimulatedCrash extends Error {
 }
 
 /**
- * The platform's error for `name`, as the browser's storage throws it: a DOMException (#86 r4
- * review: a plain Error named alike was classified differently from the production error, which
- * `typedFailure` keeps). A plain named Error only where the runtime has no DOMException.
+ * The platform's error for `name`, as the browser's storage throws it: a DOMException (a plain
+ * Error named alike is classified differently from the production error, which `typedFailure`
+ * keeps). A plain named Error only where the runtime has no DOMException.
  */
 function namedError(name: string, message: string): Error {
   if (typeof DOMException !== "undefined") return new DOMException(message, name);
@@ -100,6 +102,8 @@ function apply(image: Uint8Array, operation: Operation): Uint8Array {
 export interface SimDiskOptions {
   readonly seed?: number;
   readonly crashAtStep?: number;
+  /** The process is killed at this physical step (`crashAtStep` without the power loss). */
+  readonly killAtStep?: number;
   /** Called at the planned crash, before the crashing call throws (a test snapshots its state). */
   readonly onCrash?: () => void;
   readonly flush?: "honest" | "lying";
@@ -112,8 +116,10 @@ export class SimDisk {
   /** IndexedDB-style durable epoch record (the epoch fence). */
   epoch = 0;
   steps = 0;
-  /** Power losses so far: a simulated IndexedDB reloads its state from disk after each. */
+  /** Power losses and kills so far: a simulated IndexedDB reloads its state from disk after each. */
   crashes = 0;
+  /** The running write only frees space: a quota lets it pass (quota-disk.test-support.ts). */
+  frees = false;
   readonly #options: SimDiskOptions;
   readonly #random: () => number;
   #armed = true;
@@ -187,6 +193,22 @@ export class SimDisk {
       this.powerLoss();
       throw new SimulatedCrash();
     }
+    if (this.#armed && step === this.#options.killAtStep) {
+      this.kill();
+      throw new SimulatedCrash();
+    }
+  }
+
+  /** The process ends: handles die, and nothing it wrote is lost, nor stored more than before. */
+  kill(): void {
+    this.#armed = false;
+    this.crashes += 1;
+    for (const state of this.files.values()) this.#drop(state);
+  }
+
+  #drop(state: FileState): void {
+    for (const handle of state.handles) handle.dead = true;
+    state.handles.clear();
   }
 
   flushFile(state: FileState): void {
@@ -231,8 +253,7 @@ export class SimDisk {
       state.current = image;
       state.pending = [];
       state.queued = [];
-      for (const handle of state.handles) handle.dead = true;
-      state.handles.clear();
+      this.#drop(state);
     }
   }
 
@@ -326,15 +347,14 @@ export class SimLocks implements LockManagerLike {
   }
 
   request(name: string, options: { steal?: boolean; signal?: AbortSignal }): Promise<HeldLock> {
-    // As Web Locks: an already aborted request is refused, never granted nor queued (#84 round 4
-    // review: a free lock was granted, a busy one queued behind a listener that never ran).
+    // As Web Locks: an already aborted request is refused, never granted nor queued.
     if (options.signal?.aborted === true)
       return Promise.reject(namedError("AbortError", "Lock request aborted"));
     const state = this.#state(name);
     const make = (): HeldLock => {
       // The holder's loss signal goes to the lock's holder, code outside the engine: a plain
-      // controller, which the engine follows through its owned signal (#84 round 5 review, P2:
-      // an owned one let a provider wrapper's listener stop the engine's).
+      // controller, which the engine follows through its owned signal (with an
+      // owned one, a provider wrapper's listener could stop the engine's).
       const holder = { controller: new AbortController() };
       state.holder = holder;
       return {
@@ -386,7 +406,7 @@ export class SimLease implements OwnerLease {
   readonly scratch: SyncFile;
   readonly #lock: HeldLock;
   /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
-   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * engine follows through its owned signal (an owned one let a
    * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
   /** Removes the lock's loss listener on a voluntary release (`followAbort`). */

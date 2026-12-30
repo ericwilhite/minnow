@@ -1,5 +1,5 @@
 /** BENCH fixture only: real ProtocolClient (page) -> OwnerServer -> composeEngine -> SQL lowerer
- * -> production executor/result path. Catalog and immutable snapshot descriptors replace B3 root
+ * -> production executor/result path. Catalog and immutable snapshot descriptors replace catalog root
  * discovery; OPFS pages are real. No stand-in frame handle or credit loop. Setup is not timed.
  */
 import type { WritePath } from "../../../packages/core/src/next/access/write-path.js";
@@ -28,7 +28,7 @@ import { outputCapacity } from "../../../packages/core/src/next/exec/return-pool
 import { traceReturnPool } from "./return-pool-trace.js";
 import { benchSnapshotOf } from "./scan-fixture.js";
 
-/** R3: last frames may be inline in done, including an empty terminal message. */
+/** Last frames may be inline in done, including an empty terminal message. */
 export function carriedFrames(message: OwnerMessage): readonly FramePayload[] {
   return message.t === "rows" || message.t === "done" ? message.frames : [];
 }
@@ -104,6 +104,12 @@ export function prepareOwnerExport(
     appliedLsn: 0,
     durableLsn: 0,
     catalog: catalog.view,
+    catalogFor: () => catalog.view,
+    // Nothing changes a key of a read-only fixture.
+    followsKeys: false,
+    hasKeyForwards: false,
+    keyForwards: () => null,
+    keyChanges: { last: () => 0, after: unsupported },
     ledger: new RequestLedger(),
     sequences: { next: unsupported, set: unsupported },
     failure: null,

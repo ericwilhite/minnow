@@ -1,12 +1,10 @@
 /**
- * Replay's slot reuse against a fresh encode (#124 r3 gate P3-1, its property as the gate wrote
- * it; only the harness differs: reach declared in testing/reach.ts, the patched prototype restored
- * in `finally`).
+ * Replay's slot reuse against a fresh encode.
  *
  * Law: replay's put (`putKeys`) must leave each key delta exactly as encoding, hashing and finding
  * every row's key would (`KeyDelta.add`): reusing a slot pricing found is an optimization, not a
  * change of what the delta holds. And the early stop must leave the step's charge exactly what
- * looking every distinct key up gives (the PR's claim, from `appendBytes`' monotonicity).
+ * looking every distinct key up gives (from `appendBytes`' monotonicity).
  *
  * Generated: one to three indexes over a text, an INT and a NUMERIC column (scalar and composite,
  * two indexes over the same columns), deltas prefilled to a full key array from the same pools the

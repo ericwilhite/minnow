@@ -1,9 +1,9 @@
-/** Initial schema creation retains/fixes backfill values as shipped, including generators. */
+/** Initial schema creation retains/fixes backfill values once, including generators
+ * (authority: docs/schema/index.mdx and engine/schema.ts backfill contract).
+ */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { column, table, schema } from "../../engine/schema.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_MIGRATE_BACKFILL_REACH, createReach } from "../../testing/reach.js";
 import { migrateCatalog } from "../owner/catalog-migration.js";
@@ -53,19 +53,23 @@ for (const seed of seedsFor("next-catalog-migrate-backfill", [0xb7ea, 0xb7eb]))
         fc.boolean(),
         async (kind, n, generated, checkpoint) => {
           reach.beginHistory();
-          const core = await new StorageCore().open(),
-            old = new MinnowDatabase(new MemoryBlockStore());
-          let nativeCalls = 0,
-            shippedCalls = 0;
-          const native = definition(kind, n, generated, () => nativeCalls++),
-            shipped = definition(kind, n, generated, () => shippedCalls++);
+          const core = await new StorageCore().open();
+          let nativeCalls = 0;
+          const native = definition(kind, n, generated, () => nativeCalls++);
+          const expected =
+            kind === "boolean"
+              ? n % 2 === 0
+              : kind === "integer"
+                ? n
+                : kind === "float"
+                  ? n + 0.25
+                  : kind === "text" || kind === "enum"
+                    ? `汉'${String(n)}`
+                    : new Date(Date.UTC(2000, 1, 29, 12, 34, 56, 123) + n);
           const migrate = () =>
             migrateCatalog(core.harness.path, core.lowerer, core.harness.governor, native);
           try {
-            await old.migrate(shipped);
             await migrate();
-            const expected = (await old.introspect()).tables[0]?.columns[1]?.backfill;
-            expect(expected).toBeDefined();
             const check = () => {
               const actual = inspectCatalog(core.harness.path.catalog).tables[0]?.columns[1]
                 ?.backfill;
@@ -74,15 +78,12 @@ for (const seed of seedsFor("next-catalog-migrate-backfill", [0xb7ea, 0xb7eb]))
             };
             check();
             expect(nativeCalls).toBe(generated ? 1 : 0);
-            expect(shippedCalls).toBe(generated ? 1 : 0);
-            expect((await old.migrate(shipped)).steps).toEqual([]);
             expect((await migrate()).steps).toEqual([]);
             if (checkpoint) await core.harness.path.recycleLog();
             await core.reopen();
             check();
             expect((await migrate()).steps).toEqual([]);
             expect(nativeCalls).toBe(generated ? 1 : 0);
-            expect(shippedCalls).toBe(generated ? 1 : 0);
             expect(core.harness.path.catalog.tableByName("initial")?.managed).toBe(true);
             reach.reach(kind);
             if (kind === "integer" && Object.is(n, -0)) reach.reach("integer signed zero");
@@ -107,7 +108,6 @@ for (const seed of seedsFor("next-catalog-migrate-backfill", [0xb7ea, 0xb7eb]))
             reach.reach("failure atomic");
           } finally {
             await core.close();
-            await old.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
           reach.reach("zero resources");

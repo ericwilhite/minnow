@@ -56,19 +56,19 @@
  * writer puts up to 7 zero bytes before it), so pages read together into one buffer are viewed
  * in place.
  */
-import { DURABLE_CODECS, DURABLE_FORMATS, PAGE_CODEC } from "../durable-format.js";
+import { MinnowError } from "../../minnow-error.js";
+import { DURABLE_CODECS, PAGE_CODEC } from "../durable-format.js";
 import type { PhysicalType } from "../types.js";
 
-export const PAGE_FORMAT_VERSION = DURABLE_FORMATS.page.version;
 export const PAGE_HEADER_BYTES = 16;
 /** Rows per delta block: a delta page restarts its prefix sum every this many rows. */
 export const DELTA_BLOCK = PAGE_CODEC.deltaRows;
 /** The largest exponent of a `scaledFloat` page (10^15 is exact; integers stay safe). */
 export const SCALED_FLOAT_MAX_EXPONENT = PAGE_CODEC.scaledFloatMaxExponent;
 /**
- * The one validity rule of a `scaledFloat` page's integers, shared by writer and reader (review
- * B2-p2i #1): the base and base + the largest stored delta are safe integers, so every row's
- * integer is. The writer declines any page this refuses; the reader refuses any page it refuses.
+ * The one validity rule of a `scaledFloat` page's integers, shared by writer and reader: the base
+ * and base + the largest stored delta are safe integers, so every row's integer is. The writer
+ * declines any page this refuses; the reader refuses any page it refuses.
  */
 export function scaledFloatSafe(base: number, maxDelta: number): boolean {
   return Number.isSafeInteger(base) && Number.isSafeInteger(base + maxDelta);
@@ -86,7 +86,7 @@ export const PageFlag = DURABLE_CODECS.pageFlag;
 export const MIXED_SCALE = PAGE_CODEC.mixedScale;
 
 /** Stored bytes that cannot be what the writer wrote: checksum, structure or range failures. */
-export class PageCorruptionError extends Error {
+export class PageCorruptionError extends MinnowError {
   readonly code = "MINNOW_PAGE_CORRUPT";
   constructor(message: string) {
     super(message);
@@ -97,10 +97,12 @@ export class PageCorruptionError extends Error {
 /**
  * A value layout the page format does not store (yet): decimal coefficients past 128 bits
  * (`bigint[]`), and locators (query-local by design). Raised by the writer, never by a
- * reader of stored pages.
+ * reader of stored pages: a value this build cannot write, not a newer stored format, so it is
+ * SQLSTATE 0A000 (feature_not_supported) and `classifyError` reports it as `sql`.
  */
-export class UnsupportedPageLayoutError extends Error {
+export class UnsupportedPageLayoutError extends MinnowError {
   readonly code = "MINNOW_PAGE_UNSUPPORTED_LAYOUT";
+  override readonly sqlState = "0A000";
   constructor(message: string) {
     super(message);
     this.name = "UnsupportedPageLayoutError";

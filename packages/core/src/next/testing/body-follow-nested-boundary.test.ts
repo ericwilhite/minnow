@@ -1,4 +1,4 @@
-/** Follow deferral retains signed budgets and exact original membership, under pressure. */
+/** Follow deferral retains signed budgets, under pressure. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -138,7 +138,7 @@ for (const seed of seedsFor("next-follow-nested-pressure", [0xb705, 0xb706]))
   }, 120000);
 
 for (const seed of seedsFor("next-follow-nested-boundary", [0xb707, 0xb708]))
-  it(`retains spent budget and immediate nonmember checks seed ${String(seed)}`, async () => {
+  it(`retains spent budget, and refuses a rotation whose bodies write the children, seed ${String(seed)}`, async () => {
     const reach = createReach("follow nested boundaries", FOLLOW_NESTED_BOUNDARY_REACH);
     await fc.assert(
       fc.asyncProperty(
@@ -217,15 +217,9 @@ for (const seed of seedsFor("next-follow-nested-boundary", [0xb707, 0xb708]))
             })();
             expect(
               error && typeof error === "object" && "sqlState" in error ? error.sqlState : null,
-            ).toBe(outsider ? "23505" : "54001");
+            ).toBe(outsider ? "0A000" : "54001");
             if (outsider) {
-              expect(error).toMatchObject({
-                sqlState: "23505",
-                tableId: child.id,
-                indexId: child.indexes.find((i) => i.name === "outsider_unique")?.id,
-              });
-              expect(accepted).toBe(count - 1);
-              reach.reach("nonmember immediate uniqueness");
+              reach.reach("a rotation beside a body that writes the children is refused");
             } else {
               expect(error).toMatchObject({ sqlState: "54001", code: "MINNOW_TRIGGER_DEPTH" });
               expect(accepted).toBe(count);

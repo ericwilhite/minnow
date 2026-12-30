@@ -1,7 +1,6 @@
 /**
- * Cross-track: frames built by the executor's own result channel (exec/result.ts) cross a real
- * MessagePort by transfer and are decoded on the client through `StreamDictionaries` (ruling
- * R16.5).
+ * Frames built by the executor's own result channel (exec/result.ts) cross a real
+ * MessagePort by transfer and are decoded on the client through `StreamDictionaries`.
  */
 import { describe, expect, it } from "vitest";
 import { FrameBufferError, ResultChannel, frameTransferList } from "../exec/result.js";
@@ -112,7 +111,7 @@ describe("executor frames through the port", () => {
     port2.close();
     // Zero added copies: the owner's buffers moved.
     for (const buffer of transfer) expect(buffer.byteLength).toBe(0);
-    // Still charged until the client's release reaches the owner (R3).
+    // Still charged until the client's release reaches the owner.
     expect(channel.outstandingBytes).toBeGreaterThan(0);
 
     // Client: apply each frame's deltas in order, then read it.

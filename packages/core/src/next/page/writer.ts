@@ -1,4 +1,3 @@
-import { pauseIfDue, type TaskWork } from "../task.js";
 /**
  * The streaming column-group writer: rows in (as vectors), one group's column chunks out, written
  * into the store's data space as they fill.
@@ -13,14 +12,14 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  *   takes no more entries: later pages are plain too. The dictionary page is written at the end.
  *   Dictionary growth first takes free governor credit (never waiting), so the grant only turns
  *   a column plain under real memory pressure; readers handle such a mixed chunk per batch.
- * - `gzip` is for maintenance compaction only (ruling R15.5), never a memtable flush: varlen and
+ * - `gzip` is for maintenance compaction only, never a memtable flush: varlen and
  *   uuid pages ≥ 16 KiB are offered to gzip and kept at ≥ 2× (gzip.ts); after two misses in a row
  *   a column stops trying for the rest of the group. Readers keep gzip pages inflated in the
  *   inflated-page cache (inflated-cache.ts), so a page inflates once per cache residency.
  * - A chunk is `[pages][dictionary page][directory]`, back to back in one extent. Its directory
  *   `BlobRef` and its distinct sketch `BlobRef` (a range of the directory blob) live in it too.
  *
- * ## Placement (storage/extents.ts; rulings R15.1, R15.2)
+ * ## Placement (storage/extents.ts)
  * - The caller hands in one `ExtentWriter` (it publishes or aborts it). A chunk stays in memory
  *   until it passes `inlineBytes` (default 8 KiB). Chunks still that small at `finish` are packed
  *   into one shared extent (their `ColumnChunk.data` is that extent; page offsets are relative to
@@ -47,11 +46,12 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  * - Input vectors may be flat, constant or dictionary. Their type must equal the column's.
  * - Decimals (DECISIONS.md C2): a declared NUMERIC(p, s) is a fixed-scale chunk (a value at
  *   another scale is a `RangeError`); an unconstrained NUMERIC is a mixed-scale chunk that keeps
- *   every value's own scale. int64 and int128 coefficients are stored; coefficients past 128 bits
- *   (`bigint[]`) raise `UnsupportedPageLayoutError` (no stored form yet).
+ *   every value's own scale. Coefficients of at most 128 bits are stored in every form; larger ones
+ *   (only a `bigint[]` can hold one) raise `UnsupportedPageLayoutError` (no stored form yet).
  */
+import { pauseIfDue, type TaskWork } from "../task.js";
 import type { ChunkData, ColumnChunk, PageEntry, StatValue } from "../format/manifest.js";
-import { PageEncoding } from "../format/manifest.js";
+import { MAX_GROUP_ROWS, PageEncoding } from "../format/manifest.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
   MAX_BLOB_BYTES,
@@ -59,6 +59,7 @@ import {
   type ExtentRef,
   type ExtentWriter,
   type PendingBlob,
+  type WrittenExtent,
 } from "../storage/extents.js";
 import { samePhysicalType, type ColumnStatistics, type PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -97,7 +98,7 @@ import {
   MAX_VALUE_BYTES,
   VALUE_PART_BYTES,
 } from "./large-value.js";
-import { int128At, setInt128 } from "../vector/int128.js";
+import { INT128_MAX, INT128_MIN, int128At, setInt128 } from "../vector/int128.js";
 import { encodeSortKey } from "../keys/key-encoding.js";
 import { AggregateFold } from "./aggregate-fold.js";
 import { tryEncodeGroupAggregate } from "../format/group-aggregate.js";
@@ -134,7 +135,7 @@ export interface GroupWriterOptions extends TaskWork {
   readonly rawPageBytes?: number;
   readonly inlineBytes?: number;
   /**
-   * Maintenance compaction only (ruling R15.5): offer large varlen and uuid pages to gzip. A
+   * Maintenance compaction only: offer large varlen and uuid pages to gzip. A
    * memtable flush never sets it. Default false.
    */
   readonly gzip?: boolean;
@@ -157,7 +158,7 @@ export interface WrittenGroup {
   readonly extents: readonly ExtentRef[];
 }
 
-export const MAX_GROUP_ROWS = 65_536;
+export { MAX_GROUP_ROWS };
 /** Default `GroupWriterOptions.maxChunkBytes`: far below the 4 GiB directory offsets address. */
 export const MAX_CHUNK_BYTES = 1024 * 1024 * 1024;
 /**
@@ -833,7 +834,7 @@ class FloatWriter extends ColumnWriter {
     else {
       // A constant or dictionary vector expanded as raw words, never through a JS number: an
       // engine may store any NaN for a Number (ECMAScript NumericToRawBytes), so a NaN's
-      // payload survives only as bits (review B2-p2i-2 #2).
+      // payload survives only as bits.
       const words = this.values.BYTES_PER_ELEMENT / 4;
       const source = new Uint32Array(
         data.values.buffer,
@@ -937,8 +938,6 @@ class DecimalWriter extends ColumnWriter {
     const data = flat.data;
     if (data.layout !== "decimal") throw new TypeError("Expected decimal data");
     const coefficients = data.coefficients;
-    if (coefficients.repr === "wide")
-      throw new UnsupportedPageLayoutError("NUMERIC coefficients past 128 bits are not stored yet");
     const words =
       coefficients.repr === "int64"
         ? new Int32Array(
@@ -972,6 +971,17 @@ class DecimalWriter extends ColumnWriter {
         this.limbs[slot + 1] = coefficients.limbs[row * 4 + 1] ?? 0;
         this.limbs[slot + 2] = coefficients.limbs[row * 4 + 2] ?? 0;
         this.limbs[slot + 3] = coefficients.limbs[row * 4 + 3] ?? 0;
+        continue;
+      }
+      if (coefficients.repr === "wide") {
+        // The form is not the size: a column's stored default past int64 (`ColumnDef.missing`,
+        // lower/literals.ts) is wide, and a compaction writes it into the rows that lack it.
+        const value = coefficients.values[row] ?? 0n;
+        if (value < INT128_MIN || value > INT128_MAX)
+          throw new UnsupportedPageLayoutError(
+            "NUMERIC coefficients past 128 bits are not stored yet",
+          );
+        setInt128(this.limbs, at + k, value);
         continue;
       }
       let low: number;
@@ -1020,9 +1030,9 @@ class DecimalWriter extends ColumnWriter {
   }
 
   /**
-   * Normalized bounds of a mixed-scale page (ruling R15.10): the sort keys (keys/key-encoding.ts:
+   * Normalized bounds of a mixed-scale page: the sort keys (keys/key-encoding.ts:
    * value order, scale ignored, specials in PostgreSQL's order) of its least and greatest values,
-   * chosen by comparing those exact key bytes, never an approximation (B2-2 #1).
+   * chosen by comparing those exact key bytes, never an approximation.
    */
   #mixedBounds(scales: Uint16Array): [Uint8Array, Uint8Array] {
     const validity = this.pageValidity;
@@ -1231,7 +1241,7 @@ class BytesWriter extends ColumnWriter {
       // No nulls: one bulk copy and a rebase of the offsets.
       const first = data.offsets[from] ?? 0;
       const last = data.offsets[from + count] ?? 0;
-      if (cursor + last - first > this.bytes.length) this.#growBytes(cursor + last - first);
+      if (cursor + last - first > this.bytes.length) this.#growBytes(cursor + last - first, cursor);
       this.bytes.set(data.bytes.subarray(first, last), cursor);
       const shift = cursor - first;
       for (let k = 1; k <= count; k++) this.offsets[at + k] = (data.offsets[from + k] ?? 0) + shift;
@@ -1246,7 +1256,7 @@ class BytesWriter extends ColumnWriter {
         const start = data.offsets[row] ?? 0;
         const end = data.offsets[row + 1] ?? 0;
         const length = end - start;
-        if (cursor + length > this.bytes.length) this.#growBytes(cursor + length);
+        if (cursor + length > this.bytes.length) this.#growBytes(cursor + length, cursor);
         if (length > 32) this.bytes.set(data.bytes.subarray(start, end), cursor);
         else for (let b = 0; b < length; b++) this.bytes[cursor + b] = data.bytes[start + b] ?? 0;
         cursor += length;
@@ -1308,7 +1318,8 @@ class BytesWriter extends ColumnWriter {
     const slot = this.rows;
     this.setValidity(vector, index, 1);
     const cursor = this.offsets[slot] ?? 0;
-    if (cursor + pointer.length > this.bytes.length) this.#growBytes(cursor + pointer.length);
+    if (cursor + pointer.length > this.bytes.length)
+      this.#growBytes(cursor + pointer.length, cursor);
     this.bytes.set(pointer, cursor);
     this.offsets[slot + 1] = cursor + pointer.length;
     this.#large[slot >>> 5] = (this.#large[slot >>> 5] ?? 0) | (1 << (slot & 31));
@@ -1318,12 +1329,12 @@ class BytesWriter extends ColumnWriter {
     this.bytesWritten += length;
   }
 
-  #growBytes(needed: number): void {
+  #growBytes(needed: number, used = this.offsets[this.rows] ?? 0): void {
     let size = this.bytes.length * 2;
     while (size < needed) size *= 2;
     this.writer.memory.grow(size);
     const grown = new Uint8Array(size);
-    grown.set(this.bytes.subarray(0, this.offsets[this.rows] ?? 0));
+    grown.set(this.bytes.subarray(0, used));
     this.writer.memory.free(this.bytes.length);
     this.bytes = grown;
   }
@@ -1742,11 +1753,6 @@ export class GroupWriter {
   get retainedBytes(): number {
     return this.memory.bytes;
   }
-
-  /** Bytes held now apart from dictionaries; and the most it held at once. */
-  get workingBytes(): number {
-    return this.memory.working;
-  }
   get peakWorkingBytes(): number {
     return this.memory.peakWorking;
   }
@@ -1827,6 +1833,14 @@ export class GroupWriter {
       this.work.signal?.throwIfAborted();
       const chunks: Array<ColumnChunk | null> = [];
       const inline: ColumnWriter[] = [];
+      const streamed: Array<{
+        readonly index: number;
+        readonly column: ColumnWriter;
+        readonly builder: ExtentBuilder;
+        readonly directory: PendingBlob;
+        readonly sketchLength: number;
+        readonly sketchChecksum: number;
+      }> = [];
       for (const column of this.#columns) {
         const pause = pauseIfDue(this.work);
         if (pause !== undefined) await pause;
@@ -1838,7 +1852,50 @@ export class GroupWriter {
           chunks.push(null);
           continue;
         }
-        chunks.push(await this.#finishStreamed(column));
+        const sink = column.sink;
+        const { directory, sketchLength, sketchChecksum } = await this.#tail(
+          column,
+          (parts) => sink.appendParts(parts, true),
+          0,
+        );
+        const builder = sink.builder;
+        if (builder === null) throw new Error("A streamed chunk has no builder");
+        streamed.push({
+          index: chunks.length,
+          column,
+          builder,
+          directory,
+          sketchLength,
+          sketchChecksum,
+        });
+        chunks.push(null);
+      }
+      if (streamed.length > 0) {
+        const builders = streamed.map((item) => item.builder);
+        // Let go of builders first: a failed seal is the extent writer's to clean up, and
+        // abort's second seal would replace the failure's reason with "The builder is sealed".
+        for (const item of streamed) item.column.sink.builder = null;
+        let sealedList: Array<WrittenExtent | null>;
+        if (builders.length > 1 && this.extents.sealMany !== undefined) {
+          sealedList = await this.extents.sealMany(builders);
+        } else {
+          sealedList = [];
+          for (const builder of builders) sealedList.push(await builder.seal());
+        }
+        for (let i = 0; i < streamed.length; i++) {
+          const item = streamed[i];
+          const written = sealedList[i];
+          if (item === undefined || written === null || written === undefined)
+            throw new Error("A streamed chunk sealed empty");
+          this.#sealed.push(written.extent);
+          chunks[item.index] = this.#chunk(
+            item.column,
+            { extent: written.extent, offset: 0, length: written.extent.length },
+            item.directory,
+            item.sketchLength,
+            item.sketchChecksum,
+          );
+        }
       }
       if (inline.length > 0) await this.#pack(inline, chunks);
       const columns = chunks.map((chunk) => {
@@ -1884,7 +1941,6 @@ export class GroupWriter {
     };
   }
 
-  /** Appends the dictionary, directory and sketch of one column through `append`. */
   /**
    * Appends the dictionary, directory and sketch of one column through `append`. `base` is the
    * extent offset where the chunk's data starts (0 for its own extent, its place in a pack): page
@@ -1942,28 +1998,6 @@ export class GroupWriter {
     if (blob === undefined) throw new Error("The directory was not appended");
     // Packs keep only descriptors; neither serialized buffer escapes this frame.
     return { directory: blob, sketchLength, sketchChecksum, bytes };
-  }
-
-  async #finishStreamed(column: ColumnWriter): Promise<ColumnChunk> {
-    const sink = column.sink;
-    const { directory, sketchLength, sketchChecksum } = await this.#tail(
-      column,
-      (parts) => sink.appendParts(parts, true),
-      0,
-    );
-    const builder = sink.builder;
-    if (builder === null) throw new Error("A streamed chunk has no builder");
-    const written = await builder.seal();
-    sink.builder = null;
-    if (written === null) throw new Error("A streamed chunk sealed empty");
-    this.#sealed.push(written.extent);
-    return this.#chunk(
-      column,
-      { extent: written.extent, offset: 0, length: written.extent.length },
-      directory,
-      sketchLength,
-      sketchChecksum,
-    );
   }
 
   /** Packs every small chunk into one shared extent, column after column. */
@@ -2063,8 +2097,10 @@ export class GroupWriter {
     const pending: Array<{ index: number; ref: PendingBlob }> = [];
     const seal = async (): Promise<void> => {
       if (builder === null) return;
-      const written = await builder.seal();
+      // Let go of first, as in `finish`: the `catch` below seals what is still open.
+      const target = builder;
       builder = null;
+      const written = await target.seal();
       if (written === null) throw new Error("An aggregate pack sealed empty");
       this.#sealed.push(written.extent);
       for (const { index, ref } of pending) {

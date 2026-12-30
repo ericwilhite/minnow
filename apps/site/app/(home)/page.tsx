@@ -99,7 +99,7 @@ export default function HomePage() {
         <nav className={styles.explore} aria-label="Explore Minnow">
           <Link href="/docs/adapters">Kysely adapter</Link>
           <Link href="/docs/comparison">Compare databases</Link>
-          <Link href="/docs/reference/versioning">Beta &amp; storage changes</Link>
+          <Link href="/docs/reference/versioning">Versioning &amp; storage changes</Link>
         </nav>
         <a className={styles.down} href="#benchmark">
           Scroll to dive

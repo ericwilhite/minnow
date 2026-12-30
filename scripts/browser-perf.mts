@@ -9,20 +9,19 @@
  *   npm run benchmark:browser -- --update                     # recalibrate this profile
  *
  * Options:
- *   --suite=point|analytics|all     default all
- *   --minnow=legacy|next-opfs|next-idb
- *                                   which Minnow: the published 0.x (default), or the 1.0
- *                                   rebuild on OPFS or IndexedDB; each has its own profile
+ *   --suite=point|analytics|all     default analytics
+ *   --minnow=next-opfs|next-idb     which Minnow 1.0 storage backend (default next-opfs)
  *   --scale=default|large|all|<ids> analytics datasets; default W1M,W500,S1; large W5M,S5
  *   --only=<cells>                  comma-separated cell ids, query ids, or point cell names
- *   --with-sqlite                   add SQLite-Wasm to legacy analytics (W1M, S1, W50K, S01)
- *   --with-competitors              add SQLite-Wasm and PGlite to rebuild analytics (W50K, S01);
- *                                   timed and answer-checked, excluded from baseline verdicts
+ *   --with-competitors              add SQLite-Wasm and PGlite to analytics (W50K, S01,
+ *                                   T5K); timed and answer-checked, excluded from baseline verdicts
  *   --warm=<n>                      warm runs per cell (default and minimum 5)
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
  *   --update [--provisional|--final] write this profile's calibration to the baseline
- *   --measure-margin                check next/ before calibration, without thresholds or writes
+ *   --measure-margin                check Minnow before calibration, without thresholds or writes
+ *   --limits                        judge Minnow by the recorded cold and warm time limits instead
+ *                                   of ratios; the limits are set for the hosted runners
  *   --out=<dir>                     where to write cells.jsonl and summary.txt
  *   --no-confirm                    do not re-run flagged cells
  *
@@ -43,14 +42,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   NEXT_MEMORY_LIMIT_BYTES,
-  SQLITE_ANALYTICS_DATASETS,
+  SMOKE_DATASETS,
   analyticsCells,
   analyticsDataset,
   type AnalyticsDataset,
   type EngineId,
   type PointCellName,
 } from "./browser-perf/catalogue.ts";
-import legacySpillAnswers from "./browser-perf/legacy-spill-answers.json" with { type: "json" };
 import {
   browserPerfProfile,
   calibrate,
@@ -70,8 +68,9 @@ import {
   calibrationProvenance,
   requireMeasuredCalibration,
 } from "./lib/browser-perf-workload.mts";
+import { evaluateLimit, isPending } from "./lib/browser-perf-limits.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
-import { compareLegacyResults, type ResultCheck } from "./lib/browser-perf-comparison.mts";
+import { type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import {
   knownReferenceFailures,
@@ -117,12 +116,14 @@ const {
   selected,
 } = laneOptions(process.argv.slice(2));
 const measureMargin = flag("measure-margin");
+const useLimits = flag("limits");
+/** The ratio baseline judges this run; the two flags above replace it for the 1.0 lanes. */
+const useRatios = !measureMargin && !useLimits;
 
 const checkedSamples = (record: CellRecord): boolean =>
   record.referenceDigests?.length === warm + 1 &&
   record.referenceDigests.every((hash) => /^[0-9a-f]{64}$/.test(hash));
 
-const spillAnswers = new Map(Object.entries(legacySpillAnswers));
 // Full first lines from DuckDB v1.4.3 StandardBufferManager::EvictBlocksOrThrow.
 // The separate max_temp_directory_size error also reports an OOM with a usage denominator.
 const memorySize = String.raw`\d+(?:\.\d+)? (?:bytes?|[KMGTP]iB)`;
@@ -131,13 +132,9 @@ const bufferRefusal = new RegExp(
 );
 
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
-  flag("with-competitors") && COMPETITOR_DATASETS.includes(dataset.id)
+  flag("with-competitors") && SMOKE_DATASETS.includes(dataset.id)
     ? ["minnow", "duckdb", "sqlite", "pglite"]
-    : flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
-      ? ["minnow", "duckdb", "sqlite"]
-      : ["minnow", "duckdb"];
-/** The scales with a PostgreSQL reference, so every competitor's answer can be checked. */
-const COMPETITOR_DATASETS: readonly string[] = ["W50K", "S01"];
+    : ["minnow", "duckdb"];
 const POINT_ENGINES: EngineId[] = ["minnow", "sqlite"];
 
 // ------------------------------------------------------------------------------------------------
@@ -163,9 +160,11 @@ const baseline: BrowserPerfBaseline | undefined = existsSync(BASELINE_PATH)
   ? parseBrowserPerfBaseline(JSON.parse(readFileSync(BASELINE_PATH, "utf8")))
   : undefined;
 
+const limits = useLimits ? baseline?.limits[minnowVariant] : undefined;
+
 const versions: Record<EngineId, string> = {
-  // A next/ variant's version is its owner-worker bundle's hash, set once the page is built.
-  minnow: minnowVariant === "legacy" ? packageVersion("@minnowdb/core") : minnowVariant,
+  // Minnow 1.0's version is its owner-worker bundle's hash, set once the page is built.
+  minnow: minnowVariant,
   duckdb: packageVersion("@duckdb/duckdb-wasm"),
   sqlite: packageVersion("@sqlite.org/sqlite-wasm"),
   pglite: packageVersion("@electric-sql/pglite"),
@@ -176,20 +175,17 @@ if (versions.duckdb !== "1.32.0") {
   );
 }
 
-const NEXT_PROFILE_NOTE = `next/ through its cutover worker entry. Cells without a cap use an owner governor limit of ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL until next/ has a reviewed default; recalibrate when it does. This is not a whole-owner or renderer memory limit.`;
+const NEXT_PROFILE_NOTE = `Minnow through its worker entry. Cells without a cap use an owner governor limit of ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL until Minnow has a reviewed default; recalibrate when it does. This is not a whole-owner or renderer memory limit.`;
 
 function minnowLabel(): string {
-  if (minnowVariant === "legacy")
-    return `Minnow ${versions.minnow} (default options unless a cell names a cap)`;
-  return `Minnow next/ ${versions.minnow} (owner governor limit ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL, unless a cell names a cap)`;
+  return `Minnow ${versions.minnow} (owner governor limit ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL, unless a cell names a cap)`;
 }
 
 async function withBrowser<T>(body: (browser: LaneBrowser) => Promise<T>): Promise<T> {
   const browser = new LaneBrowser({ laneDirectory: lane, port, log, minnowVariant });
   try {
     await browser.start();
-    if (minnowVariant !== "legacy")
-      versions.minnow = `${minnowVariant} ${browser.bundleHash("next-worker.js").slice(0, 16)}`;
+    versions.minnow = `${minnowVariant} ${browser.bundleHash("next-worker.js").slice(0, 16)}`;
     return await body(browser);
   } finally {
     await browser.stop();
@@ -313,20 +309,16 @@ function judge(
     const others = records.filter(
       (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
     );
-    // The rebuild comparison arms fail only their own cells; the 0.x SQLite arm stays fatal.
+    // Comparison arms fail only their own cells.
     const comparisonArm = (record: CellRecord) =>
-      minnowVariant !== "legacy" && (record.engine === "sqlite" || record.engine === "pglite");
+      record.engine === "sqlite" || record.engine === "pglite";
     if (others.some((record) => !comparisonArm(record) && record.failure?.stage === "transport"))
       throw new Error(`${cell}: an optional engine lost its page or worker`);
     const analytics = analyticsCellFor(cell);
     let check: ResultCheck | undefined;
     if (reference?.failure?.class === "wrong-result") check = "mismatch";
     else if (analytics !== undefined && minnow.ok && reference?.ok === true) {
-      if (minnowVariant === "legacy") {
-        check = compareLegacyResults(reference, minnow, analytics.query.ordered === true);
-      } else {
-        check = [minnow, reference].every(checkedSamples) ? "match" : "mismatch-unverifiable";
-      }
+      check = [minnow, reference].every(checkedSamples) ? "match" : "mismatch-unverifiable";
     }
     const minnowOutcome = outcome(minnow) ?? { ok: false };
     const referenceOutcome = outcome(reference);
@@ -336,51 +328,27 @@ function judge(
     const budget = analytics?.budget?.bytes;
     const exceededCap =
       ref.engine === "duckdb" &&
-      (minnowVariant === "legacy" || measureMargin) &&
+      !useRatios &&
       budget !== undefined &&
       typeof cap === "number" &&
-      cap === (minnowVariant === "legacy" ? (budget / 2 ** 20) * 1_000_000 : budget) &&
+      cap === budget &&
       capDisplay === `${(cap / 2 ** 20).toFixed(1)} MiB` &&
       refusal?.class === "out-of-memory" &&
       (refusal.stage === "cold" || refusal.stage === "warm") &&
       bufferRefusal.exec(refusal.message.split(/\r?\n/, 1)[0] ?? "")?.[1] === capDisplay;
     const workload = browserWorkload(cell, minnowVariant);
-    const failure = minnow.failure;
-    const observedCapFailure =
-      exceededCap &&
-      minnowVariant === "legacy" &&
-      minnow.reopen?.ok === true &&
-      (failure?.stage === "cold" || failure?.stage === "warm") &&
-      ((failure.class === "spill-limit" && failure.name === "StorageResourceLimitError") ||
-        (failure.class === "budget" && failure.name === "QueryMemoryBudgetError") ||
-        failure.pageDeadline === true);
     if (exceededCap && (minnow.ok || minnow.hash !== undefined)) {
-      if (minnowVariant !== "legacy") {
-        if (checkedSamples(minnow)) check = "match";
-      } else if (refusal.stage === "warm" && reference !== undefined) {
-        check = compareLegacyResults(reference, minnow, analytics?.query.ordered === true);
-      } else {
-        const expected = spillAnswers.get(workload);
-        check =
-          expected === undefined
-            ? "mismatch-unverifiable"
-            : minnow.hash === expected.hash &&
-                minnow.rows === expected.rows &&
-                minnow.columns === expected.columns
-              ? "match"
-              : "mismatch";
-      }
+      if (checkedSamples(minnow)) check = "match";
     }
     const observation: CellObservation = {
       cell,
       workload,
       reference: ref.engine,
-      ...(analytics !== undefined && minnowVariant !== "legacy" ? { requireAnswer: true } : {}),
+      ...(analytics !== undefined ? { requireAnswer: true } : {}),
       minnow: {
         ...minnowOutcome,
         ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
         ...(check === undefined ? {} : { check }),
-        ...(observedCapFailure && { observedCapFailure }),
       },
       ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
       ...(exceededCap && { referenceExceededCapBytes: cap }),
@@ -389,10 +357,11 @@ function judge(
       ? []
       : evaluate(
           observation,
-          measureMargin ? undefined : baseline?.profiles[profile]?.cells[cell],
-        ).filter((verdict) => !measureMargin || verdict.kind !== "uncalibrated");
-    const known =
-      !update && minnowVariant !== "legacy" ? knownReferenceFailures.get(cell) : undefined;
+          useRatios ? baseline?.profiles[profile]?.cells[cell] : undefined,
+        ).filter((verdict) => useRatios || verdict.kind !== "uncalibrated");
+    if (useLimits && minnow.ok && !verdicts.some((verdict) => verdict.fatal))
+      verdicts.push(...evaluateLimit(observation, minnow.coldMs, limits?.cells[cell]));
+    const known = !update ? knownReferenceFailures.get(cell) : undefined;
     if (known !== undefined && reference?.ok === true && checkedSamples(reference)) {
       if (minnow.reopen?.ok === true && minnow.failure?.knownIssue === known.issue) {
         verdicts = [
@@ -422,6 +391,12 @@ function judge(
 // ------------------------------------------------------------------------------------------------
 // Reporting
 
+const limitSummary = (cell: string): string => {
+  const limit = limits?.cells[cell];
+  if (limit === undefined) return "—";
+  return isPending(limit) ? "pending" : `${formatMs(limit.warmMs)} · ${formatMs(limit.coldMs)}`;
+};
+
 const cellSummary = (record: CellRecord | undefined): string => {
   if (record === undefined) return "—";
   if (!record.ok) return `FAIL ${String(record.failure?.class)}`;
@@ -448,7 +423,7 @@ function summaryTables(
     "cpu/run",
     "reference",
     "ratio",
-    "thr",
+    useLimits ? "limits" : "thr",
     "result",
     "verdict",
     "target",
@@ -459,9 +434,7 @@ function summaryTables(
       `\n${group === "point" ? "Point suite (unit: ms per operation)" : `${group} (unit: ms per query)`} — reference ${reference}, profile ${profile}`,
     );
     const rows = entries.map((j) => {
-      const recorded = measureMargin
-        ? undefined
-        : baseline?.profiles[profile]?.cells[j.minnow.cell];
+      const recorded = useRatios ? baseline?.profiles[profile]?.cells[j.minnow.cell] : undefined;
       // Calibration may measure changed SQL; never display its obsolete threshold beside it.
       const base = recorded?.workload === j.observation.workload ? recorded : undefined;
       const ratio =
@@ -497,11 +470,13 @@ function summaryTables(
         j.minnow.cpuMs === null ? "n/a" : formatMs(j.minnow.cpuMs),
         cellSummary(j.reference),
         formatRatio(ratio),
-        base?.threshold === undefined
-          ? base?.status === "fails"
-            ? `fails:${String(base.failure)}`
-            : "—"
-          : String(base.threshold),
+        useLimits
+          ? limitSummary(j.minnow.cell)
+          : base?.threshold === undefined
+            ? base?.status === "fails"
+              ? `fails:${String(base.failure)}`
+              : "—"
+            : String(base.threshold),
         j.observation.minnow.check ??
           (!j.minnow.ok
             ? "—"
@@ -589,17 +564,26 @@ async function main(): Promise<number> {
   if (update) for (const cell of selected) calibrationProvenance(cell, process.env);
   const started = Date.now();
   const first = await withBrowser(async (browser) => {
-    profile = `${browserPerfProfile(browser.browserVersion)}${minnowVariant === "legacy" ? "" : `-${minnowVariant}`}`;
+    profile = `${browserPerfProfile(browser.browserVersion)}-${minnowVariant}`;
     emit({
       type: "run",
       run,
       profile,
-      mode: update ? "calibration" : measureMargin ? "margin only" : "regression",
+      mode: update
+        ? "calibration"
+        : measureMargin
+          ? "margin only"
+          : useLimits
+            ? "time limits"
+            : "regression",
       browser: browser.browserVersion,
       versions,
       suite,
       datasets: datasets.map((d) => d.id),
       only,
+      workloads: Object.fromEntries(
+        selected.map((cell) => [cell, browserWorkload(cell, minnowVariant)]),
+      ),
       warm,
       timeoutMs,
       host: {
@@ -615,12 +599,12 @@ async function main(): Promise<number> {
     log(
       `profile ${profile} · Chromium ${browser.browserVersion} · Minnow ${versions.minnow} · DuckDB-Wasm ${versions.duckdb} · SQLite-Wasm ${versions.sqlite}`,
     );
-    if (!update && !measureMargin && baseline?.profiles[profile] === undefined) {
+    if (!update && useRatios && baseline?.profiles[profile] === undefined) {
       throw new Error(
         `No browser baseline for ${profile}; run npm run benchmark:browser -- --update on that runtime`,
       );
     }
-    if (!update && !measureMargin) {
+    if (!update && useRatios) {
       for (const cell of selected) {
         const entry = baseline?.profiles[profile]?.cells[cell];
         if (entry !== undefined && entry.workload !== browserWorkload(cell, minnowVariant))
@@ -657,6 +641,11 @@ async function main(): Promise<number> {
     ...(measureMargin
       ? [
           "Margin only: not a Gate A–D measurement. No baseline or target verdicts; correctness and reopen checks still apply.",
+        ]
+      : []),
+    ...(useLimits
+      ? [
+          `Time limits: warm median · cold run, recorded ${limits?.recorded ?? "never"}. Ratios are shown and not judged; correctness and reopen checks still apply.`,
         ]
       : []),
     `${minnowLabel()}, DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,
@@ -698,7 +687,7 @@ async function main(): Promise<number> {
         ? true
         : (previous?.provisional ?? true);
     const host = `${String(os.cpus().length)} threads, ${String(Math.round(os.totalmem() / 2 ** 30))} GiB`;
-    const note = previous?.note ?? (minnowVariant === "legacy" ? undefined : NEXT_PROFILE_NOTE);
+    const note = previous?.note ?? NEXT_PROFILE_NOTE;
     writeFileSync(
       BASELINE_PATH,
       `${JSON.stringify(updatedBaseline(baseline, profile, calibrated, { provisional, recorded: `${new Date().toISOString().slice(0, 10)} on ${host}`, ...(note === undefined ? {} : { note }) }), null, 2)}\n`,

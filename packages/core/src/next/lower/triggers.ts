@@ -8,9 +8,10 @@ import {
   type TriggerBody,
   type TriggerColumn,
 } from "../access/trigger-def.js";
+import { entryName } from "../../engine/identifier-sources.js";
 import type { CompiledStatement } from "../../engine/query.js";
 import { isDefaultInsertValue, isDeferredInsertExpression } from "../../engine/query.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { LoweredModify, LoweringContext } from "./lowerer.js";
 import { parseStatement } from "./frontend.js";
 import { PlanningError, unsupported } from "./errors.js";
@@ -53,13 +54,8 @@ export function createTriggerChange(
     if (!target) throw new PlanningError(`relation "${parsed.table}" does not exist`, "42P01");
     if (target.id === owner.id)
       throw new PlanningError("A trigger cannot write to its own table", "0A000");
-    if (parsed.kind === "insert" ? target.primaryKey !== null : target.primaryKey === null)
-      throw unsupported(
-        "trigger",
-        parsed.kind === "insert"
-          ? "trigger INSERT into a keyed table"
-          : "trigger mutation of a keyless table",
-      );
+    if (parsed.kind !== "insert" && target.primaryKey === null)
+      throw unsupported("trigger", "trigger mutation of a keyless table");
     const columns = new Map<number, TriggerColumn>(),
       insertColumnIds: number[] = [],
       defaults = new Set<number>(),
@@ -131,7 +127,7 @@ export function createTriggerChange(
               "428C9",
             );
           for (const r of ruleReferences(a.expression)) {
-            if (r.qualifier !== undefined && r.qualifier !== target.name)
+            if (r.qualifier !== undefined && r.qualifier !== entryName(target.name))
               throw new PlanningError(`column "${r.qualifier}.${r.name}" does not exist`, "42703");
             use(r.name);
           }
@@ -139,7 +135,7 @@ export function createTriggerChange(
       for (const p of parsed.predicates)
         for (const e of [p.left, p.right])
           for (const r of ruleReferences(e)) {
-            if (r.qualifier !== undefined && r.qualifier !== target.name)
+            if (r.qualifier !== undefined && r.qualifier !== entryName(target.name))
               throw new PlanningError(`column "${r.qualifier}.${r.name}" does not exist`, "42703");
             use(r.name);
           }
@@ -192,14 +188,21 @@ export function protectTriggerChange(change: CatalogChange | null, catalog: Cata
   let tables = catalog.tables,
     triggers = catalog.triggers,
     types = catalog.types,
-    sequences = catalog.sequences;
+    sequences = catalog.sequences,
+    refused = "cannot change the catalog";
   if (change.kind === "dropTable") {
+    refused = `cannot drop table ${nameIn(tables, change.tableId)}`;
     tables = tables.filter((t) => t.id !== change.tableId);
     triggers = triggers.filter((t) => t.tableId !== change.tableId);
   }
-  if (change.kind === "dropType") types = types.filter((t) => t.id !== change.typeId);
-  if (change.kind === "dropSequence")
+  if (change.kind === "dropType") {
+    refused = `cannot drop type ${nameIn(types, change.typeId)}`;
+    types = types.filter((t) => t.id !== change.typeId);
+  }
+  if (change.kind === "dropSequence") {
+    refused = `cannot drop sequence ${nameIn(sequences, change.sequenceId)}`;
     sequences = sequences.filter((s) => s.id !== change.sequenceId);
+  }
   if (change.kind === "alterTable") {
     const old = catalog.table(change.tableId);
     if (!old) return;
@@ -219,15 +222,43 @@ export function protectTriggerChange(change: CatalogChange | null, catalog: Cata
       })),
     };
     tables = tables.map((t) => (t.id === old.id ? candidate : t));
+    refused = refusedChange(old, candidate);
   }
-  try {
-    validateTriggerCatalog({ tables, triggers, types, sequences });
-  } catch (e) {
-    if (e instanceof Error && "code" in e && e.code === "MINNOW_STORE_CORRUPT")
+  // One at a time, so that the error can name the trigger.
+  for (const trigger of triggers)
+    try {
+      validateTriggerCatalog({ tables, triggers: [trigger], types, sequences });
+    } catch (e) {
+      if (!(e instanceof Error && "code" in e && e.code === "MINNOW_STORE_CORRUPT")) throw e;
+      const on = catalog.table(trigger.tableId)?.name ?? "";
+      const why = e.message.endsWith("positional INSERT schema")
+        ? "inserts into the table without a column list, so it needs its columns as they are"
+        : e.message.endsWith("required INSERT column without default")
+          ? "inserts into the table without a value for the column, which has no default"
+          : "uses it";
       throw new PlanningError(
-        `cannot change catalog: a stored trigger depends on it (${e.message})`,
+        `${refused}: trigger "${trigger.name}" on table "${on}" ${why}`,
         "2BP01",
       );
-    throw e;
+    }
+}
+
+const nameIn = (all: ReadonlyArray<{ id: number; name: string }>, id: number): string =>
+  `"${all.find((item) => item.id === id)?.name ?? ""}"`;
+
+/** What an ALTER TABLE that a trigger does not allow would have done, for the error. */
+function refusedChange(old: TableDef, next: Pick<TableDef, "columns">): string {
+  const of = (column: { name: string }) => `column "${column.name}" of table "${old.name}"`;
+  for (const column of old.columns) {
+    const now = next.columns.find((c) => c.id === column.id);
+    if (now === undefined) return `cannot drop ${of(column)}`;
+    if (now.name !== column.name) return `cannot rename ${of(column)}`;
+    if (!samePhysicalType(now.type, column.type)) return `cannot change the type of ${of(column)}`;
+    if (now.nullable !== column.nullable || now.defaultSql !== column.defaultSql)
+      return `cannot change ${of(column)}`;
   }
+  const added = next.columns.find((c) => !old.columns.some((column) => column.id === c.id));
+  return added === undefined
+    ? `cannot change table "${old.name}"`
+    : `cannot add column "${added.name}" to table "${old.name}"`;
 }

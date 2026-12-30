@@ -1,5 +1,5 @@
 /**
- * Review B3-p2b-3 C3: a DROP INDEX leaves every root published after it, whichever table's
+ * A DROP INDEX leaves every root published after it, whichever table's
  * publication carries it (another table's flush, a log recycle), and its runs are retired there.
  * An older reader pinned before the drop still reads the index; once it closes and the space
  * advances past the retirement, the runs' extents are free.
@@ -77,7 +77,7 @@ async function insertU(path: WritePathImpl, u: number, from: number): Promise<vo
 }
 
 describe("DROP INDEX published by another publication", () => {
-  it("another table's flush publishes the drop and retires the runs (the reviewer's probe)", async () => {
+  it("another table's flush publishes the drop and retires the runs", async () => {
     const harness = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
     const { path, t, u, indexId, runs } = await setUp(harness);
     await autocommit(path, (s) => s.changeCatalog({ kind: "dropIndex", indexId }));

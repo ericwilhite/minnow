@@ -1,7 +1,7 @@
 /**
  * Page harness for `browser-tests/next-owner-resiliency-integrity.spec.ts`.
  *
- * Drives the real 1.0 native worker owner (`connectNativeWorkerClient` +
+ * Drives the real 1.0 native worker owner (`connectWorkerClient` +
  * `resiliency-integrity-worker.ts`) with default `DEFAULT_MEMORY_LIMIT_BYTES` (omitted
  * `memoryLimitBytes`) on both OPFS and IndexedDB, and provides raw browser storage inspection and
  * fault-injection helpers (executed only after all owner tabs have closed cleanly).
@@ -13,7 +13,7 @@ import type {
   MinnowDatabaseClient,
   ReindexReport,
 } from "../../dist/next/owner/database-client.js";
-import { connectNativeWorkerClient } from "../../dist/next/owner/entries/client.js";
+import { connectWorkerClient } from "../../dist/next/owner/entries/client.js";
 import { LegacyDataError, StoreCorruptionError } from "../../dist/next/owner/errors.js";
 import type { CatalogDescription } from "../../dist/next/owner/inspection.js";
 import { encodeStoreName } from "../../dist/next/store-name.js";
@@ -30,6 +30,8 @@ import {
   encodeLegacySegment,
 } from "../../dist/next/storage/select.js";
 
+import type { Silence } from "./silent-storage-worker.js";
+
 export type StoreKind = "opfs" | "indexeddb";
 
 interface State {
@@ -39,6 +41,8 @@ interface State {
 }
 
 let state: State | null = null;
+/** The modes `setSilence` set, for the workers that start later. */
+const silences = new Map<string, Silence>();
 
 export interface ErrorFields {
   readonly error: string;
@@ -123,10 +127,18 @@ async function timedSql(run: () => Promise<{ rows?: unknown }>, maxRows = 500): 
 
 export async function open(
   name: string,
-  options: { store: StoreKind; broker: boolean; settings?: Record<string, unknown> },
+  options: {
+    store: StoreKind;
+    broker: boolean;
+    settings?: Record<string, unknown>;
+    /** The channel of `full-storage-worker.ts`, whose disk `setFull` fills; absent: a real one. */
+    disk?: string;
+    /** The channel of `silent-storage-worker.ts`, whose IndexedDB `setSilence` silences. */
+    silence?: { readonly channel: string; readonly silentMs?: number };
+  },
 ): Promise<Outcome & { hosting: boolean }> {
   const s: State = { db: null as unknown as MinnowDatabaseClient, hosted: 0, stopped: [] };
-  s.db = connectNativeWorkerClient({
+  s.db = connectWorkerClient({
     database: name,
     locks: navigator.locks,
     openBroker: options.broker
@@ -145,8 +157,20 @@ export async function open(
     platform: { mobile: false },
     createOwnerWorker: () => {
       s.hosted++;
-      const url = new URL("./resiliency-integrity-worker.ts", import.meta.url);
+      const url =
+        options.silence !== undefined
+          ? new URL("./silent-storage-worker.ts", import.meta.url)
+          : options.disk === undefined
+            ? new URL("./resiliency-integrity-worker.ts", import.meta.url)
+            : new URL("./full-storage-worker.ts", import.meta.url);
       url.searchParams.set("store", options.store);
+      if (options.disk !== undefined) url.searchParams.set("disk", options.disk);
+      if (options.silence !== undefined) {
+        const { channel, silentMs } = options.silence;
+        url.searchParams.set("channel", channel);
+        url.searchParams.set("mode", String(silences.get(channel) ?? "none"));
+        if (silentMs !== undefined) url.searchParams.set("silentMs", String(silentMs));
+      }
       const worker = new Worker(url, { type: "module" });
       worker.addEventListener("message", (event: MessageEvent) => {
         const data = event.data as { t?: string; reason?: string };
@@ -221,6 +245,52 @@ export async function checkIntegrity(
     };
   }
 }
+
+/** Fills or frees the disk of the owners opened with `disk`. */
+export async function setFull(disk: string, full: boolean): Promise<void> {
+  const channel = new BroadcastChannel(disk);
+  channel.postMessage(full);
+  await new Promise((resolve) => setTimeout(resolve, 100)); // Closed at once, it may drop it.
+  channel.close();
+}
+
+/** Stores every row outside the log, where a read has to fetch it. */
+export function compact(): Promise<Outcome> {
+  const { db } = current();
+  return timedSql(async () => {
+    await db.compact();
+    return {};
+  });
+}
+
+/** What the owners opened with `silence` hear of their IndexedDB from now on. */
+export async function setSilence(channel: string, mode: Silence): Promise<void> {
+  silences.set(channel, mode);
+  const post = new BroadcastChannel(channel);
+  post.postMessage(mode);
+  await new Promise((resolve) => setTimeout(resolve, 100)); // Closed at once, it may drop it.
+  post.close();
+}
+
+/** Exports the database and imports the copy over it. */
+export function reimport(): Promise<Outcome> {
+  const { db } = current();
+  return timedSql(async () => {
+    await db.importSnapshot(await db.exportSnapshot());
+    return {};
+  });
+}
+
+/** Watches `sql`; `liveRows` is what its subscriber last saw. */
+export function watch(sql: string): void {
+  const live = current().db.liveQuery(sql);
+  live.subscribe(() => {
+    const seen = live.getSnapshot();
+    watched = seen.status === "ready" ? [...seen.rows] : seen.status;
+  });
+}
+let watched: unknown = null;
+export const liveRows = (): unknown => watched;
 
 export async function reindex(
   tableName?: string,

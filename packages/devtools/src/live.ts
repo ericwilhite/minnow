@@ -45,6 +45,8 @@ export function createFollower(target: LiveTarget): Follower {
   let current: { close(): void } | undefined;
   /** Rising token, so a subscription that resolves after a later `follow` closes itself. */
   let generation = 0;
+  /** Destroyed: a later `follow` (a stale continuation of a closed panel) opens nothing. */
+  let destroyed = false;
 
   function stop(): void {
     generation += 1;
@@ -55,6 +57,7 @@ export function createFollower(target: LiveTarget): Follower {
   return {
     follow: (sql, onRows, onError) => {
       stop();
+      if (destroyed) return;
       const token = generation;
       set ??= target.liveQueries();
       set.subscribe(sql, { onChange: onRows, onError }).then(
@@ -69,6 +72,7 @@ export function createFollower(target: LiveTarget): Follower {
     },
     stop,
     destroy: () => {
+      destroyed = true;
       stop();
       set?.close();
       set = undefined;

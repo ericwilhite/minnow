@@ -91,15 +91,13 @@ for (const seed of seedsFor("next-sort-transfer-accounting", [0x6a11, 0x7b23]))
           // Three frame wrappers, two objects per column, and the sink/channel
           // adoption closures coexist with the transferred native payload.
           const metadata = OBJECT_OVERHEAD_BYTES * (3 + 2 * width + 2);
-          const copyBitmaps = mode === "refuse" ? width * 256 : 0;
           if (!token) throw Error("missing transfer");
-          liveAtPublication =
-            before + metadata + copyBitmaps + (mode === "refuse" ? width * 8192 : 0);
+          liveAtPublication = before + metadata + (mode === "refuse" ? width * 8192 : 0);
           const check = () =>
             expect(
               source.allocated + result.allocated,
               "live owned bytes after transfer step",
-            ).toBe(before + metadata + copyBitmaps);
+            ).toBe(before + metadata);
           const status = sink.push(batch, {
             ...token,
             reclassify(buffers) {
@@ -113,9 +111,9 @@ for (const seed of seedsFor("next-sort-transfer-accounting", [0x6a11, 0x7b23]))
           });
           expect(status).toBe("ready");
           // Existing scratch/reservations are unchanged by the handoff. The native values
-          // already existed. Only frame objects, plus copying fallback bitmaps, are new.
+          // already existed, and a copy without NULLs has no bitmap. Only frame objects are new.
           expect(source.allocated + result.allocated, "live owned bytes after readiness").toBe(
-            before + metadata + copyBitmaps,
+            before + metadata,
           );
           if (loan === null)
             expect(source.held, "retired native holding leaves the source too").toBe(
@@ -145,7 +143,7 @@ for (const seed of seedsFor("next-sort-transfer-accounting", [0x6a11, 0x7b23]))
           expect(rowsOf(decoded)).toEqual(rows.slice(offered * 2048, (offered + 1) * 2048));
           actualIds.push(...rowsOf(decoded).map((row) => Number(row[0])));
           offered++;
-          frameBytes += metadata + width * 8192 + copyBitmaps;
+          frameBytes += metadata + width * 8192;
           expect(
             result.allocated,
             "frame account equals retained native capacities and metadata",

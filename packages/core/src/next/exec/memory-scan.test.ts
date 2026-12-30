@@ -599,3 +599,199 @@ it("ends segment borrow when pre-filtering finishes a segment with zero matches 
     boundedScan.close();
   }
 });
+
+it("compact-copies sparse resident MemorySegment selections without full-span readHint, and falls back on tight budget", async () => {
+  const rows = 1024;
+  const picked = [5, 42, 317, 999];
+  const residentVec = allocateFlat(INT, rows);
+  if (residentVec.data.layout !== "i32") throw new Error("int32");
+  for (let i = 0; i < rows; i++) residentVec.data.values[i] = i * 10;
+
+  let borrowing = false;
+  let endBorrowCalls = 0;
+  let readHintCalls = 0;
+
+  const deletions: DeletionVector = {
+    deletedCount: rows - picked.length,
+    isDeleted: (pos) => !picked.includes(pos),
+    liveRows(from, length, _input, out) {
+      let count = 0;
+      for (const p of picked) {
+        if (p >= from && p < from + length) out.rows[count++] = p - from;
+      }
+      out.count = count;
+    },
+  };
+
+  const segment: MemorySegment & { readonly borrowing: boolean; endBorrow(): void } = {
+    kind: "memory",
+    index: 0,
+    rowCount: rows,
+    liveRowCount: picked.length,
+    get borrowing() {
+      return borrowing;
+    },
+    endBorrow() {
+      endBorrowCalls++;
+      borrowing = false;
+    },
+    deletions: () => deletions,
+    statistics: () => null,
+    pages: () => [],
+    portableChunk(_columnId, chunk) {
+      borrowing = true;
+      return { kind: "resident", vector: residentVec, firstRow: chunk * MEMORY_CHUNK_ROWS };
+    },
+    readHint(request) {
+      readHintCalls++;
+      const count = Math.min(request.maxRows, rows - request.startRow);
+      return {
+        request,
+        rowCount: count,
+        outputBytes: count * 4,
+        outputs: request.columns.map((columnId) => ({
+          columnId,
+          row: request.startRow,
+          rows: count,
+          varlenBytes: 0,
+          bytes: count * 4,
+          shape: {
+            layout: "i32" as const,
+            validity: false,
+            integer: null,
+            scales: false,
+            scale: null,
+            specials: false,
+          },
+        })),
+        residentBytes: 0,
+        scratchBytes: 0,
+        ioBytes: 0,
+        oversized: false,
+        token: {},
+      };
+    },
+    chunk(_columnId, _chunk, out, startRow = 0) {
+      const target = out.flat;
+      if (target.data.layout !== "i32") throw new Error("int32");
+      const count = rows - startRow;
+      for (let i = 0; i < count; i++) target.data.values[i] = (startRow + i) * 10;
+      target.length = count;
+      return { vector: target, firstRow: startRow, rowCount: count, complete: true, reason: null };
+    },
+  };
+
+  let allocated = 0;
+  let allowAlloc = true;
+  const budget: ByteCharge = {
+    allocate: (n) => {
+      if (!allowAlloc) return false;
+      allocated += n;
+      return true;
+    },
+    free: (n) => {
+      allocated -= n;
+    },
+  };
+  const bounded = {
+    context: {
+      pages: {
+        peek: () => null,
+        read: () => Promise.resolve({ bytes: [], release: () => undefined }),
+      },
+      budget,
+      signal: new AbortController().signal,
+    },
+    targetBytes: 64 * 1024,
+  };
+
+  // Case 1: compactSparse = true copies only the 4 picked rows with 0 readHint calls.
+  const sparse = new MemorySegmentScan(
+    [segment],
+    [1],
+    outputs(1),
+    undefined,
+    undefined,
+    bounded,
+    undefined,
+    true,
+  );
+  try {
+    const item = await sparse.next(MEMORY_CHUNK_ROWS);
+    expect(item?.batch.length).toBe(picked.length);
+    expect(item?.batch.selection).toBeNull();
+    const col = item?.batch.columns[0];
+    expect(col?.form).toBe("flat");
+    if (col?.form === "flat" && col.data.layout === "i32") {
+      expect(Array.from(col.data.values.subarray(0, picked.length))).toEqual(
+        picked.map((p) => p * 10),
+      );
+    }
+    expect(await sparse.next(MEMORY_CHUNK_ROWS)).toBeNull();
+    expect(readHintCalls).toBe(0);
+    expect(endBorrowCalls).toBe(1);
+    expect(borrowing).toBe(false);
+  } finally {
+    sparse.close();
+  }
+  expect(allocated).toBe(0);
+
+  // Case 2: tight budget refuses sparse store -> falls back to readHint + chunk cleanly.
+  readHintCalls = 0;
+  endBorrowCalls = 0;
+  let firstDeny = true;
+  const tightBudget: ByteCharge = {
+    allocate: (n) => {
+      if (firstDeny) {
+        firstDeny = false;
+        return false;
+      }
+      allocated += n;
+      return true;
+    },
+    free: (n) => {
+      allocated -= n;
+    },
+  };
+  const fallback = new MemorySegmentScan(
+    [segment],
+    [1],
+    outputs(1),
+    undefined,
+    undefined,
+    { ...bounded, context: { ...bounded.context, budget: tightBudget } },
+    undefined,
+    true,
+  );
+  try {
+    const item = await fallback.next(MEMORY_CHUNK_ROWS);
+    expect(readHintCalls).toBe(1);
+    expect(borrowing).toBe(false);
+    expect(item?.batch.selection?.count).toBe(picked.length);
+  } finally {
+    fallback.close();
+  }
+  expect(allocated).toBe(0);
+
+  // Case 3: compactSparse = false keeps ordinary readHint path (preserves locator coordinates).
+  readHintCalls = 0;
+  allowAlloc = true;
+  const withLoc = new MemorySegmentScan(
+    [segment],
+    [1],
+    outputs(1),
+    undefined,
+    undefined,
+    bounded,
+    undefined,
+    false,
+  );
+  try {
+    const item = await withLoc.next(MEMORY_CHUNK_ROWS);
+    expect(readHintCalls).toBe(1);
+    expect(item?.batch.selection?.count).toBe(picked.length);
+  } finally {
+    withLoc.close();
+  }
+  expect(allocated).toBe(0);
+});

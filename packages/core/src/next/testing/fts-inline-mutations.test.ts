@@ -71,7 +71,7 @@ for (const seed of seedsFor("next-fts-inline-mutations", [0xb871, 0xb872]))
             mutations.commit(first, lsn);
             forbidden = false;
             await mutations.release(first);
-            reach.reach("constant-time R9");
+            reach.reach("constant-time commit");
             const again = await mutations.prepare(source);
             mutations.commit(again, lsn + 1);
             await mutations.release(again);

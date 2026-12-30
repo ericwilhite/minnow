@@ -1,9 +1,8 @@
 /**
- * The heap side of the replay allocation oracle (#70 round 8): memory replay holds that no account
- * charges. The four write accounts' oracle (testing/replay-allocations.ts) cannot see an
- * allocation made without asking a grant (the round-7 review found a logged commit's body held
- * about 3.3 times over, uncharged). This samples the process's live memory after a full
- * collection and compares it with everything the governor holds.
+ * The heap side of the replay allocation oracle: memory replay holds that no account charges. The
+ * four write accounts' oracle (testing/replay-allocations.ts) cannot see an allocation made without
+ * asking a grant. This samples the process's live memory after a full collection and compares it
+ * with everything the governor holds.
  */
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -38,18 +37,17 @@ let collect: (() => void) | null = null;
  * sets the flag to 0, and each collection first waits for and installs the background jobs (V8's
  * `%FinalizeOptimization`, called with natives syntax on only while it runs).
  *
- * Why both, and why this way (#70 round 19; a prototype holding 8 MiB, read by optimized code,
- * dropped, then read as `live()` reads; stale trials of 200 to 400 on Node 22 / 24 / 26, on an
- * idle machine): with neither, 200, 173 and 155 of 200; the flag only, 0, 70 and 25 of 200; the
+ * Why both, and why this way (measured on a prototype holding 8 MiB, read by optimized code,
+ * dropped, then read as `live()` reads, across Node 22 / 24 / 26 on an idle machine): with
+ * neither, 200, 173 and 155 of 200 trials stayed stale; the flag only, 0, 70 and 25 of 200; the
  * install only, 400, 400 and 398 of 400; both, 0 of 400 on each.
  *
  * And Maglev off (`--no-maglev`, Node 22's default). Under load the two parts above still left the
- * dropped 8 MiB counted now and then on Node 24 and 26 (#70 round 19 gate): 10 of 3,800 trials on
- * Node 24, and 3 of 2,600 on Node 26; with Maglev off too, 0 of 3,000 and 0 of 1,200 (Node 22,
- * Maglev off by default: 0 of 800). That link is a measured correlation, and weak on Node 26; the
- * mechanism is not known. With Maglev off, removing the install leaves 0 to 3 of 60 trials stale
- * on Node 24 and 26, against 17 to 28 with it on, so what the install covers there is mostly
- * Maglev's compile jobs.
+ * dropped 8 MiB counted now and then on Node 24 and 26: 10 of 3,800 trials on Node 24, and 3 of
+ * 2,600 on Node 26; with Maglev off too, 0 of 3,000 and 0 of 1,200 (Node 22, Maglev off by
+ * default: 0 of 800). That link is a measured correlation, and weak on Node 26; the mechanism is
+ * not known. With Maglev off, removing the install leaves 0 to 3 of 60 trials stale on Node 24 and
+ * 26, against 17 to 28 with it on, so what the install covers there is mostly Maglev's compile jobs.
  *
  * All three are set at run time. Turning background compilation off instead works only as a
  * startup flag (0 of 400; set here at run time, 1 to 6 of 200 stayed stale, as V8 sets its compile
@@ -93,8 +91,7 @@ function gc(): void {
     collect = () => {
       // With natives syntax on while it runs: V8 flushes the bytecode of a function that has not
       // run during six of the collections it starts itself (`--bytecode-old-age`), and compiles it
-      // again from source at its next call (#70 round 19 gate: a SyntaxError at the next reading
-      // whenever the engine collected that often within the oracle's first few readings).
+      // again from source at its next call, which would throw SyntaxError without natives syntax.
       setFlagsFromString("--allow-natives-syntax");
       try {
         install();
@@ -115,10 +112,8 @@ export function liveBytes(): number {
 function live(): number {
   // Until two readings agree. V8 sweeps freed ArrayBuffers' backing stores on a background
   // thread, and `arrayBuffers` keeps counting them until that sweep ends; the next full collection
-  // completes it first: one collection reported 14 frame buffers a log scan had dropped as live
-  // (round 8). Garbage that outlived two collections (see gc()) passed as two agreeing
-  // readings: on Node 22, a decoded body's 9.5 MB, freed only by the third (round 19; round 9 saw
-  // the same, 3.5 MB of an ALTER tail's buffers).
+  // completes it first. Garbage that outlives two collections (see gc()) would otherwise pass as
+  // two agreeing readings before being freed on the third.
   gc();
   let last = reading();
   for (let collections = 1; collections < 8; collections++) {

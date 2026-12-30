@@ -31,8 +31,7 @@ afterEach(() => {
 });
 
 /** The read recipes tables make from now on, and how many have closed. A one-segment table's
- * recipe takes no grant (#82 round 3 review, P2: the whole-table strategy, as main's retry), so
- * recipes are counted where they are made. */
+ * recipe uses the whole-table strategy, so recipes are counted where they are made. */
 function watchRecipes(): { made: number; closed: number } {
   const seen = { made: 0, closed: 0 };
   // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
@@ -141,10 +140,10 @@ it.each([{ cancel: false }, { cancel: true }])(
 );
 
 /**
- * Two keys of one table in two resident memtables, read by two sources (#82 review, P1): the
+ * Two keys of one table in two resident memtables, read by two sources: the
  * chunk one source retains does not cover the other's memtable, so neither retains a row and the
- * table keeps the whole-table retry. Retaining the first source's chunk refused this at 24 and
- * 32 MiB (53200, asking 32,857,456 bytes) where main returned both rows. The flush is held before
+ * table keeps the whole-table retry. Retaining the first source's chunk would refuse this at 24 and
+ * 32 MiB (53200, asking 32,857,456 bytes). The flush is held before
  * publication, so both memtables stay resident through the read.
  */
 it.each([24, 32, 64])(
@@ -193,10 +192,8 @@ it.each([24, 32, 64])(
 
 /**
  * Retention is opportunistic: a read retains only when its recipe's grant is there at once
- * (`tryAdmit`), and never queues for one. #82 round 7 review (P3): the committed suite could not
- * see a retention that waited (`admit` for the whole or the point recipe); beside a finite
- * competitor the mutant queued `query#1/source-recipe` (2,036 B whole at the time, 9,248 B point). Law: the
- * lead's rule on #82 round 6, retention never waits.
+ * (`tryAdmit`), and never queues for one. Beside a finite competitor, waiting (`admit`) would
+ * queue `query#1/source-recipe` (2,036 B whole, 9,248 B point).
  */
 // One chunk (the whole recipe is tried, then the point recipe) and two chunks (the point recipe).
 it.each([

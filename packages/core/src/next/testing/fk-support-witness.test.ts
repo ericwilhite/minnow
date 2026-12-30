@@ -1,8 +1,8 @@
 /**
- * A foreign key's built support index is never left behind unused (#111 r2 gate F1, its witness):
+ * A foreign key's built support index is never left behind unused:
  * an ALTER of a table whose support is invalid keeps that support (an exact scan serves an invalid
  * one, access/catalog.ts), and a change that removes an enforced key drops the support it alone
- * used. Law: PostgreSQL builds no index for a foreign key, so no index of the rebuild's own may
+ * used. Law: PostgreSQL builds no index for a foreign key, so no index of the engine's own may
  * outlive the key it served; an unrelated ALTER is a catalog change there. The generated property
  * is catalog-alter-dependencies.test.ts "keeps a built support exactly while a key uses it".
  */

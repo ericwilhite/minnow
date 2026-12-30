@@ -35,7 +35,7 @@ export async function connectTrackedMinnowClient(options: {
   onStatusChange?: (status: ClientStatus) => void;
   onOwnerStateChange?: (state: { hostingOwner: boolean; ownerBoots: number }) => void;
 }): Promise<TrackedMinnowClient> {
-  const { connectNativeWorkerClient } = await import("@minnowdb/core/client");
+  const { connectWorkerClient } = await import("@minnowdb/core/client");
   const usesBroker = typeof SharedWorker === "function";
   let activeWorker: Worker | null = null;
   let activeWorkerReady = false;
@@ -55,7 +55,7 @@ export async function connectTrackedMinnowClient(options: {
         }).port
     : null;
 
-  const client = connectNativeWorkerClient({
+  const client = connectWorkerClient({
     database: options.database,
     locks: navigator.locks,
     openBroker,

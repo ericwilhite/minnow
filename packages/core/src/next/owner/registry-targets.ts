@@ -141,9 +141,8 @@ export class RegistryTargets {
     source: (signal: AbortSignal) => AsyncIterable<NativeRowIdentity>,
   ): Promise<RowTargetRange> {
     return this.#work(async () => {
-      // Linked for this capture, not `AbortSignal.any` (next/signals.ts): one capture per changed
-      // parent row of a cascade (#84 review: 2 composites per parent). Checked from its sources
-      // (`#check` reads the scope's; `linked.check()` both) and released when the capture ends.
+      // Linked for this capture (next/signals.ts), not `AbortSignal.any`, so listeners are
+      // released when the capture ends; `#check` reads the scope signal and `linked.check()` both.
       const linked = linkSignals([this.scope.signal, this.#stop.signal]);
       try {
         return await this.#capture(source, linked);

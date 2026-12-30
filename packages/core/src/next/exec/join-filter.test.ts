@@ -123,7 +123,7 @@ describe("runtime join filters", () => {
     expect([...apply(defined(safeNoNull), INT, [null, 1])]).toEqual([1]);
   });
 
-  it("never prunes a page by bounds when a NULL or NaN on it could match (review B7-p2a #2)", () => {
+  it("never prunes a page by bounds when a NULL or NaN on it could match", () => {
     // IS NOT DISTINCT FROM, build [1, NULL]; probe page [2, NULL] has bounds [2, 2].
     const safe = defined(JoinRuntimeFilter.build(1, storeOf(INT, [1, null]), 0, true, FREE, 2048));
     expect(safe.excludes(2, 2, null, 0)).toBe(false);

@@ -42,7 +42,7 @@ import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import type { PhysicalType } from "../../types.js";
 import { layoutOf } from "../../types.js";
 import { MAX_SAFE as IMPORTED_MAX_SAFE } from "../../vector/int64.js";
-import { compareBytes, type ByteCharge } from "../../vector/varlen.js";
+import { SHORT_COPY_BYTES, compareBytes, type ByteCharge } from "../../vector/varlen.js";
 import type { RankColumn } from "./group-top-n.js";
 import {
   BATCH_ROWS as IMPORTED_BATCH_ROWS,
@@ -61,6 +61,7 @@ const BATCH_ROWS = IMPORTED_BATCH_ROWS;
 const IDENTITY = IMPORTED_IDENTITY;
 import { GroupValues } from "./values.js";
 import { arrayGrowth, payloadBytes } from "./growth.js";
+import { noRoom } from "../errors.js";
 
 type Typed = Uint8Array | Uint16Array | Uint32Array | Int32Array | Float64Array;
 interface TypedConstructor<T extends Typed> {
@@ -85,8 +86,7 @@ export class Charged {
   #bytes = 0;
   constructor(readonly charge: ByteCharge) {}
   take(bytes: number): void {
-    if (!this.charge.allocate(bytes))
-      throw new RangeError(`A ${String(bytes)}-byte aggregation growth was refused by its grant`);
+    if (!this.charge.allocate(bytes)) throw noRoom("aggregate", bytes, "more groups");
     this.#bytes += bytes;
   }
   give(bytes: number): void {
@@ -135,7 +135,7 @@ export class Charged {
   }
 }
 
-/** `hashNumber`'s scratch (one synchronous call; R23). */
+/** `hashNumber`'s scratch (one synchronous call). */
 const F64 = new Float64Array(1);
 const WORDS = new Int32Array(F64.buffer);
 const TWO32 = 4294967296;
@@ -251,7 +251,7 @@ const validityBytes = (count: number): number => 4 * ((count + 31) >>> 5);
 /** One key column → dense value ids. */
 interface KeyColumn {
   readonly count: number;
-  growthBytes(key: Vector, rows: number, selection?: Selection | null): number;
+  growthBytes(key: Vector, rows: number, selection?: Selection | null, tight?: boolean): number;
   lookup(key: Vector, row: number, encode: (key: Vector, row: number) => Uint8Array): number;
   /** What an int32 key column did (diagnostics, tests): its modes and moves between them. */
   readonly history?: ReadonlySet<Int32KeyEvent>;
@@ -465,7 +465,7 @@ function assignDirectF64Selected(
 
 /**
  * bool, float4, float8 keys: direct-mapped int32 array while flat f64 keys are exact int32s in
- * a compact range (matching S01 DOUBLE PRECISION IDs with one array load and zero hashing),
+ * a compact range (one array load and zero hashing for integer-valued DOUBLE PRECISION IDs),
  * falling back cleanly to f64 open addressing for fractional, NaN, ±Infinity, or wide keys.
  */
 class NumberKeys implements KeyColumn {
@@ -1818,9 +1818,8 @@ class Int64Keys implements KeyColumn {
         value = data.values.values[index] ?? 0;
       } else {
         const words = int64Words(data.values.values);
-        const low = words[2 * index] ?? 0;
-        const high = words[2 * index + 1] ?? 0;
-        value = high * TWO32 + (low >>> 0);
+        // The low word as it is, the high one with the value's sign.
+        value = ((words[2 * index + 1] ?? 0) | 0) * TWO32 + (words[2 * index] ?? 0);
         if (value > MAX_SAFE || value < -MAX_SAFE) return -1;
       }
       const slotVals = this.#safeSlotVals;
@@ -1842,8 +1841,9 @@ class Int64Keys implements KeyColumn {
       high = h | 0;
     } else {
       const words = int64Words(data.values.values);
-      low = words[2 * index] ?? 0;
-      high = words[2 * index + 1] ?? 0;
+      // Signed, as the table keeps them: an unsigned word of 2^31 or more equals none of its words.
+      low = (words[2 * index] ?? 0) | 0;
+      high = (words[2 * index + 1] ?? 0) | 0;
     }
     let slot = hashWords(low, high) & this.#mask;
     for (;;) {
@@ -2315,12 +2315,20 @@ class Int64Keys implements KeyColumn {
 /** Bytes per id in one arena: id i is `bytes[starts[i] … starts[i + 1])`. */
 /** Variable-length key bytes by id (exported for its direct test). */
 export class ByteArena {
-  growthBytes(groups: number, bytes: number): number {
+  /** `tight`: the next growth is one buffer of what is asked and a quarter, not a 2-4x step. */
+  growthBytes(groups: number, bytes: number, tight = false): number {
+    this.#fit = tight && bytes > this.bytes.length ? bytes + Math.ceil(bytes / 4) : 0;
     return (
       arrayGrowth(this.starts.length, groups + 1, 4) +
-      (bytes > this.bytes.length ? arrayGrowth(this.bytes.length, Math.max(4096, bytes), 1) : 0)
+      (bytes <= this.bytes.length
+        ? 0
+        : this.#fit > 0
+          ? this.#fit
+          : arrayGrowth(this.bytes.length, Math.max(4096, bytes), 1))
     );
   }
+  /** The size the next growth takes when the last bound asked for was tight, else 0. */
+  #fit = 0;
 
   bytes: Uint8Array;
   starts: Int32Array;
@@ -2345,7 +2353,9 @@ export class ByteArena {
       // 2× while small, 4× from LARGE_ARRAY bytes: fewer copies of a large arena.
       const next = this.memory.make(
         Uint8Array,
-        Math.max(4096, grownCapacity(this.bytes.length, at + length)),
+        this.#fit > 0
+          ? Math.max(this.#fit, at + length)
+          : Math.max(4096, grownCapacity(this.bytes.length, at + length)),
       );
       next.set(this.bytes.subarray(0, at));
       this.memory.give(this.bytes.byteLength);
@@ -2353,7 +2363,7 @@ export class ByteArena {
       this.view = new DataView(next.buffer);
     }
     const bytes = this.bytes;
-    if (length > 64) bytes.set(source.subarray(start, end), at);
+    if (length > SHORT_COPY_BYTES) bytes.set(source.subarray(start, end), at);
     else if (view === undefined)
       for (let b = 0; b < length; b++) bytes[at + b] = source[start + b] ?? 0;
     else {
@@ -2437,7 +2447,7 @@ class ByteKeys implements KeyColumn {
     }
   }
 
-  growthBytes(key: Vector, rows: number): number {
+  growthBytes(key: Vector, rows: number, selection?: Selection | null, tight = false): number {
     if (key.form === "dictionary") {
       const sameId = this.#dictionaryId === key.dictionaryId;
       const dictLen = key.dictionary.length;
@@ -2451,7 +2461,11 @@ class ByteKeys implements KeyColumn {
       return (
         arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
         arrayGrowth(this.#hashes.length, groups, 4, true) +
-        this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + addedPayload) +
+        this.#arena.growthBytes(
+          groups,
+          (this.#arena.starts[this.count] ?? 0) + addedPayload,
+          tight,
+        ) +
         transGrowth
       );
     }
@@ -2459,7 +2473,11 @@ class ByteKeys implements KeyColumn {
     return (
       arrayGrowth(this.#slotTags.length, 2 * groups, 5, true) +
       arrayGrowth(this.#hashes.length, groups, 4, true) +
-      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + payloadBytes(key))
+      this.#arena.growthBytes(
+        groups,
+        (this.#arena.starts[this.count] ?? 0) + payloadBytes(key, selection),
+        tight,
+      )
     );
   }
 
@@ -3377,14 +3395,14 @@ class EncodedKeys implements KeyColumn {
     }
   }
 
-  growthBytes(key: Vector, rows: number): number {
+  growthBytes(key: Vector, rows: number, selection?: Selection | null, tight = false): number {
     const groups = this.count + rows,
-      payload = payloadBytes(key),
+      payload = payloadBytes(key, selection),
       encoded = 64 * (payload + rows * 16);
     return (
       this.#slots.growthBytes(groups) +
       this.#idColumns.growthBytes(groups) +
-      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + encoded) +
+      this.#arena.growthBytes(groups, (this.#arena.starts[this.count] ?? 0) + encoded, tight) +
       this.#values.growthBytes(groups, payload) +
       arrayGrowth(this.#batch.writer.bytes.length, encoded, 1, true) +
       arrayGrowth(this.#batch.offsets.length, rows + 1, 4, true)
@@ -3415,7 +3433,7 @@ class EncodedKeys implements KeyColumn {
     while (from < count) {
       const result = encodeKeyBatch("equality", columns, { length, selection }, this.#batch, from);
       if (!result.done && result.encoded === 0)
-        throw new RangeError("A group key's encoding was refused by its grant");
+        throw noRoom("aggregate", result.requiredBytes, "a group's key");
       const writerBytes = this.#batch.writer.bytes;
       const writerOffsets = this.#batch.offsets;
       const view = new DataView(writerBytes.buffer, writerBytes.byteOffset, writerBytes.byteLength);
@@ -3485,6 +3503,31 @@ function keyColumnFor(type: PhysicalType, memory: Charged): KeyColumn {
   )
     return new ByteKeys(memory);
   return new EncodedKeys(type, memory);
+}
+
+/** One row of a fixed-width key in every form a key column sizes itself by. */
+function oneRowKeys(type: PhysicalType): Vector[] {
+  const layout = layoutOf(type);
+  const flat = (data: VectorData): FlatVector => ({
+    form: "flat",
+    type,
+    length: 1,
+    validity: null,
+    data,
+  });
+  const values: FlatVector[] = [];
+  if (layout === "bool") values.push(flat({ layout, values: new Uint8Array(1) }));
+  else if (layout === "i32") values.push(flat({ layout, values: new Int32Array(1) }));
+  else if (layout === "f32") values.push(flat({ layout, values: new Float32Array(1) }));
+  else if (layout === "f64") values.push(flat({ layout, values: new Float64Array(1) }));
+  else if (layout === "fixed16") values.push(flat({ layout, bytes: new Uint8Array(16) }));
+  else if (layout === "int64")
+    values.push(
+      flat({ layout, values: { repr: "safe", values: new Float64Array(1) } }),
+      flat({ layout, values: { repr: "int64", values: new BigInt64Array(1) } }),
+    );
+  else throw new TypeError(`A ${type.kind} key has no fixed width`);
+  return values.flatMap((value) => [value, { form: "constant", type, length: 1, value }]);
 }
 
 /** Most slots of the direct-mapped composite table (2^16 group-id slots, 256 KiB). */
@@ -5484,14 +5527,35 @@ export class GroupTable {
   }
 
   /** Includes all new buffers and within-batch geometric resize overlap. */
-  growthBytes(keys: readonly Vector[], rows: number, selection?: Selection | null): number {
+  growthBytes(
+    keys: readonly Vector[],
+    rows: number,
+    selection?: Selection | null,
+    tight = false,
+  ): number {
     let bytes = 4096 + (this.#tuple?.growthBytes(rows) ?? 0);
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c],
         key = keys[c];
       if (!column || !key) throw new RangeError("Missing growth key");
-      bytes += column.growthBytes(key, rows, selection);
+      bytes += column.growthBytes(key, rows, selection, tight);
     }
+    return bytes;
+  }
+
+  /**
+   * The most `growthBytes` asks for the first row of a table over fixed-width keys, whatever that
+   * row holds. A dictionary's entries come on top of it: a row of one is passed as a constant.
+   */
+  firstRowBytes(): number {
+    let bytes = 4096 + (this.#tuple?.growthBytes(1) ?? 0);
+    this.#columns.forEach((column, c) => {
+      const type = this.keyTypes[c];
+      if (!type) throw new RangeError("Missing key type");
+      let most = 0;
+      for (const key of oneRowKeys(type)) most = Math.max(most, column.growthBytes(key, 1));
+      bytes += most;
+    });
     return bytes;
   }
 

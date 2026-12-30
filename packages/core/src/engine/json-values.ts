@@ -11,7 +11,8 @@ import {
 export class JsonNumber {
   readonly text: string;
 
-  constructor(source: string) {
+  /** `keepScale` keeps the zeros a fraction ends in, as PostgreSQL's JSONB does (`1.50`). */
+  constructor(source: string, keepScale = false) {
     const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(source);
     if (match === null) throw new SyntaxError("Invalid JSON number");
     const fraction = match[3] ?? "";
@@ -25,13 +26,13 @@ export class JsonNumber {
       throw new RangeError("JSON number exceeds the exact numeric digit limit");
     }
     if (digits.length === 0) {
-      this.text = "0";
+      this.text = keepScale && scale > 0 ? `0.${"0".repeat(scale)}` : "0";
       return;
     }
     if (digits.length - scale > MAX_SQL_NUMERIC_DIGITS) {
       throw new RangeError("JSON number exceeds the exact numeric digit limit");
     }
-    if (scale > 0) {
+    if (scale > 0 && !keepScale) {
       const trailing = /0+$/.exec(digits)?.[0].length ?? 0;
       const removed = Math.min(scale, trailing);
       digits = digits.slice(0, digits.length - removed);
@@ -49,9 +50,9 @@ export class JsonNumber {
 
 /**
  * Strict, bounded JSON parsing. Native JSON.parse is used only to decode string tokens;
- * numeric tokens retain their exact text. Null-prototype objects safely admit __proto__ keys.
+ * numeric tokens retain their exact text (`JsonNumber`). Null-prototype objects safely admit __proto__ keys.
  */
-export function parseJsonValue(source: string): unknown {
+export function parseJsonValue(source: string, keepNumberScale = false): unknown {
   if (source.length > MAX_SQL_SCALAR_RESULT_CHARACTERS) {
     throw new RangeError("JSON document exceeds the scalar character limit");
   }
@@ -138,7 +139,7 @@ export function parseJsonValue(source: string): unknown {
     const matched = number.exec(source);
     if (matched === null) return fail();
     cursor = number.lastIndex;
-    return new JsonNumber(matched[0]);
+    return new JsonNumber(matched[0], keepNumberScale);
   };
   const result = value(0);
   whitespace();

@@ -488,11 +488,6 @@ export class ScalarByteDistinct {
     };
   }
 
-  /** Count-only fast path for scalar COUNT(DISTINCT): avoids writing `out.rows`. */
-  countNew(vector: Vector, length: number, rows: Selection | null): number {
-    return this.#run(vector, length, rows, null);
-  }
-
   /** Same first-new-row selection contract as DistinctSet, restricted to scalar byte COUNT.
    * When `countOnly` is true, records only `out.count` without writing `out.rows`. */
   filter(

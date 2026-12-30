@@ -26,7 +26,7 @@ export class NativeAuthority implements HeldLock {
   #current: HeldLock;
   readonly #held = new Set<HeldLock>();
   /** Removes each held lock's loss listener: a provider may keep its loss signal alive after a
-   * voluntary release (#84 round 5 review, P2: 24 releases left 24 listeners and 24 closed
+   * voluntary release (24 releases left 24 listeners and 24 closed
    * authorities reachable). */
   readonly #unwatch = new Map<HeldLock, () => void>();
   #identity: OwnerIdentity;
@@ -57,7 +57,7 @@ export class NativeAuthority implements HeldLock {
       return;
     }
     // On the provider's signal's owned follower: whatever another listener of the provider's
-    // signal does with its event, this one runs (#84 round 4 review).
+    // signal does with its event, this one runs.
     this.#unwatch.set(lock, followAbort(lock.lost, lost));
   }
   /** Releases `lock` and stops watching it. */

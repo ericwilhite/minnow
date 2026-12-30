@@ -1,6 +1,18 @@
 import { ReservedGrant } from "./admission.js";
 /** The result sink has no buffers before the plan's atomic whole-minimum admission. */
 import { GrantClosedError, type Grant, type Loan } from "../memory/governor.js";
+import { ResultBuffers, type ResultAllocator } from "./result-buffer.js";
+
+/**
+ * The governor's own grants behind `grant`. A statement that waits names what it keeps
+ * (`WaitingHoldings.grants`), and the governor compares those with its grants: it does not know a
+ * wrapper, and takes the bytes behind one for those of work that still runs and will end.
+ */
+export function accountsOf(grant: Grant): readonly Grant[] {
+  if (grant instanceof DeferredGrant) return grant.inner === null ? [] : accountsOf(grant.inner);
+  if (grant instanceof ReservedGrant) return grant.accounts.flatMap(accountsOf);
+  return [grant];
+}
 
 export class DeferredGrant implements Grant {
   readonly spillable = true;
@@ -31,13 +43,8 @@ export class DeferredGrant implements Grant {
     this.#onClose = null;
     return target;
   }
-  /** Retention moves ordinary allocation from the installed account without exposing a stale
-   * target across a phase handoff. The synchronous callback must publish ownership atomically. */
-  adopt(take: (source: Grant, bytes: number) => boolean, bytes: number): boolean {
-    if (this.#closed || this.#target === null) return false;
-    return this.#target instanceof ReservedGrant
-      ? this.#target.adopt(take, bytes)
-      : take(this.#target, bytes);
+  get inner(): Grant | null {
+    return this.#target;
   }
   get held(): number {
     return this.#target?.held ?? 0;
@@ -48,6 +55,9 @@ export class DeferredGrant implements Grant {
   get loaned(): number {
     return this.#target?.loaned ?? 0;
   }
+  get lendable(): number | undefined {
+    return this.#target?.lendable;
+  }
   allocate(bytes: number): boolean {
     return this.#target?.allocate(bytes) ?? false;
   }
@@ -56,6 +66,12 @@ export class DeferredGrant implements Grant {
   }
   tryGrow(bytes: number): boolean {
     return this.#target?.tryGrow(bytes) ?? false;
+  }
+  makeRoom(bytes: number, signal?: AbortSignal): Promise<boolean> {
+    return this.#target?.makeRoom?.(bytes, signal) ?? Promise.resolve(false);
+  }
+  reclaimRoom(bytes: number, signal?: AbortSignal, required?: boolean): Promise<boolean> {
+    return this.#target?.reclaimRoom?.(bytes, signal, required) ?? Promise.resolve(false);
   }
   release(bytes: number): void {
     this.#target?.release(bytes);
@@ -76,4 +92,21 @@ export class DeferredGrant implements Grant {
     this.#target = null;
     this.#onClose = null;
   }
+}
+
+/** The result recipe of a runtime without a result sink (a modification's input, a scalar
+ * subquery): each owned value borrows its room from the lane admitted for delivering it. */
+export function deferredResultAllocator(
+  deferred: DeferredGrant,
+  signal?: AbortSignal,
+): ResultAllocator {
+  return async (bytes) => {
+    const loan = await deferred.borrow(bytes, signal);
+    try {
+      return new ResultBuffers(deferred, bytes, () => loan.repay());
+    } catch (error) {
+      loan.repay();
+      throw error;
+    }
+  };
 }

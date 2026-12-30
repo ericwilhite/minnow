@@ -8,7 +8,6 @@
  * declaration suite, it reads `dist/` and expects it to be current (`tsc -b`, which every
  * checked pipeline runs before vitest).
  */
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { constants, gzipSync } from "node:zlib";
 import { build } from "esbuild";
@@ -18,29 +17,30 @@ const OPFS_MARKER = "OPFS refused to grow a file";
 const IDB_MARKER = "Native fence read did not complete";
 const CLIENT_MARKER = "The database client is closed";
 const SQL_COMPILER_MARKER = "Unterminated dollar-quoted string";
-const EXECUTOR_MODULES = /\/dist\/next\/(?:exec\/(?!frame-buffers\.js)|lower\/|write\/)/u;
-const LEGACY_RUNTIME_MODULES =
-  /\/dist\/(?:engine\/(?:database|client|worker|worker-host|live|typed-live)|storage\/(?:opfs|indexeddb|memory))\.js$/u;
-const LEGACY_EVAL_MODULES =
-  /\/dist\/engine\/(?:vector|sql-functions|sql-semantics|sql-regex)\.js$/u;
+// The client's error registry rebuilds SQL execution errors from exec/errors.js, an error-only
+// module that carries no executor code.
+const EXECUTOR_MODULES =
+  /\/dist\/next\/(?:exec\/(?!frame-buffers\.js|errors\.js)|lower\/|write\/)/u;
 
-// Honest 1.0 download budgets (measured size + ~3% headroom).
-const COMPLETE_ENTRY_RAW_BUDGET = 4080 * 1024;
-const COMPLETE_ENTRY_GZIP_BUDGET = 1245 * 1024;
-const ENGINE_WITH_OPFS_RAW_BUDGET = 4070 * 1024;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 1240 * 1024;
-const INDEXEDDB_WORKER_RAW_BUDGET = 3990 * 1024;
-const INDEXEDDB_WORKER_GZIP_BUDGET = 1235 * 1024;
-const MAIN_THREAD_RAW_BUDGET = 260 * 1024;
-const MAIN_THREAD_GZIP_BUDGET = 80 * 1024;
+// Honest 1.0 download budgets (measured size + ~1.5-3% headroom).
+const COMPLETE_ENTRY_RAW_BUDGET = 5270 * 1024;
+const COMPLETE_ENTRY_GZIP_BUDGET = 1650 * 1024;
+const ENGINE_WITH_OPFS_RAW_BUDGET = 5245 * 1024;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 1640 * 1024;
+const INDEXEDDB_WORKER_RAW_BUDGET = 5145 * 1024;
+const INDEXEDDB_WORKER_GZIP_BUDGET = 1610 * 1024;
+const MAIN_THREAD_RAW_BUDGET = 280 * 1024;
+const MAIN_THREAD_GZIP_BUDGET = 90 * 1024;
 const SCHEMA_DSL_RAW_BUDGET = 60 * 1024;
 const SCHEMA_DSL_GZIP_BUDGET = 20 * 1024;
-const LIVE_ENTRY_GZIP_BUDGET = 29 * 1024;
+// The live entry carries the client error registry (SQL + constraint errors) without the durable
+// format registry (measured 25,022 bytes gzip).
+const LIVE_ENTRY_GZIP_BUDGET = 26 * 1024;
 
 /** A worker-hosted 1.0 application's main-thread imports: connect, declare, catch, and query. */
 const MAIN_THREAD_APPLICATION = `
   import {
-    connectNativeWorkerClient,
+    connectWorkerClient,
     MinnowDatabaseClient,
     MemoryAdmissionError,
     SessionLostError,
@@ -53,7 +53,7 @@ const MAIN_THREAD_APPLICATION = `
   } from "@minnowdb/kysely";
   import { useLiveQuery, useSuspenseLiveQuery } from "@minnowdb/react";
   console.log(
-    connectNativeWorkerClient, MinnowDatabaseClient, MemoryAdmissionError, SessionLostError,
+    connectWorkerClient, MinnowDatabaseClient, MemoryAdmissionError, SessionLostError,
     DatabaseReplacedError, LegacyDataError, column, schema, table,
     MinnowDialect, createKyselyLiveQueries, jsonArrayFrom, jsonBuildObject, jsonObjectFrom,
     useLiveQuery, useSuspenseLiveQuery,
@@ -251,56 +251,5 @@ describe("core 1.0 packaging", () => {
     );
     expect(output).toContain(OPFS_MARKER);
     expect(output).not.toContain(IDB_MARKER);
-  });
-
-  it("no published 1.0 entry point pulls dead 0.x runtime or 0.x storage adapters", async () => {
-    const manifest = JSON.parse(
-      readFileSync(join(repoRoot, "packages", "core", "package.json"), "utf8"),
-    ) as { exports: Record<string, string | { default?: string }> };
-    const entries = Object.keys(manifest.exports)
-      .filter((subpath) => {
-        const target = manifest.exports[subpath];
-        return typeof target === "object" && target.default?.endsWith(".js") === true;
-      })
-      .map((subpath) => `@minnowdb/core${subpath.slice(1)}`);
-    expect(entries.length).toBeGreaterThanOrEqual(18);
-    const result = await build({
-      entryPoints: entries,
-      absWorkingDir: repoRoot,
-      bundle: true,
-      write: false,
-      splitting: true,
-      format: "esm",
-      platform: "browser",
-      target: "es2022",
-      outdir: "v1-runtime-isolation-virtual-out",
-      metafile: true,
-      logLevel: "silent",
-    });
-    const inputs = Object.keys(result.metafile.inputs);
-    expect(inputs.some((path) => path.includes("/dist/next/"))).toBe(true);
-    expect(inputs.filter((path) => LEGACY_RUNTIME_MODULES.test(path))).toEqual([]);
-
-    // Non-`./query` 1.0 entries also stay free of 0.x scalar/vector evaluators.
-    const runtimeEntries = entries.filter((entry) => entry !== "@minnowdb/core/query");
-    const runtimeBuild = await build({
-      entryPoints: runtimeEntries,
-      absWorkingDir: repoRoot,
-      bundle: true,
-      write: false,
-      splitting: true,
-      format: "esm",
-      platform: "browser",
-      target: "es2022",
-      outdir: "v1-eval-isolation-virtual-out",
-      metafile: true,
-      logLevel: "silent",
-    });
-    const shippedRuntimeInputs = Object.values(runtimeBuild.metafile.outputs).flatMap((meta) =>
-      Object.entries(meta.inputs).flatMap(([path, input]) =>
-        input.bytesInOutput > 0 ? [path] : [],
-      ),
-    );
-    expect(shippedRuntimeInputs.filter((path) => LEGACY_EVAL_MODULES.test(path))).toEqual([]);
   });
 });

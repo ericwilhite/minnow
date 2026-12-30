@@ -1,5 +1,5 @@
-/** Real compiled body inputs, row rules, accepted images and native writes under the B6
- * controller. SQL dispatch remains disabled until the joint ordering/FK campaign passes. */
+/** Real compiled body inputs, row rules, accepted images and native writes under the body
+ * controller. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";

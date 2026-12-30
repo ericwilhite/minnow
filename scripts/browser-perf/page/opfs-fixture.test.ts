@@ -3,6 +3,8 @@ import { afterAll, expect, it } from "vitest";
 import { MemoryOpfs } from "../../../packages/core/src/testing/opfs-shim.js";
 import { seedsFor } from "../../../packages/core/src/testing/seeds.js";
 import { createReach, NATIVE_FIXTURE_REACH } from "../../../packages/core/src/testing/reach.js";
+import { encodeLogHeader } from "../../../packages/core/src/next/format/log-frame.js";
+import { LOG_HEADER_SLOT_BYTES } from "../../../packages/core/src/next/storage/contract.js";
 import { createOpfsBackend } from "../../../packages/core/src/next/storage/opfs.js";
 import { encodeRootSlot } from "../../../packages/core/src/next/storage/root-slot.js";
 import { SimLocks } from "../../../packages/core/src/next/storage/sim-disk.js";
@@ -19,9 +21,21 @@ for (const seed of seedsFor("native-export-fixture", [0xb2d3, 0xb2d4]))
           const shim = new MemoryOpfs(),
             locks = new SimLocks(),
             root = new TextEncoder().encode('{"extents":[]}');
+          const log = new Uint8Array(2 * LOG_HEADER_SLOT_BYTES);
+          log.set(
+            encodeLogHeader({
+              salt: 1,
+              generation: 1,
+              ackEnd: 0,
+              ackChain: 1,
+              ackLsn: 0,
+              rootSequence: 1,
+            }),
+            0,
+          );
           const source = new Map<string, Uint8Array>([
             ["data", data],
-            ["log", new Uint8Array()],
+            ["log", log],
             ["root-0", encodeRootSlot(1, root)],
             ["root-1", new Uint8Array()],
           ]);

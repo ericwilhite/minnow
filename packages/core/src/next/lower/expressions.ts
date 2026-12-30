@@ -13,17 +13,31 @@ import { invalidNumericTarget } from "../../engine/catalog-ddl-sources.js";
  * expressions. Names resolve through a `Scope`; types follow PostgreSQL (lower/coerce.ts).
  */
 import type { CatalogView } from "../access/catalog.js";
-import { NON_STRICT_FUNCTIONS, VOLATILE_FUNCTIONS, sqlTypeOf } from "../ir/functions.js";
+import {
+  explicitCastAllowed,
+  NON_STRICT_FUNCTIONS,
+  VOLATILE_FUNCTIONS,
+  sqlTypeOf,
+} from "../ir/functions.js";
 import { parseSqlJsonPath } from "../ir/json-path.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
-import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
+import { operandsOf } from "../ir/operands.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
+import type {
+  BinaryOperator,
+  CompiledQuery,
+  Expression,
+  PredicateOperator,
+} from "../../plan/model.js";
 import {
   decorrelatedOriginOf,
   isAggregateCall,
-  isC11NumericCast,
   isUnaryMinus,
+  FLOAT_KEY,
+  OPERATOR_CHAIN,
   isUnboundedVarcharNode,
+  isOrderedSet,
+  orderedSetOverError,
 } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import { timestampLiteralSources } from "../../date-value.js";
@@ -31,13 +45,14 @@ import { parseDate, parseIntervalFields, timestampFromDate } from "../temporal.j
 import { parseTimestampLiteral } from "./timestamp-literals.js";
 import {
   baseType,
+  canImplicitlyCast,
   isChar,
   coerce,
   commonType,
   comparisonType,
   listCommonType,
-  markC11LoweredCast,
   nameOf,
+  noSuchCall,
   operandName,
   rememberOrderCastTag,
   rememberOrderOrigin,
@@ -48,7 +63,29 @@ import {
   type Typed,
   arrayElementType,
   typedAs,
+  type Callee,
 } from "./coerce.js";
+import {
+  asColumn,
+  caseFunction,
+  collatable,
+  collatingOf,
+  collationOf,
+  joinCollations,
+  namedCollation,
+  NO_COLLATION,
+  withCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
+import { ChainFolder } from "./chains.js";
+import {
+  lowerDocumentCall,
+  lowerJsonbConcat,
+  lowerJsonbDelete,
+  type Call,
+} from "./document-functions.js";
+import { lowerArrayCall } from "./array-functions.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   boolLiteral,
@@ -74,6 +111,15 @@ export type SubqueryRequest =
       readonly cmp: "=" | "<>" | "<" | "<=" | ">" | ">=";
       readonly quantifier: "any" | "all";
       /** The operator PostgreSQL's 42883 names: NOT IN (subquery) is NOT (x = ANY (subquery)). */
+      readonly named?: "=";
+    }
+  | {
+      /** `(a, b) op ANY|ALL (subquery)`; the subquery reads no row of this scope. */
+      readonly kind: "rows";
+      readonly block: CompiledQuery;
+      readonly tests: readonly Collated[];
+      readonly cmp: "=" | "<>" | "<" | "<=" | ">" | ">=";
+      readonly quantifier: "any" | "all";
       readonly named?: "=";
     };
 
@@ -114,7 +160,12 @@ export interface ExpressionState {
   volatile: boolean;
   /** Stable explicit casts are legal in queries/defaults but not stored generation. */
   stable?: boolean;
+  /** `clock_timestamp()` was read: one value for all rows is not what PostgreSQL gives. */
+  advancingClock?: boolean;
   sequences: boolean;
+  /** What the inputs of the expression being lowered give it (`lowerExpression`); undefined
+   * outside one. */
+  collating?: Collating | undefined;
   /** Set when any expression lowered in the current query block carries a decorrelated origin. */
   sawDecorrelated?: boolean;
   /**
@@ -125,8 +176,15 @@ export interface ExpressionState {
 }
 
 function requestSubquery(request: SubqueryRequest, scope: Scope, state: ExpressionState): Typed {
-  if (scope.subquery !== undefined) return scope.subquery(request, scope);
-  if (state.subquery !== undefined) return state.subquery(request, scope);
+  // Expressions inside the subquery are none of this expression's inputs.
+  const outer = state.collating;
+  state.collating = undefined;
+  try {
+    if (scope.subquery !== undefined) return scope.subquery(request, scope);
+    if (state.subquery !== undefined) return state.subquery(request, scope);
+  } finally {
+    state.collating = outer;
+  }
   throw unsupported("subquery", "a subquery here");
 }
 
@@ -153,9 +211,6 @@ const QUANTIFIED: Readonly<
   "> ALL": { cmp: ">", quantifier: "all" },
   ">= ALL": { cmp: ">=", quantifier: "all" },
 };
-
-/** A typed value with the explicit collation a `COLLATE` gave it (C8). */
-export type Collated = Typed & { readonly collation?: string };
 
 const BOOL: PhysicalType = { kind: "bool" };
 const CHAR: PhysicalType = { kind: "text", fixed: true };
@@ -225,9 +280,14 @@ const FUNCTION_NAMES: Readonly<Record<string, string>> = {
   QUOTE_IDENT: "quote_ident",
   NUM_NONNULLS: "num_nonnulls",
   NUM_NULLS: "num_nulls",
+  MINNOW_LIKE_ESCAPE: "like_escape",
   MINNOW_REGEX_MATCH: "regex_match",
   REGEXP_SUBSTR: "regexp_substr",
   REGEXP_REPLACE: "regexp_replace",
+  JSON_TYPEOF: "json_typeof",
+  JSONB_TYPEOF: "jsonb_typeof",
+  JSON_ARRAY_LENGTH: "json_array_length",
+  JSONB_ARRAY_LENGTH: "jsonb_array_length",
   JSON_VALUE: "json_value",
   JSON_QUERY: "json_query",
   JSON_EXISTS: "json_exists",
@@ -256,8 +316,20 @@ const BINARY_FUNCTIONS: Readonly<Record<string, string>> = {
   "%": "mod",
 };
 
+const CONCATENATION: Callee = { kind: "operator", name: "||" };
+
+/**
+ * PostgreSQL's names of functions the table has under others. TRIM and EXTRACT have a grammar of
+ * their own, which PostgreSQL makes a call of the function in its own schema.
+ */
+const POSTGRES_NAMES: Readonly<Record<string, string>> = {
+  DIV: "div",
+  TRIM: "pg_catalog.btrim",
+  EXTRACT: "pg_catalog.extract",
+};
+
 /** The type a CAST target literal names (`"number-integer"` + `declaredTypeName`, …). */
-export function castTargetType(
+function castTargetType(
   target: Expression,
   catalog?: import("../access/catalog.js").CatalogView,
 ): PhysicalType {
@@ -331,7 +403,9 @@ function numberLiteral(value: number, exactText: string | undefined, decimal: bo
     const expr =
       integerLiteral(whole, { kind: "int32", bits: 32 }) ??
       integerLiteral(whole, { kind: "int64" });
-    if (expr !== null) return { expr, nullable: false, big: false };
+    // A constant that no JavaScript number holds is a bigint in the result.
+    const big = !Number.isSafeInteger(Number(whole));
+    if (expr !== null) return { expr, nullable: false, big };
   }
   const parsed = parseDecimalText(text);
   if (parsed === null) throw new PlanningError(`invalid numeric constant ${text}`, "22P02");
@@ -419,6 +493,16 @@ function parseIntervalFromDomainValue(value: unknown): ScalarExpr {
   return parseNativeInterval(String(stripDomainPrefix(value)));
 }
 
+/** A DATE constant: the ISO spelling is read here, any other text (and its error) by the cast. */
+function dateConstant(text: string): ScalarExpr {
+  try {
+    return dateLiteral(parseDate(text));
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return { op: "cast", input: textLiteral(text), type: { kind: "date" } };
+  }
+}
+
 function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typed {
   const value = expression.value;
   if (value === null)
@@ -449,12 +533,7 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
         break;
       }
       case "date":
-        return { expr: dateLiteral(parseDate(text)), nullable: false, big: false };
-      case "json":
-      case "jsonb":
-        // JSON_TABLE literals have already crossed the shipped front end's
-        // normalizer. It cannot supply their original number spelling to the raw JSON core.
-        throw unsupported("function", "front-end materialized JSON without source spelling");
+        return { expr: dateConstant(text), nullable: false, big: false };
       case "interval": {
         return { expr: parseIntervalFromDomainValue(value), nullable: false, big: false };
       }
@@ -485,6 +564,22 @@ function lowerLiteral(expression: Extract<Expression, { kind: "literal" }>): Typ
   };
 }
 
+/** A JSON_TABLE cell's text as a value of its column: NULL where the type's input refuses it. */
+function jsonTableCell(input: Typed, type: PhysicalType, parameters: ParameterTypes): Typed {
+  try {
+    if (type.kind !== "json" || type.binary) return coerce(input, type, "assignment", parameters);
+    const { expr } = coerce(input, { kind: "json", binary: true }, "assignment", parameters);
+    const json: ScalarExpr =
+      expr.op === "literal"
+        ? { op: "literal", type, value: { ...expr.value, type } }
+        : { op: "cast", type, input: { op: "cast", type: { kind: "text" }, input: expr } };
+    return { expr: json, nullable: false, big: false };
+  } catch (error) {
+    if (!(error instanceof PlanningError) || !error.sqlState.startsWith("22")) throw error;
+    return { expr: nullLiteral(type), nullable: true, big: false };
+  }
+}
+
 function strictNullable(args: readonly Typed[]): boolean {
   return args.some((arg) => arg.nullable);
 }
@@ -495,9 +590,10 @@ export function callFunction(
   args: readonly Typed[],
   state: ExpressionState,
   nullable?: boolean,
+  callee?: Callee,
 ): Typed {
   if (fn === "nullif") return nullIf(args, state);
-  const resolved = resolveFunction(fn, args, state.parameters);
+  const resolved = resolveFunction(fn, args, state.parameters, callee);
   const coerced = args.map((arg, index) =>
     coerce(arg, resolved.args[index] ?? resolved.result, "implicit", state.parameters),
   );
@@ -531,13 +627,18 @@ export function callFunction(
   };
 }
 
+const callIn =
+  (state: ExpressionState): Call =>
+  (fn, args, nullable) =>
+    callFunction(fn, args, state, nullable);
+
 const INTEGER_FAMILY = new Set(["int2", "int4", "int8"]);
 const FLOAT_FAMILY = new Set(["float4", "float8"]);
 
 /**
  * NULLIF(a, b) as PostgreSQL types it (ir/functions.ts `NON_STRICT_FUNCTIONS`): compared in the
  * arguments' common type; the result is the first argument's type when both are integers or both
- * floats (PostgreSQL has cross-type `=` there), else the common type (review finding 9).
+ * floats (PostgreSQL has cross-type `=` there), else the common type.
  */
 function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
   const [first, second] = args;
@@ -583,7 +684,7 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
 
 /**
  * Folds integer `add`, `sub`, `mul`, `neg` over integer literals of the call's type when the
- * result fits it (constant folding after overload resolution, review finding 2). Anything that
+ * result fits it (constant folding after overload resolution). Anything that
  * would overflow, divide, or is not an integer literal stays a call, so the executor raises the
  * error PostgreSQL raises (22003).
  */
@@ -609,15 +710,14 @@ export function asBool(typed: Typed, state: ExpressionState): Typed {
   return coerce(typed, BOOL, "implicit", state.parameters);
 }
 
-/** The collation of compared operands: an explicit COLLATE on either side, else the default. */
-function collationOf(values: readonly Collated[]): Collation {
-  for (const value of values) if (value.collation !== undefined) return value.collation;
-  return null;
+/** The collation of compared operands. */
+function compared(values: readonly Collated[]): Collation {
+  return collationOf(values, "string comparison");
 }
 
 /**
  * Coerces `values` to their common type. Comparison operands (`compared`) use its base type, so a
- * constant compared with a VARCHAR(n) column stays text and is never truncated to n (finding 1).
+ * constant compared with a VARCHAR(n) column stays text and is never truncated to n.
  */
 function unify(
   values: readonly Typed[],
@@ -631,8 +731,8 @@ function unify(
     : commonType(values, what);
   const type = compared ? baseType(common) : common;
   // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators). PostgreSQL's
-  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule, which next/ doesn't have yet
-  // (divergence `in-list-over-columns`).
+  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule (transformAExprIn), which Minnow
+  // does not have yet.
   const param = compared && isChar(common) ? CHAR : type;
   return values.map((value) =>
     coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
@@ -656,24 +756,10 @@ function hasCommonType(values: readonly Typed[]): boolean {
   }
 }
 
-/** Whether `expr` reads a column (of any query level: the 0.x front end moves an enclosing
+/** Whether `expr` reads a column (of any query level: the front end moves an enclosing
  * query's values into the block reading them, so none is told apart here). */
 function readsColumn(expr: ScalarExpr): boolean {
-  if (expr.op === "column") return true;
-  for (const value of Object.values(expr) as unknown[]) {
-    if (Array.isArray(value)) {
-      for (const element of value as unknown[])
-        if (typeof element === "object" && element !== null) {
-          if ("op" in element && readsColumn(element as ScalarExpr)) return true;
-          if ("when" in element) {
-            const branch = element as { when: ScalarExpr; then: ScalarExpr };
-            if (readsColumn(branch.when) || readsColumn(branch.then)) return true;
-          }
-        }
-    } else if (typeof value === "object" && value !== null && "op" in value && "type" in value)
-      if (readsColumn(value as ScalarExpr)) return true;
-  }
-  return false;
+  return expr.op === "column" || operandsOf(expr).some(readsColumn);
 }
 
 /** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
@@ -715,6 +801,62 @@ function arrayItems(
   return { element: named, list };
 }
 
+/**
+ * A cast to `element[]`. Over an ARRAY constructor the cast is each item's, as PostgreSQL's
+ * transformArrayExpr has it: `ARRAY['1']::int[]` reads '1' as an integer, `ARRAY[]::int[]` has a
+ * type, and a nested constructor is cast the same way.
+ */
+function arrayCast(
+  operand: Expression,
+  element: PhysicalType,
+  scope: Scope,
+  state: ExpressionState,
+): Typed {
+  if (element.kind === "json") throw unsupported("function", "ARRAY of json");
+  const type: PhysicalType = { kind: "array", element: baseType(element) };
+  if (operand.kind === "call" && operand.name === "ARRAY") {
+    if (operand.arguments.length === 0)
+      return arrayCast({ kind: "literal", value: "{}" }, type.element, scope, state);
+    let nested = false;
+    const items = operand.arguments.map((item) => {
+      const typed =
+        item.kind === "call" && item.name === "ARRAY"
+          ? arrayCast(item, element, scope, state)
+          : lowerExpression(item, scope, state);
+      nested ||= typed.pending === undefined && typed.expr.type.kind === "array";
+      return typed;
+    });
+    return {
+      expr: {
+        op: "call",
+        fn: "array_construct",
+        args: items.map((item) => arrayItemCast(item, nested ? type : element, state).expr),
+        type,
+      },
+      nullable: false,
+      big: false,
+    };
+  }
+  return arrayItemCast(lowerExpression(operand, scope, state), { kind: "array", element }, state);
+}
+
+/** An explicit cast, refused here where the executor converts no such array. */
+function arrayItemCast(typed: Typed, type: PhysicalType, state: ExpressionState): Typed {
+  if (type.kind === "array") {
+    const from = typed.pending === undefined ? typed.expr.type : null;
+    const base: PhysicalType = { kind: "array", element: baseType(type.element) };
+    if (
+      !samePhysicalType(type, base) ||
+      (from !== null && explicitCastAllowed(from, base) && !canImplicitlyCast(from, base))
+    )
+      throw unsupported(
+        "function",
+        `a cast ${from === null ? "" : `from ${operandName(from)} `}to ${operandName(type)}, except over an ARRAY constructor`,
+      );
+  }
+  return coerce(typed, type, "explicit", state.parameters);
+}
+
 const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">> = {
   "=": "=",
   "!=": "<>",
@@ -727,7 +869,7 @@ const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">
 
 /**
  * A front-end condition node (an expression's, or a WHERE / HAVING / ON predicate) as a bool
- * expression. The 0.x negation pass rewrites `NOT (x op y)` into `x op' y` and marks the condition
+ * expression. The front end's negation pass rewrites `NOT (x op y)` into `x op' y` and marks the condition
  * and its left operand (`rewriteSource` "negated"): a rebuild after a subquery's second pass keeps
  * the operand, a USING join's merge of the operand keeps the condition. The operand's mark counts
  * only outside a NOT: a De Morgan rewrite that fails on another branch (`NOT (i = s AND b)`) keeps
@@ -813,6 +955,14 @@ export function lowerCondition(
 ): Typed {
   const quantified = QUANTIFIED[operator];
   if (quantified !== undefined && right.kind === "subquery") {
+    if (left.kind === "list") {
+      const tests = left.items.map((item) => lowerExpression(item, scope, state));
+      return requestSubquery(
+        { kind: "rows", block: right.block, tests, ...quantified },
+        scope,
+        state,
+      );
+    }
     const test = lowerExpression(left, scope, state);
     return requestSubquery(
       { kind: "quantified", block: right.block, test, ...quantified },
@@ -847,7 +997,7 @@ export function lowerCondition(
       quantified.cmp,
     );
     const coercedLeft = coerce(l, common, "implicit", state.parameters);
-    const collation = collationOf([l, r]);
+    const collation = compared([l, r]);
     const args: ScalarExpr[] = [coercedLeft.expr, r.expr, textLiteral(quantified.cmp)];
     if (collation !== null && collation !== "C" && collation !== "default")
       args.push(textLiteral(collation));
@@ -873,7 +1023,7 @@ export function lowerCondition(
         cmp,
         left: a.expr,
         right: b.expr,
-        collation: collationOf([l, r]),
+        collation: compared([l, r]),
         type: BOOL,
       },
       nullable: a.nullable || b.nullable,
@@ -989,7 +1139,7 @@ export function lowerCondition(
         const elemType = (multiArray.expr.type as Extract<PhysicalType, { kind: "array" }>).element;
         const common = comparisonType([arg, typedAs(elemType)], state.parameters, cmp);
         const coercedLeft = coerce(arg, common, "implicit", state.parameters);
-        const collation = collationOf([arg, ...items]);
+        const collation = compared([arg, ...items]);
         const args: ScalarExpr[] = [coercedLeft.expr, multiArray.expr, textLiteral(cmp)];
         if (collation !== null && collation !== "C" && collation !== "default")
           args.push(textLiteral(collation));
@@ -1013,7 +1163,7 @@ export function lowerCondition(
       // without one, each item compared on its own, OR-ed (AND-ed for NOT IN) in list order, so
       // an item without an operator is that pair's 42883 ("operator does not exist").
       // PostgreSQL also compares an item that reads a column of this query on its own when a
-      // common type exists; next/ does not yet (next-parity-gaps.md "IN lists over columns").
+      // common type exists; Minnow does not yet.
       // A list of constants only (no item reads a column) is compared in its common type
       // without a length or scale (select_common_type without a context, `listCommonType`): the
       // array PostgreSQL builds, whose refusal names that type (`j IN ('1', '1')` is json = json).
@@ -1032,25 +1182,45 @@ export function lowerCondition(
             negated: operator === "NOT IN",
             arg: left.expr,
             list: each.map((item) => item.expr),
-            collation: collationOf([arg, ...items]),
+            collation: compared([arg, ...items]),
             type: BOOL,
           },
           nullable: left.nullable || each.some((item) => item.nullable),
           big: false,
         };
       }
-      if (!array && !hasCommonType([arg, ...items])) {
-        const each = items.map((item) => {
+      // An untyped NULL beside a column: each comparison types its own operands, so
+      // `NULL IN (id, 'x')` never reads 'x' as an integer. The constants, when there are more
+      // than one, are still one array of their common type (`NULL IN (id, 1, 'x')` is 22P02).
+      const alone = !array && arg.pending?.kind === "null" && items.length > 1;
+      if (alone || (!array && !hasCommonType([arg, ...items]))) {
+        const constants = alone ? items.filter((item) => !readsColumn(item.expr)) : [];
+        const shared = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
+        const each = items.map((listed) => {
+          const item =
+            shared !== null && constants.includes(listed)
+              ? coerce(listed, shared, "implicit", state.parameters)
+              : listed;
           const [a, b] = unify([arg, item], state, cmp, true) as [Typed, Typed];
+          const collation = compared([arg, item]);
           return {
-            expr: {
-              op: "compare",
-              cmp,
-              left: a.expr,
-              right: b.expr,
-              collation: collationOf([arg, item]),
-              type: BOOL,
-            } satisfies ScalarExpr,
+            expr: (alone
+              ? {
+                  op: "inList",
+                  negated: operator === "NOT IN",
+                  arg: a.expr,
+                  list: [b.expr],
+                  collation,
+                  type: BOOL,
+                }
+              : {
+                  op: "compare",
+                  cmp,
+                  left: a.expr,
+                  right: b.expr,
+                  collation,
+                  type: BOOL,
+                }) satisfies ScalarExpr,
             nullable: a.nullable || b.nullable,
           };
         });
@@ -1068,7 +1238,7 @@ export function lowerCondition(
           negated: operator === "NOT IN",
           arg: first.expr,
           list: rest.map((item) => item.expr),
-          collation: collationOf([arg, ...items]),
+          collation: compared([arg, ...items]),
           type: BOOL,
         },
         nullable: first.nullable || rest.some((item) => item.nullable),
@@ -1116,7 +1286,7 @@ export function lowerCondition(
           arg: arg.expr,
           pattern: pattern.expr,
           escape: escape ?? null,
-          collation: collationOf([arg, pattern]),
+          collation: compared([arg, pattern]),
           type: BOOL,
         },
         nullable: arg.nullable || pattern.nullable,
@@ -1288,17 +1458,29 @@ function lowerCall(
       );
     }
     case "DATE_ADD": {
-      const [value, , elapsed] = args;
-      const source = elapsed === undefined ? undefined : intervalArithmeticSource(elapsed);
-      if (source === undefined || value === undefined)
-        throw unsupported("function", "date_add without operator provenance");
-      return callFunction(
-        source.subtract ? "sub" : "add",
-        [
-          lowerExpression(value, scope, state),
-          { expr: parseNativeInterval(source.text), nullable: false, big: false },
-        ],
-        state,
+      // `ts + INTERVAL … - INTERVAL …` is one call inside the other, the first step innermost.
+      const steps: Array<NonNullable<ReturnType<typeof intervalArithmeticSource>>> = [];
+      let first: Expression = expression;
+      while (
+        first.kind === "call" &&
+        first.name === "DATE_ADD" &&
+        (first === expression ||
+          (scope.match?.(first) === undefined && decorrelatedOriginOf(first) === undefined))
+      ) {
+        const [value, , elapsed]: readonly Expression[] = first.arguments;
+        const source = elapsed === undefined ? undefined : intervalArithmeticSource(elapsed);
+        if (source === undefined || value === undefined)
+          throw unsupported("function", "date_add without operator provenance");
+        steps.push(source);
+        first = value;
+      }
+      steps.reverse();
+      return applySteps(lowerExpression(first, scope, state), steps, (value, step) =>
+        callFunction(
+          step.subtract ? "sub" : "add",
+          [value, { expr: parseNativeInterval(step.text), nullable: false, big: false }],
+          state,
+        ),
       );
     }
     case "CAST": {
@@ -1307,6 +1489,8 @@ function lowerCall(
         throw new PlanningError("Malformed CAST", "42601");
       const type = castTargetType(target, state.catalog),
         input = lowerExpression(operand, scope, state);
+      if (target.kind === "literal" && target.jsonTable === true)
+        return jsonTableCell(input, type, state.parameters);
       // enum_out can change after a label rename. Assignment coercion is distinct:
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;
@@ -1325,9 +1509,6 @@ function lowerCall(
         input.expr.type.fixed !== true &&
         (input.varchar === true || input.expr.type.maxLength !== undefined);
       const result = coerce(input, type, "explicit", state.parameters);
-      if (isC11NumericCast(target) && result.expr.op === "cast") {
-        markC11LoweredCast(result.expr);
-      }
       if (targetIsVarchar) {
         if (type.maxLength === undefined) {
           if (inputIsVarchar && input.expr.type.maxLength === undefined) {
@@ -1358,6 +1539,12 @@ function lowerCall(
         }
       }
       return result;
+    }
+    case "MINNOW_ARRAY_CAST": {
+      const [operand, target] = args;
+      if (operand === undefined || target === undefined)
+        throw new PlanningError("Malformed CAST", "42601");
+      return arrayCast(operand, castTargetType(target, state.catalog), scope, state);
     }
     case "ARRAY": {
       if (args.length === 0)
@@ -1444,8 +1631,20 @@ function lowerCall(
       );
       return { ...typed, nullable: true };
     }
+    case OPERATOR_CHAIN:
+      return lowerChain(args, scope, state);
+    case FLOAT_KEY: {
+      const [operand] = args;
+      if (operand === undefined) throw new PlanningError(`Malformed ${name}`, "42601");
+      const key = lowerExpression(operand, scope, state);
+      const number = ["int16", "int32", "int64", "decimal"].includes(key.expr.type.kind);
+      return number ? coerce(key, { kind: "float64" }, "explicit", state.parameters) : key;
+    }
     case "MINNOW_COLLATE": {
       const [operand, collation] = args;
+      // The value of a column the front end inlined: its COLLATE is the column's collation.
+      if (operand !== undefined && collation === undefined)
+        return asColumn(lowerExpression(operand, scope, state));
       if (
         operand === undefined ||
         collation?.kind !== "literal" ||
@@ -1458,25 +1657,23 @@ function lowerCall(
         "implicit",
         state.parameters,
       );
-      return {
-        ...typed,
-        collation: collation.value === "default" ? undefined : collation.value,
-      } as Collated;
+      return withCollation(typed, namedCollation(collation.value));
     }
     case "MINNOW_TIMESTAMP_TEXT": {
-      // Rendering wrapper of the current engine: a zoneless timestamp already renders bare.
+      // The front end's rendering wrapper: a zoneless timestamp already renders bare.
       const [operand] = args;
       if (operand === undefined) throw new PlanningError(`Malformed ${name}`, "42601");
       return lowerExpression(operand, scope, state);
     }
     case "MINNOW_TO_CHAR_LOCAL":
-      // Front-end wrapper for TO_CHAR over zoneless timestamp; next/ already tracks zoned=false.
+      // Front-end wrapper for TO_CHAR over zoneless timestamp; lowering already tracks zoned=false.
       return callFunction(
         "to_char",
         args.map((arg) => lowerExpression(arg, scope, state)),
         state,
       );
     case "CURRENT_TIMESTAMP":
+      if (expression.advancingClock === true) state.advancingClock = true;
       return {
         expr: { op: "param", slot: state.clock(), type: TIMESTAMPTZ },
         nullable: false,
@@ -1556,25 +1753,32 @@ function lowerCall(
       `aggregate function ${name.toLowerCase()} is not allowed here`,
       "42803",
     );
+  const lowered = args.map((arg) => lowerExpression(arg, scope, state));
+  const arrayCall = lowerArrayCall(name, lowered, state.parameters);
+  if (arrayCall !== undefined) return arrayCall;
+  const document = lowerDocumentCall(name, lowered, state.parameters, callIn(state));
+  if (document !== undefined) return document;
+  if (name === "MINNOW_DATE_ADD") return dateArithmetic("date_add", lowered, state);
+  if (name === "DATE_SUBTRACT") return dateArithmetic("date_subtract", lowered, state);
   const fn = isDatePart(expression) ? "date_part" : FUNCTION_NAMES[name];
   if (fn === undefined) throw unsupported("function", name.toLowerCase());
-  const lowered = args.map((arg) => lowerExpression(arg, scope, state));
+  const callee: Callee = {
+    kind: "function",
+    name: fn === "date_part" ? fn : (POSTGRES_NAMES[name] ?? fn),
+  };
   if (fn === "date_trunc" || fn === "extract") {
-    // The unit or field is text; PostgreSQL types the constant as text.
-    const [unit, ...rest] = lowered;
-    if (unit === undefined) throw new PlanningError(`${fn} needs a field`, "42601");
-    return callFunction(
-      fn,
-      [coerce(unit, { kind: "text" }, "implicit", state.parameters), ...rest],
-      state,
-    );
+    if (lowered.length === 0) throw new PlanningError(`${fn} needs a field`, "42601");
+    return callFunction(fn, lowered, state, undefined, callee);
   }
   if (fn === "concat_ws" || fn === "format") {
     const [first, ...rest] = lowered;
     if (first === undefined) throw new PlanningError(`${fn} needs an argument`, "42601");
+    const text: PhysicalType = { kind: "text" };
+    if (first.pending === undefined && !canImplicitlyCast(first.expr.type, text))
+      throw noSuchCall({ kind: "function", name: fn }, lowered, state.parameters);
     return callFunction(
       fn,
-      [coerce(first, { kind: "text" }, "implicit", state.parameters), ...rest],
+      [coerce(first, text, "implicit", state.parameters), ...rest],
       state,
       first.nullable,
     );
@@ -1592,11 +1796,48 @@ function lowerCall(
       }
     }
   }
+  if (fn === "quote_literal" && lowered[0] !== undefined && lowered.length === 1)
+    // PostgreSQL's quote_literal(anyelement) is quote_literal($1::text).
+    return callFunction(
+      fn,
+      [coerce(lowered[0], { kind: "text" }, "explicit", state.parameters)],
+      state,
+    );
   if (fn === "concat" || fn === "num_nonnulls" || fn === "num_nulls")
     return callFunction(fn, lowered, state, false);
   if (fn === "regexp_substr" || fn === "json_value" || fn === "json_query")
     return { ...callFunction(fn, lowered, state), nullable: true };
-  return callFunction(fn, lowered, state);
+  return callFunction(caseFunction(fn, lowered[0]), lowered, state, undefined, callee);
+}
+
+/**
+ * `date_add(value, interval)` and `date_subtract(value, interval)`: `value ± interval`, with the
+ * value as a TIMESTAMPTZ whatever datetime it is, as PostgreSQL's implicit casts make it.
+ */
+function dateArithmetic(
+  fn: "date_add" | "date_subtract",
+  args: readonly Typed[],
+  state: ExpressionState,
+): Typed {
+  const [value, interval, zone] = args;
+  const takes = (arg: Typed | undefined, type: PhysicalType): arg is Typed =>
+    arg !== undefined && (arg.pending !== undefined || canImplicitlyCast(arg.expr.type, type));
+  const instant: PhysicalType = { kind: "timestamp", zoned: true };
+  if (!takes(value, instant) || !takes(interval, { kind: "interval" }))
+    throw noSuchCall({ kind: "function", name: fn }, args, state.parameters);
+  if (zone !== undefined)
+    throw new PlanningError(
+      `${fn} with a time zone is not supported: every datetime is an instant in UTC`,
+      "0A000",
+    );
+  return callFunction(
+    fn === "date_add" ? "add" : "sub",
+    [
+      coerce(value, instant, "implicit", state.parameters),
+      coerce(interval, { kind: "interval" }, "implicit", state.parameters),
+    ],
+    state,
+  );
 }
 
 /** One front-end expression as a typed IR expression (pending values stay pending). */
@@ -1605,7 +1846,27 @@ export function lowerExpression(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
-  const result = lowerExpressionBody(expression, scope, state);
+  const outer = state.collating;
+  state.collating = undefined;
+  let result: Collated;
+  try {
+    const matched = scope.match?.(expression);
+    state.collating = NO_COLLATION;
+    result = matched ?? lowerExpressionBody(expression, scope, state);
+    // A column, a value computed below (a group key, an aggregate) and a subquery carry their own
+    // collation, and COLLATE sets it; any other expression has the one its inputs agree on.
+    if (
+      state.collating !== NO_COLLATION &&
+      matched === undefined &&
+      expression.kind !== "column" &&
+      expression.kind !== "subquery" &&
+      !(expression.kind === "call" && expression.name === "MINNOW_COLLATE")
+    )
+      result = withCollation(result, collatable(result.expr.type) ? state.collating : NO_COLLATION);
+  } finally {
+    state.collating = outer;
+  }
+  if (outer !== undefined) state.collating = joinCollations(outer, collatingOf(result));
   const decorrelated = decorrelatedOriginOf(expression);
   if (decorrelated !== undefined) {
     state.sawDecorrelated = true;
@@ -1614,13 +1875,105 @@ export function lowerExpression(
   return result;
 }
 
+/** `left operator right` for the operators above the comparisons. */
+function lowerOperator(
+  operator: BinaryOperator,
+  left: Collated,
+  right: Collated,
+  state: ExpressionState,
+): Collated {
+  if (operator === "||") {
+    const leftArray = left.expr.type.kind === "array",
+      rightArray = right.expr.type.kind === "array";
+    if (leftArray || rightArray) {
+      const fn =
+        (leftArray && rightArray) || left.pending !== undefined || right.pending !== undefined
+          ? "array_cat"
+          : leftArray
+            ? "array_append"
+            : "array_prepend";
+      try {
+        return callFunction(fn, [left, right], state);
+      } catch (error) {
+        // An element of another type: these are PostgreSQL's operators over anycompatible.
+        if (!(error instanceof PlanningError) || error.sqlState !== "42804") throw error;
+        throw noSuchCall(CONCATENATION, [left, right], state.parameters);
+      }
+    }
+    // text || anynonarray requires a text/unknown operand. An unknown next
+    // to JSONB/BYTEA selects that type's exact || overload, not textcat.
+    const textOperand = [left, right].some(
+      (v) => v.pending === undefined && v.expr.type.kind === "text",
+    );
+    const unknownOperand = left.pending !== undefined || right.pending !== undefined;
+    if (!textOperand) {
+      const document = lowerJsonbConcat(left, right, state.parameters, callIn(state));
+      if (document !== undefined) return document;
+      if (
+        (left.expr.type.kind === "bytes" &&
+          (right.expr.type.kind === "bytes" || right.pending !== undefined)) ||
+        (right.expr.type.kind === "bytes" && left.pending !== undefined)
+      )
+        throw unsupported("function", "BYTEA concatenation");
+      if (!unknownOperand) throw noSuchCall(CONCATENATION, [left, right], state.parameters);
+    }
+    const text: PhysicalType = { kind: "text" };
+    const asText = (value: Typed) =>
+      coerce(value, text, value.pending !== undefined ? "implicit" : "explicit", state.parameters);
+    return callFunction("textcat", [asText(left), asText(right)], state);
+  }
+  if (operator === "-") {
+    const document = lowerJsonbDelete(left, right, state.parameters, callIn(state));
+    if (document !== undefined) return document;
+  }
+  const fn = BINARY_FUNCTIONS[operator];
+  if (fn === undefined) throw unsupported("function", `the ${operator} operator`);
+  return callFunction(fn, [left, right], state, undefined, { kind: "operator", name: operator });
+}
+
+/** Steps lowered before a chain is folded: fewer would copy a long chain more often. */
+const CHAIN_STEPS = 64;
+
+/** `first` with each step applied to the value so far, folded so that a long chain is not deep. */
+function applySteps<Step>(
+  first: Collated,
+  steps: readonly Step[],
+  apply: (value: Collated, step: Step) => Collated,
+): Collated {
+  const folder = new ChainFolder();
+  let value = first;
+  for (const [index, step] of steps.entries()) {
+    value = apply(value, step);
+    if (index % CHAIN_STEPS === CHAIN_STEPS - 1)
+      value = { ...value, expr: folder.shallow(value.expr) };
+  }
+  return steps.length < CHAIN_STEPS ? value : { ...value, expr: folder.finish(value.expr) };
+}
+
+/** `a + b - c …`, one flat call for each long chain (`OPERATOR_CHAIN`). */
+function lowerChain(
+  [first, ...rest]: readonly Expression[],
+  scope: Scope,
+  state: ExpressionState,
+): Collated {
+  if (first === undefined) throw new PlanningError("Malformed operator chain", "42601");
+  const steps: Array<readonly [BinaryOperator, Expression]> = [];
+  for (let index = 0; index + 1 < rest.length; index += 2) {
+    const [operator, operand] = [rest[index], rest[index + 1]];
+    if (operator?.kind !== "literal" || operand === undefined)
+      throw new PlanningError("Malformed operator chain", "42601");
+    steps.push([operator.value as BinaryOperator, operand]);
+  }
+  return applySteps(lowerExpression(first, scope, state), steps, (value, [operator, operand]) =>
+    lowerOperator(operator, value, lowerExpression(operand, scope, state), state),
+  );
+}
+
 function lowerExpressionBody(
   expression: Expression,
   scope: Scope,
   state: ExpressionState,
 ): Collated {
-  const matched = scope.match?.(expression);
-  if (matched !== undefined) return matched;
   switch (expression.kind) {
     case "literal":
       return lowerLiteral(expression);
@@ -1683,58 +2036,12 @@ function lowerExpressionBody(
       // 22003 for -32768), where -1 * c would be an integer.
       if (isUnaryMinus(expression))
         return callFunction("neg", [lowerExpression(expression.right, scope, state)], state);
-      const left = lowerExpression(expression.left, scope, state);
-      const right = lowerExpression(expression.right, scope, state);
-      if (expression.operator === "||") {
-        const leftArray = left.expr.type.kind === "array",
-          rightArray = right.expr.type.kind === "array";
-        if (leftArray || rightArray) {
-          const fn =
-            (leftArray && rightArray) || left.pending !== undefined || right.pending !== undefined
-              ? "array_cat"
-              : leftArray
-                ? "array_append"
-                : "array_prepend";
-          return callFunction(fn, [left, right], state);
-        }
-        // text || anynonarray requires a text/unknown operand. An unknown next
-        // to JSONB/BYTEA selects that type's exact || overload, not textcat.
-        const textOperand = [left, right].some(
-          (v) => v.pending === undefined && v.expr.type.kind === "text",
-        );
-        const unknownOperand = left.pending !== undefined || right.pending !== undefined;
-        if (!textOperand) {
-          const binaryJson = (v: Typed) => v.expr.type.kind === "json" && v.expr.type.binary;
-          if (
-            (binaryJson(left) && (binaryJson(right) || right.pending !== undefined)) ||
-            (binaryJson(right) && left.pending !== undefined)
-          )
-            throw unsupported("function", "JSONB concatenation");
-          if (
-            (left.expr.type.kind === "bytes" &&
-              (right.expr.type.kind === "bytes" || right.pending !== undefined)) ||
-            (right.expr.type.kind === "bytes" && left.pending !== undefined)
-          )
-            throw unsupported("function", "BYTEA concatenation");
-          if (!unknownOperand)
-            throw new PlanningError(
-              "operator does not exist for non-text concatenation operands",
-              "42883",
-            );
-        }
-        const text: PhysicalType = { kind: "text" };
-        const asText = (value: Typed) =>
-          coerce(
-            value,
-            text,
-            value.pending !== undefined ? "implicit" : "explicit",
-            state.parameters,
-          );
-        return callFunction("textcat", [asText(left), asText(right)], state);
-      }
-      const fn = BINARY_FUNCTIONS[expression.operator];
-      if (fn === undefined) throw unsupported("function", `the ${expression.operator} operator`);
-      return callFunction(fn, [left, right], state);
+      return lowerOperator(
+        expression.operator,
+        lowerExpression(expression.left, scope, state),
+        lowerExpression(expression.right, scope, state),
+        state,
+      );
     }
     case "call":
       return lowerCall(expression, scope, state);
@@ -1842,6 +2149,7 @@ function lowerExpressionBody(
     case "window":
       // The front end moves every allowed window into a windowed source; one left here sits where
       // PostgreSQL forbids it (WHERE, GROUP BY, an aggregate's argument).
+      if (isOrderedSet(expression.name)) throw orderedSetOverError(expression.name);
       throw new PlanningError("window functions are not allowed here", "42P20");
     case "fts":
       if (scope.fts) return scope.fts(expression, scope);

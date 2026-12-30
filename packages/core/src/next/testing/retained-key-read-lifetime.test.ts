@@ -1,13 +1,13 @@
 /**
- * A retained key read's recipe (write/view.ts `TableSnapshotImpl.prepareRead`, #82) pays for the
+ * A retained key read's recipe (write/view.ts `TableSnapshotImpl.prepareRead`) pays for the
  * wrappers it builds, builds only the ones a point read needs, keeps none past its charge, and
  * retains nothing for a key already published to a stored group. Law: memory/governor.ts rule 2
  * (every buffer is charged before it exists, and an owner keeps a charge for as long as it keeps
  * the memory) and access/snapshot.ts `readRecipeBytes` (null when the locator names no unpublished
- * memory chunk). The round 2 review's cases, through the public client:
+ * memory chunk). Cases through the public client:
  *
- * - a point read beside 2,048 stored groups built a wrapper for every group: a 28 MiB owner refused
- *   four copies of a resident 3 MiB value (53200) that main returns;
+ * - a point read beside 2,048 stored groups must not build a wrapper for every group (which would
+ *   refuse four copies of a resident 3 MiB value at 28 MiB);
  * - a read-only transaction kept every point recipe's wrapper list after the query freed its
  *   charge: 320 reads, 48.7 MB of heap, 0 B held;
  * - a transaction pinned before its key's memtable published still made a recipe for the key:
@@ -130,8 +130,7 @@ it("keeps no point recipe's wrappers past its query in a read-only transaction",
         for (let i = 0; i < 160; i++)
           expect((await tx.query("SELECT v FROM t WHERE id = 1024")).rows()).toEqual([{ v: 1024 }]);
         // Still inside the transaction, which keeps every table view it handed out. The last
-        // queries' closures may need a few turns to unwind under load (the #82 r7 review saw 3
-        // alive after 160 reads, and 1, 0, 0 after 160, 480, 960): collection timing, not growth.
+        // queries' closures may need a few turns to unwind under load (collection timing, not growth).
         let alive = probes.length;
         for (let turn = 0; turn < 8 && alive > 2; turn++) {
           await new Promise((resolve) => setImmediate(resolve));

@@ -1,11 +1,11 @@
 /**
  * A mutation cancelled before its client first connects is not committed when the client
  * connects, through the facade or the protocol client, and a handshake cancelled before the owner
- * attaches does not accept the owner's later welcome (#84 round 3 review).
+ * attaches does not accept the owner's later welcome.
  *
- * Round 4 (#84 round 4 review): a statement aborted while the client clones its parameters (a
- * getter on them aborts) is never sent, connected or not, and calls cancelled before the first
- * connection, a callback transaction among them, settle with the caller's reason at once.
+ * A statement aborted while the client clones its parameters (a getter on them aborts) is never
+ * sent, connected or not, and calls cancelled before the first connection, a callback transaction
+ * among them, settle with the caller's reason at once.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";
@@ -163,8 +163,7 @@ it.each([false, true])(
     await turn();
     await turn();
     const early = { ...status };
-    // Nothing left waiting for an owner that never connected (#84 round 4 review: the
-    // transaction's ROLLBACK was).
+    // Nothing left waiting for an owner that never connected (including the transaction's ROLLBACK).
     const pending = client.pendingCount;
     client.close();
     await Promise.allSettled(Object.values(calls));
@@ -175,8 +174,7 @@ it.each([false, true])(
 );
 
 it("a handshake refused because its signal was already aborted keeps nothing alive", async () => {
-  // #84 round 5 review, P2: the client listened on the aborted signal, then refused without the
-  // listener ever running or being removed; 24 refused connects kept 24 listeners and 24 closed
+  // Refusing an already-aborted signal must not leave a listener on the signal keeping closed
   // clients reachable.
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
@@ -204,10 +202,10 @@ it("a handshake refused because its signal was already aborted keeps nothing ali
 });
 
 it("a client abandoned with a request waiting under a caller's signal is collected", async () => {
-  // #84 round 8 review, P1: the client's listener for a request's signal sat on that signal's
-  // owned follower, a native composite Node keeps while it has a listener and may still abort
-  // (`gcPersistentSignals`). The listener reaches the client, the client its request and the
-  // request the caller's signal, so 24 abandoned clients and their 1 MiB payloads all stayed
+  // The client's listener for a request's signal sits on that signal's owned follower, a native
+  // composite Node keeps while it has a listener and may still abort (`gcPersistentSignals`).
+  // Holding it strongly would retain abandoned clients and their 1 MiB payloads while the caller's
+  // signal lives.
   // alive (main: none). The engine now never listens on a composite (next/signals.ts `Follower`).
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
@@ -237,10 +235,9 @@ it("a client abandoned with a request waiting under a caller's signal is collect
 it.each(["refused handshake", "request pending at close"])(
   "a kept rejection of a %s keeps no closed client",
   async (kind) => {
-    // #84 round 8 review, P3: V8 keeps an unformatted stack's receivers, the client among them,
-    // for as long as the caller keeps the error. Round 8 formatted the handshake's supersession,
-    // abort and close rejections; a refusal (`ConnectionRefusedError`) and the rejections of
-    // requests pending at `close()` each kept 24 of 24 closed clients.
+    // V8 keeps an unformatted stack's receivers, the client among them, for as long as the caller
+    // keeps the error. Formatting the stack on supersession, abort, close, refusal
+    // (`ConnectionRefusedError`), and pending-request rejections lets closed clients be collected.
     setFlagsFromString("--expose-gc");
     const gc = runInNewContext("gc") as () => void;
     const owner = await publicOwner();
@@ -278,10 +275,9 @@ it.each(["refused handshake", "request pending at close"])(
 );
 
 it("a signal getter that closes the client keeps nothing for the caller's signal", async () => {
-  // #84 round 9 review, P3 (main the same): `#request` read `options.signal` again after
-  // registering the request. A getter that closed the client on a later read settled the request,
-  // and the next read bound a listener for it on the caller's signal's follower, which nothing
-  // removed: 24 of 24 closed clients stayed reachable while the caller's signal lived.
+  // `#request` must read `options.signal` once: a getter that closes the client on a second read
+  // would bind a listener on the caller's signal's follower after settling, keeping closed clients
+  // reachable while the caller's signal lives.
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
   const owner = await publicOwner();
@@ -330,10 +326,8 @@ it("a signal getter that closes the client keeps nothing for the caller's signal
 });
 
 it("a kept rejection of a mutation given up on keeps no closed client", async () => {
-  // #84 round 9 review, P3 (main the same): `giveUp` rejected a sent mutation with an
-  // `OutcomeUnknownError`, and its cause, made in `giveUp` with unformatted stacks. V8 keeps an
-  // unformatted stack's receivers, so 24 of 24 closed clients stayed reachable while their
-  // callers kept the rejections.
+  // `giveUp` must format stacks on the `OutcomeUnknownError` and its cause; otherwise V8 keeps
+  // the unformatted stack's receivers and retains closed clients while callers keep rejections.
   setFlagsFromString("--expose-gc");
   const gc = runInNewContext("gc") as () => void;
   const owner = await publicOwner();

@@ -6,7 +6,7 @@ import { afterAll, expect, it } from "vitest";
 import { createReach, TERMINAL_BATCH_REACH } from "../../../packages/core/src/testing/reach.js";
 import { seedsFor } from "../../../packages/core/src/testing/seeds.js";
 import { ReturnPool } from "../../../packages/core/src/next/exec/return-pool.js";
-import { recyclingFrame } from "../../../packages/core/src/next/owner/recycling-frame.js";
+import { recyclingFrame } from "../../../packages/core/src/next/testing/recycling-frame.js";
 import { Governor } from "../../../packages/core/src/next/memory/governor.js";
 import { xxHash32 } from "../../../packages/core/src/next/hash/xxhash32.js";
 import { MemoryExtentSpace } from "../../../packages/core/src/next/page/memory-extents.js";

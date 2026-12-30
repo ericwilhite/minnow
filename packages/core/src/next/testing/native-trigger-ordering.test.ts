@@ -1,7 +1,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { afterAll, expect, it } from "vitest";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_TRIGGER_ORDERING_REACH } from "../../testing/reach.js";
 import { orderingDifferential, orderingScript } from "./trigger-ordering.test-support.js";
 import { nativeOrderingFactory } from "./native-trigger-ordering.test-support.js";
@@ -10,8 +10,13 @@ const prefixes = fc.array(fc.constantFrom("A", "Z", "a", "z", "\ue000", "\u{1000
   minLength: 2,
   maxLength: 4,
 });
-for (const seed of seedsFor("next-native-trigger-ordering", [0xb7e2, 0xb7e3])) {
-  const reach = createReach("native trigger ordering", NATIVE_TRIGGER_ORDERING_REACH);
+const orderingSeeds = seedsFor("next-native-trigger-ordering", [0xb7e2, 0xb7e3]);
+const orderingReach = createReach("native trigger ordering", NATIVE_TRIGGER_ORDERING_REACH);
+afterAll(() => {
+  orderingReach.assertReached();
+});
+for (const seed of orderingSeeds) {
+  const reach = orderingReach;
   const ledger = new Map<number, { signature: string; completed: number }>();
   const attempts = [0, 0];
   // Replay the SAME seed/arbitraries/examples in both bounded bodies. Row parity assigns
@@ -88,16 +93,12 @@ for (const seed of seedsFor("next-native-trigger-ordering", [0xb7e2, 0xb7e3])) {
               record.completed++;
             },
           ),
-          {
-            seed,
-            numRuns: 12,
-            examples: [
-              [0, false, ["z", "A"], ["z", "A"], false, true, false],
-              [19, false, ["z", "A"], ["z", "A", "\ue000", "\u{10000}"], true, true, true],
-              [3, true, ["a", "Z", "\u{10000}"], ["z", "A"], true, false, true],
-              [2, true, ["a", "Z"], ["\ue000", "\u{10000}", "z"], false, true, false],
-            ],
-          },
+          seededExamples(seed, orderingSeeds, 8, [
+            [0, false, ["z", "A"], ["z", "A"], false, true, false],
+            [19, false, ["z", "A"], ["z", "A", "\ue000", "\u{10000}"], true, true, true],
+            [3, true, ["a", "Z", "\u{10000}"], ["z", "A"], true, false, true],
+            [2, true, ["a", "Z"], ["\ue000", "\u{10000}", "z"], false, true, false],
+          ]),
         );
         attempts[parity] = ordinal;
       } finally {
@@ -105,12 +106,11 @@ for (const seed of seedsFor("next-native-trigger-ordering", [0xb7e2, 0xb7e3])) {
       }
     }, 120_000);
 
-  it(`executes every native ordering history once and meets Reach seed ${String(seed)}`, () => {
+  it(`executes every native ordering history once seed ${String(seed)}`, () => {
     expect(attempts[0]).toBeGreaterThan(0);
     expect(attempts[1]).toBe(attempts[0]);
     expect(ledger.size).toBe(attempts[0]);
     for (const entry of ledger.values())
       expect(entry.completed, "every original history exactly once").toBe(1);
-    reach.assertReached();
   });
 }

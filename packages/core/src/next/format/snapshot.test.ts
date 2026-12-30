@@ -16,6 +16,8 @@ import {
   encodeSnapshotFrame,
   decodeSnapshotFrame,
   snapshotFrameBytes,
+  readSnapshotSummary,
+  SnapshotVersionError,
   SNAPSHOT_PAYLOAD_BYTES,
 } from "./snapshot.js";
 
@@ -323,4 +325,85 @@ it("refuses even a short legacy snapshot before asking for a body", async () => 
     SnapshotStreamReader.open(chunks(new TextEncoder().encode("MINSNAP1"), 1), budget),
   ).rejects.toMatchObject({ code: "MINNOW_LEGACY_DATA" });
   expect(budget.used).toBe(0);
+});
+
+/**
+ * A snapshot version or codec set past 1 in an intact header (its CRC holds) is a newer writer's
+ * archive: `SnapshotVersionError` (MINNOW_SNAPSHOT_VERSION), on every read path, before any body is
+ * asked for. Damage stays `SnapshotFormatError` (MINNOW_SNAPSHOT_FORMAT): a header whose CRC fails,
+ * even when the damage is in the version lane, or a wrong field under version 1.
+ */
+it("refuses an intact newer snapshot as SnapshotVersionError and a damaged one as SnapshotFormatError", async () => {
+  const valid = new Uint8Array(64);
+  encodeSnapshotHeader({ id: new Uint8Array(16).fill(5), sourceLsn: 9 }, valid);
+  const sealed = (edit: (view: DataView) => void, crc = true): Uint8Array => {
+    const bytes = valid.slice(),
+      view = new DataView(bytes.buffer);
+    edit(view);
+    if (crc) view.setUint32(60, snapshotCrc32(bytes.subarray(0, 60)), true);
+    return bytes;
+  };
+  const newer: Array<[Uint8Array, number, number]> = [];
+  for (const version of [2, 3, 0xffff])
+    newer.push([sealed((view) => view.setUint16(4, version, true)), version, 1]);
+  for (const codecSet of [2, 0xffffffff])
+    newer.push([sealed((view) => view.setUint32(12, codecSet, true)), 1, codecSet]);
+  newer.push([
+    sealed((view) => {
+      view.setUint16(4, 2, true);
+      view.setUint32(12, 2, true);
+      view.setUint32(40, 7, true); // A newer header may use lanes version 1 reserves.
+    }),
+    2,
+    2,
+  ]);
+  for (const [bytes, version, codecSet] of newer) {
+    const expected = {
+      name: "SnapshotVersionError",
+      code: "MINNOW_SNAPSHOT_VERSION",
+      version,
+      codecSet,
+    };
+    expect(() => decodeSnapshotHeader(bytes)).toThrow(SnapshotVersionError);
+    expect(() => decodeSnapshotHeader(bytes)).toThrow(expect.objectContaining(expected));
+    const archive = new Uint8Array(4096);
+    archive.set(bytes);
+    expect(() => readSnapshotSummary(archive)).toThrow(expect.objectContaining(expected));
+    const budget = new Budget();
+    let asked = 0;
+    async function* stream(): AsyncGenerator<Uint8Array> {
+      asked++;
+      yield bytes.slice();
+      asked++;
+      yield new Uint8Array(4096);
+    }
+    await expect(SnapshotStreamReader.open(stream(), budget)).rejects.toMatchObject(expected);
+    expect(asked, "no body chunk after the header").toBe(1);
+    expect(budget.used).toBe(0);
+  }
+
+  const damaged: Array<[string, Uint8Array]> = [
+    ["version 2 without its CRC", sealed((view) => view.setUint16(4, 2, true), false)],
+    ["codec set 2 without its CRC", sealed((view) => view.setUint32(12, 2, true), false)],
+    ["version 0", sealed((view) => view.setUint16(4, 0, true))],
+    ["codec set 0", sealed((view) => view.setUint32(12, 0, true))],
+    ["reserved lane under version 1", sealed((view) => view.setUint32(40, 7, true))],
+    ["header bytes", sealed((view) => view.setUint32(8, 128, true))],
+    ["magic", sealed((view) => view.setUint32(0, 0x4e534e4e, true))],
+  ];
+  for (let bit = 0; bit < 60 * 8; bit++)
+    damaged.push([
+      `bit ${String(bit)} without its CRC`,
+      sealed((view) => view.setUint8(bit >> 3, view.getUint8(bit >> 3) ^ (1 << (bit & 7))), false),
+    ]);
+  for (const [what, bytes] of damaged) {
+    expect(() => decodeSnapshotHeader(bytes), what).toThrow(
+      expect.objectContaining({ name: "SnapshotFormatError", code: "MINNOW_SNAPSHOT_FORMAT" }),
+    );
+    const budget = new Budget();
+    await expect(SnapshotStreamReader.open(chunks(bytes, 64), budget), what).rejects.toMatchObject({
+      code: "MINNOW_SNAPSHOT_FORMAT",
+    });
+    expect(budget.used).toBe(0);
+  }
 });

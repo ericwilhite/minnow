@@ -1,7 +1,7 @@
 /**
  * One builder's space (extents.ts `ExtentBuilder`): a logical extent of growing capacity, kept
- * contiguous where it can be and made contiguous at seal where it cannot (lead ruling R15.2). Pure
- * bookkeeping over a `FreeSpaceMap`; the builder does the I/O the plans describe.
+ * contiguous where it can be and made contiguous at seal where it cannot. Pure
+ * bookkeeping over a `ReservationMap`; the builder does the I/O the plans describe.
  *
  * - `open` reserves the first segment (first fit).
  * - `extend(bytes)` grows the last segment in place when the space after it is free

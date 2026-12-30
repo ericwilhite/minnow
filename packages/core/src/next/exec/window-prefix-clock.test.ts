@@ -1,4 +1,4 @@
-/** R23.2/R23.5: prefix building and frame scans consult the task clock within bounded chunks. */
+/** Prefix building and frame scans consult the task clock within bounded chunks. */
 import { expect, it, vi } from "vitest";
 import { aggregate, type AggregateKind, type Peers } from "./window-frames.js";
 import { TaskClock, taskClock, drive } from "./pipeline.js";

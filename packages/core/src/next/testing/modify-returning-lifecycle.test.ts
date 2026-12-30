@@ -1,4 +1,4 @@
-/** exec/executor.ts R2: executed, committed and delivered are separate completions. */
+/** exec/executor.ts: executed, committed and delivered are separate completions. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

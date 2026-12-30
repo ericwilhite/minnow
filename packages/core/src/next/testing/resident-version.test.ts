@@ -1,12 +1,11 @@
 /**
- * The #77 r2 review's F1, for both kinds of hold figure: "resident" (every engine hold: it moves
- * only with the resident epoch, which `version()` now includes) and "live" (a governor grant's
- * held bytes: `version()` is NaN while one is registered, so nothing is reused).
+ * `ViewPinSpace.version()` for both kinds of hold figure: "resident" (every engine hold: it moves
+ * only with the resident epoch, which `version()` includes) and "live" (a governor grant's held
+ * bytes: `version()` is NaN while one is registered, so nothing is reused).
  *
- * F1: `ViewPinSpace.version()` (#77 r3) leaves out the resident epoch that #71 r9 added to the
- * space's own union memo (`#version()`, write/state.ts). A reader hold's figure is live (a
- * memtable's charge, open run readers, a state's metadata: resident-epoch.ts), so a union can
- * change while `version()` stays. The knot ledger (`KnotLedger.totals`) reuses a space's union
+ * A reader hold's figure is live (a memtable's charge, open run readers, a state's metadata:
+ * resident-epoch.ts), so `version()` must track the resident epoch just as the space's own union
+ * memo (`#version()`, write/state.ts) does, or `KnotLedger.totals` would reuse a stale union.
  * while `version()` is unchanged: it then counts the old union, `#allFit` says everyone fits, and
  * a real knot is never refused (production: a stall; no watchdog).
  *

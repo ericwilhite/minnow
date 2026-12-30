@@ -1,14 +1,14 @@
 /**
- * An import cancelled at each step, before and after publication (#71 r6 P1, lead ruling
- * 2026-11-29). Law (next/README.md "Import replaces the target"; owner/native.ts): publication is
+ * An import cancelled at each step, before and after publication. Law
+ * (next/README.md "Import replaces the target"; owner/native-boot.ts): publication is
  * atomic, and a recovered new incarnation proves it, so a late cancellation can finish
  * successfully. A cancellation before publication rejects with the signal's reason and keeps the
  * old data. A cancellation after publication still ends any wait at once: when the owner's reopen
- * cannot be funded then, the import rejects with a typed 53200 saying the snapshot was published,
+ * cannot be funded then, the import rejects with `ImportPublishedError` (40003),
  * the owner steps down, and a fresh open sees the imported data. No step waits, and the governor
  * drains to zero.
  *
- * The reopen's two admissions (`native owner startup`, `write owner minimum`) keep the import's
+ * The reopen's two admissions (`owner startup`, `write owner minimum`) keep the import's
  * funding (its transport, its spool credit until the spool owns it): their precheck counts it
  * and their bound names it (memory/README.md "Holder inventory").
  */
@@ -31,9 +31,6 @@ type Step =
   | "the reopen fits"
   | "the startup waits"
   | "the owner minimum waits";
-
-const code = (error: unknown) =>
-  (error as { sqlState?: string } | null)?.sqlState ?? (error as Error | null)?.message;
 
 async function importCancelled(step: Step) {
   const source = await snapshotOwner("OPFS", "source"),
@@ -87,7 +84,7 @@ async function importCancelled(step: Step) {
     return group(options);
   };
   g.admit = async (options) => {
-    if (options.label === "native owner startup") {
+    if (options.label === "owner startup") {
       check(options.label, options.holdings?.());
       if (step === "the reopen fits") {
         // It must fit at once to be this step: memory a just-closed path still frees (its caches
@@ -105,7 +102,7 @@ async function importCancelled(step: Step) {
     return single(options);
   };
   if (step === "the sweep fails before the spool")
-    // An I/O failure before the spool owns its funding (the review's import.test.ts): the
+    // An I/O failure before the spool owns its funding: the
     // spool copy and source credit are still the import's through its reopen.
     vi.spyOn(ScratchSpillService.prototype, "sweep").mockRejectedValueOnce(
       new Error("sweep failed before the spool"),
@@ -150,7 +147,7 @@ it("rejects with the abort's reason before publication, keeping the old data", a
     expect(
       r.seen.map((s) => s.label),
       step,
-    ).toEqual(["native owner startup", "write owner minimum"]);
+    ).toEqual(["owner startup", "write owner minimum"]);
     expect(
       r.seen.every((s) => s.missing === 0),
       step,
@@ -166,7 +163,7 @@ it("names the spool credit through the reopen after a failure before the spool",
   expect(r.fatal).toBe(false);
   expect(r.rows).toEqual([[-1]]);
   // Before: the reopen named only the transport (1,115,136 + 1,024 bytes of spool credit missing).
-  expect(r.seen.map((s) => s.label)).toEqual(["native owner startup", "write owner minimum"]);
+  expect(r.seen.map((s) => s.label)).toEqual(["owner startup", "write owner minimum"]);
   expect(r.seen.filter((s) => s.missing > 0)).toEqual([]);
 });
 
@@ -175,14 +172,14 @@ it("finishes a cancellation after publication when the reopen fits", async () =>
   expect(r.outcome).toBe("imported");
   expect(r.rows).toEqual([[1]]);
   // Both reopen admissions named all of the import's live funding.
-  expect(r.seen.map((s) => s.label)).toEqual(["native owner startup", "write owner minimum"]);
+  expect(r.seen.map((s) => s.label)).toEqual(["owner startup", "write owner minimum"]);
   expect(r.seen.every((s) => s.missing === 0)).toBe(true);
 });
 
-it("ends a reopen wait after publication with a typed 53200 saying it was published", async () => {
+it("ends a reopen wait after publication with an error saying it was published", async () => {
   for (const step of ["the startup waits", "the owner minimum waits"] as const) {
     const r = await importCancelled(step);
-    expect(code(r.outcome), step).toBe("53200");
+    expect(r.outcome, step).toMatchObject({ name: "ImportPublishedError", sqlState: "40003" });
     expect((r.outcome as Error).message, step).toMatch(/published/u);
     expect(r.elapsed, step).toBeLessThan(2_000);
     expect(r.fatal, step).toBe(true);

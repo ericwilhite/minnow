@@ -1,12 +1,11 @@
 /**
  * A statement refused while it appends its rows leaves no trace, wherever the refusal falls in the
- * memtable's 2,048-row memory chunks (#98 review P1-1: `Memtable.append` took back only the chunk
- * it failed in, so the rows a batch had put in an earlier chunk stayed, counted and with no undo
- * entry; the next statement's mark showed them with no index entries, a primary key could then be
- * stored twice, and through a savepoint they were durable).
+ * memtable's 2,048-row memory chunks (`Memtable.append` must undo every chunk written by the
+ * batch, not only the chunk it failed in; otherwise rows from earlier chunks stay counted with no
+ * undo entry, allowing duplicate primary keys and leaking across savepoints).
  *
  * Law (PostgreSQL: a failed statement changes nothing, in or out of a transaction, and ROLLBACK TO
- * SAVEPOINT undoes it; next/ refuses a NUMERIC past 128 bits with 0A000 and a refused memory charge
+ * SAVEPOINT undoes it; Minnow refuses a NUMERIC past 128 bits with 0A000 and a refused memory charge
  * with 53200, PostgreSQL's out-of-memory class): after the refused statement, the table holds the
  * rows it held before (and the transaction's own, where it goes on), alike by scan, by its primary
  * key and by its secondary index, and the same after a reopen, with or without a flush first. A key
@@ -278,8 +277,8 @@ const histories = fc
   });
 
 /**
- * The review's histories: a batch of 100 on 2,000 rows refused at its 60th row (A, B, D), and the
- * take-back's other branch, a refused row that starts a new chunk (k: 2,048 rows, the memtable
+ * Pinned histories: a batch of 100 on 2,000 rows refused at its 60th row, and the
+ * take-back's other branch, a refused row that starts a new chunk (2,048 rows, the memtable
  * empty after a flush, and the 2,048th row the transaction's own).
  */
 const PINNED: History[] = [
@@ -328,9 +327,8 @@ for (const seed of seedsFor("next-refused-batch", [0x98b1]))
 
 /**
  * `Memtable.append` alone, refused a charge after a random number of allocations, with its rows
- * before around the chunk size (#98 review P3-1: the take-back's branch for a refused row that
- * starts a new chunk, W6 to W8): its rows, its chunks and its charged bytes are as before, and the
- * same batch then appends whole.
+ * before around the chunk size (including a refused row that starts a new chunk):
+ * its rows, its chunks and its charged bytes are as before, and the same batch then appends whole.
  */
 const COLUMNS: ColumnDef[] = [column("id", INT, false), column("a", TEXT)].map(
   ({ defaultDependencies, generatedDependencies, ...definition }, id) => {

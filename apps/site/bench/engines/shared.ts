@@ -1,11 +1,9 @@
 /**
  * SQL/DDL helpers and value canonicalization shared by the engine drivers.
- * Descended from the old engine-comparison module; the monolithic four-engine comparison
- * run is gone, but the portable DDL, row conversion, and checksum machinery survives here.
  */
 import type { EntityDefinition, GeneratedBatchColumns, LogicalType } from "../benchmark";
 
-export interface SqlQueryDefinition {
+interface SqlQueryDefinition {
   id: string;
   name: string;
   complexity: "simple" | "moderate" | "complex";
@@ -129,19 +127,6 @@ export function rowsFromColumns(
       return value instanceof Date ? value.toISOString() : value;
     }),
   );
-}
-
-export function estimateBatchBytes(columns: GeneratedBatchColumns): number {
-  let total = 0;
-  for (const values of Object.values(columns)) {
-    for (const value of values) {
-      if (value === null) total += 1;
-      else if (typeof value === "boolean") total += 1;
-      else if (typeof value === "number" || value instanceof Date) total += 8;
-      else total += new TextEncoder().encode(value).byteLength;
-    }
-  }
-  return total;
 }
 
 const datetimePattern = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z?$/;

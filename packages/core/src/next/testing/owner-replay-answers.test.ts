@@ -300,48 +300,63 @@ it.each(["held", "durable"] as const)(
 
 /**
  * The original's log append fails past its commit boundary while its duplicate waits for it
- * during a replacement. The ledger settles the original without recording it (owner/outcomes.ts
+ * during a replacement, or in its session's queue when the replacement starts. The ledger settles the original without recording it (owner/outcomes.ts
  * `ledgerAction`: a commit that fails after its boundary is unknown until the owner reopens), so
  * the waiting duplicate is answered effect unknown (`SessionLostError`), never "nothing took
  * effect" (`SnapshotHandleError`), which a first sight would get.
  */
-it("a duplicate during a replacement whose original's append failed: unknown", async () => {
-  const h = new Harness("strict", "memory");
-  await h.open();
-  const s = serve(h);
-  const gate = phaseGate();
-  try {
-    const peer = raw(s.server, clientId),
-      other = raw(s.server, otherId);
-    await done(peer, 1, "CREATE TABLE m (k int)");
-    vi.spyOn(FileStoreSession.prototype, "appendLog").mockImplementationOnce(async () => {
-      await gate.wait();
-      throw new Error("the device is gone");
-    });
-    const write = peer.statement(2, "INSERT INTO m VALUES (10)");
-    peer.deliver(write);
-    await gate.entered;
-    expect(s.server.inFlight.has(`${clientId}:2`)).toBe(true);
-    other.deliver({ ...other.statement(1, ""), t: "admin", op: "snapshotImportOpen", args: [] });
-    const before = peer.replies.length;
-    peer.deliver(write);
-    const early = peer.replies.slice(before).map(answerOf);
-    gate.release();
-    for (let turn = 0; turn < 64; turn++) await new Promise((r) => setImmediate(r));
-    const answers = peer.replies
-      .filter((m) => "seq" in m && m.seq === 2 && (m.t === "done" || m.t === "error"))
-      .map(answerOf);
-    expect(early).toEqual([]);
-    expect(s.engine.ledger.recorded(clientId, 2)).toBeUndefined();
-    // The original's answer, then its duplicate's.
-    expect(answers).toEqual(["error SessionLostError", "error SessionLostError"]);
-  } finally {
-    gate.release();
-    vi.restoreAllMocks();
-    await s.close();
-    await h.close();
-  }
-});
+it.each(["during", "just before"])(
+  "a duplicate %s a replacement whose original's append failed: unknown",
+  async (when) => {
+    const h = new Harness("strict", "memory");
+    await h.open();
+    const s = serve(h);
+    const gate = phaseGate();
+    try {
+      const peer = raw(s.server, clientId),
+        other = raw(s.server, otherId);
+      await done(peer, 1, "CREATE TABLE m (k int)");
+      vi.spyOn(FileStoreSession.prototype, "appendLog").mockImplementationOnce(async () => {
+        await gate.wait();
+        throw new Error("the device is gone");
+      });
+      const write = peer.statement(2, "INSERT INTO m VALUES (10)");
+      peer.deliver(write);
+      await gate.entered;
+      expect(s.server.inFlight.has(`${clientId}:2`)).toBe(true);
+      const before = peer.replies.length;
+      const steps = [
+        () => {
+          other.deliver({
+            ...other.statement(1, ""),
+            t: "admin",
+            op: "snapshotImportOpen",
+            args: [],
+          });
+        },
+        () => {
+          peer.deliver(write);
+        },
+      ];
+      for (const step of when === "during" ? steps : steps.reverse()) step();
+      const early = peer.replies.slice(before).map(answerOf);
+      gate.release();
+      for (let turn = 0; turn < 64; turn++) await new Promise((r) => setImmediate(r));
+      const answers = peer.replies
+        .filter((m) => "seq" in m && m.seq === 2 && (m.t === "done" || m.t === "error"))
+        .map(answerOf);
+      expect(early).toEqual([]);
+      expect(s.engine.ledger.recorded(clientId, 2)).toBeUndefined();
+      // The original's answer, then its duplicate's.
+      expect(answers).toEqual(["error SessionLostError", "error SessionLostError"]);
+    } finally {
+      gate.release();
+      vi.restoreAllMocks();
+      await s.close();
+      await h.close();
+    }
+  },
+);
 
 /**
  * A duplicate of a statement that returned rows inside a transaction that is still open: its
@@ -503,6 +518,47 @@ it.each([
     await h.close();
   }
 });
+
+/**
+ * Law: owner/protocol.ts "Exactly-once": a request is known by its client id and its seq, whatever
+ * `retry` says. A client sends a write that an owner held to the next owner as new (`Held`); had
+ * the first one run it all the same, the next one answers from its record.
+ */
+it.each(["wal", "checkpoint"] as const)(
+  "a write sent again as new to the next owner runs once: %s",
+  async (via) => {
+    const h = new Harness("strict", "sim", via === "checkpoint" ? 1 : undefined);
+    await h.open();
+    let s = serve(h);
+    try {
+      const peer = raw(s.server, clientId);
+      await done(peer, 1, "CREATE TABLE m (k int)");
+      const insert = peer.statement(2, "INSERT INTO m VALUES (1)");
+      peer.deliver(insert);
+      const first = summaryOf(await peer.reply(2));
+      if (via === "checkpoint") {
+        await done(raw(s.server, otherId), 1, "INSERT INTO m VALUES (7)");
+        await h.path.quiesce();
+      }
+      await s.close();
+      await h.reopen();
+      s = serve(h);
+      const again = raw(s.server, clientId, 2);
+      expect(insert.retry).toBe(false);
+      again.deliver(insert);
+      expect(summaryOf(await again.reply(2))).toMatchObject({
+        replayed: true,
+        rowCount: 1,
+        lsn: first.lsn,
+      });
+      again.deliver(again.statement(3, "SELECT k FROM m WHERE k = 1"));
+      expect(summaryOf(await again.reply(3)).rowCount).toBe(1);
+    } finally {
+      await s.close();
+      await h.close();
+    }
+  },
+);
 
 /**
  * A duplicate of a statement inside a transaction (a session-scoped `statement` outcome) answers

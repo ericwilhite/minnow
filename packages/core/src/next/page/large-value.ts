@@ -1,5 +1,5 @@
 /**
- * Out-of-line large values (ruling R15.4): a text, bytes, json or array value longer than
+ * Out-of-line large values: a text, bytes, json or array value longer than
  * `LARGE_VALUE_BYTES` is not stored in its page. Its bytes go into the chunk's own extent as
  * consecutive parts of at most `VALUE_PART_BYTES` (1 MiB, the blob cap), each with its own
  * xxHash32, and the page's slot for the row holds a **pointer** to them (the row is marked in the

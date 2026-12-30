@@ -2,50 +2,54 @@
 export { MinnowDatabaseClient } from "../database-client.js";
 export type {
   CheckIntegrityOptions,
-  ClientLifecycle,
+  CompactOptions,
+  CompactReport,
   CorruptIndexReport,
   IntegrityReport,
   InvalidIndexReport,
   MemoryStats,
   MigrationOptions,
   ReindexReport,
-  StorageStats,
   WireMigrationPlan,
   WireMigrationStep,
-  WritePathStats,
 } from "../database-client.js";
-export { connectNativeClient, subscribeClientStatus } from "../client-connect.js";
-export type { NativeClientConnectionOptions } from "../client-connect.js";
+export { connectClient } from "../client-connect.js";
+export type { ClientConnectionOptions } from "../client-connect.js";
 export { classifyError } from "../classify-error.js";
 export type { ErrorClassification, ErrorKind } from "../classify-error.js";
-export { connectNativeWorkerClient } from "../client-worker-connect.js";
-export type { NativeWorkerClientOptions } from "../client-worker-connect.js";
-export { NativeLiveStore } from "../live-store.js";
+export { MinnowError } from "../../../minnow-error.js";
+export { connectWorkerClient } from "../client-worker-connect.js";
+export type { WorkerClientOptions } from "../client-worker-connect.js";
+export { LiveStore } from "../live-store.js";
 export type {
-  NativeKeyedLiveStore,
-  NativeLiveDriver,
-  NativeLiveOptions,
-  NativeStoreSnapshot,
+  KeyedLiveStore,
+  LiveDriver,
+  LiveStoreOptions,
+  LiveStoreSnapshot,
 } from "../live-store.js";
 export type {
   CallOptions,
-  ClientOptions,
   ClientStatus,
   ColumnView,
   ColumnarInput,
   Cursor,
   CursorOptions,
   InsertOptions,
-  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Re-exported for compatibility until removal.
-  LiveQuery,
+  Key,
+  KeyChange,
+  KeyChangeOptions,
+  KeyInput,
+  KeyValue,
+  KeyedChanges,
   MinnowClient,
   Param,
   PreparedStatement,
-  RelayLifecycle,
   Result,
   ResultColumn,
   Row,
+  SchemaCatalog,
   SqlExecutor,
+  StorageStats,
   Transaction,
   TransactionOptions,
   UpsertConflictOperator,
@@ -60,7 +64,9 @@ export type { MinnowSqlDriver, MinnowSqlExecutor } from "../sql-driver.js";
 export type {
   SnapshotApi,
   SnapshotExportOptions,
+  SnapshotExportProgress,
   SnapshotImportOptions,
+  SnapshotImportProgress,
   SnapshotSummary,
 } from "../snapshot-api.js";
 
@@ -83,21 +89,27 @@ export {
   timestampFromDate,
   unixMillisFromTimestamp,
 } from "../../temporal.js";
+export type { PhysicalType } from "../../types.js";
+export type { Int128Values, Int64Values, WideCoefficients } from "../../vector/vector.js";
 
 export {
   CancelledError,
   ClientClosedError,
   CommittedWithoutResultError,
   ConnectionRefusedError,
+  type ConnectionRefusedReason,
   DatabaseReplacedError,
   DurableFormatError,
   ImportNotPublishedError,
+  ImportPublishedError,
   ImportOutcomeUnknownError,
   InFailedTransactionError,
   LegacyDataError,
   LogCorruptionError,
   ManifestCorruptionError,
+  MissingKeyError,
   NoActiveTransactionError,
+  OriginPersistenceRequiredError,
   OutcomeUnknownError,
   OwnerUnreachableError,
   OwnerUnresponsiveError,
@@ -110,6 +122,7 @@ export {
   SpaceFailedError,
   SpillQuotaError,
   StatementWithoutResultError,
+  StorageUnresponsiveError,
   StoreConflictError,
   StoreCorruptionError,
   StoreLockedError,
@@ -117,6 +130,8 @@ export {
   SupersededError,
   TransactionIdleTimeoutError,
   TransactionModeError,
+  UnsupportedCatalogError,
+  UnsupportedEncodingError,
   WritePathFailedError,
 } from "../errors.js";
 export {
@@ -126,7 +141,35 @@ export {
   SnapshotHandleError,
   SnapshotScopeError,
   SnapshotSourceChangedError,
+  SnapshotVersionError,
 } from "../../snapshot-errors.js";
-export { DatabaseIdentityExhaustedError, UnsupportedPlanError } from "../../errors.js";
+export {
+  DatabaseIdentityExhaustedError,
+  IndexKeyLimitError,
+  UnsupportedPlanError,
+} from "../../errors.js";
+export { SequenceExhaustedError } from "../../access/write-path.js";
+export { PlanningError } from "../../planning-error.js";
+export {
+  CannotConvertError,
+  CardinalityError,
+  DatetimeOverflowError,
+  DivisionByZeroError,
+  ExecutionError,
+  NumericOutOfRangeError,
+  ParameterBindError,
+  PlanStaleError,
+  QueryCancelledError,
+} from "../../exec/errors.js";
+export {
+  BatchTooLargeError,
+  CardinalityViolationError,
+  CheckViolationError,
+  ClosedSetViolationError,
+  ForeignKeyViolationError,
+  NotNullViolationError,
+  RestrictViolationError,
+  UniqueViolationError,
+} from "../../access/modify.js";
 export { MemoryAdmissionError } from "../../memory-values.js";
 export { InvalidStoreNameError } from "../../store-name.js";

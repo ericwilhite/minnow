@@ -1,4 +1,4 @@
-/** R9/R16: only the owner's terminal reply decides whether cancellation beat commit. */
+/** Only the owner's terminal reply decides whether cancellation beat commit. */
 import { ownedSignal } from "../signals.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";

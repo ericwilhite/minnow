@@ -14,6 +14,15 @@ export const REACH_UNIONS = {
     ],
     union: "packages/core/src/next/write/directory-publication-compat.reach.test.ts",
   },
+  "next-index-root": {
+    files: [
+      "packages/core/src/next/testing/index-root-generated-1.test.ts",
+      "packages/core/src/next/testing/index-root-generated-2.test.ts",
+      "packages/core/src/next/testing/index-root-generated-3.test.ts",
+      "packages/core/src/next/testing/index-root-generated-4.test.ts",
+    ],
+    union: "packages/core/src/next/testing/index-root-generated.reach.test.ts",
+  },
   "next-replay-admission-seed-1": {
     files: [
       "packages/core/src/next/testing/replay-admission-generated-1.test.ts",
@@ -35,5 +44,16 @@ export const REACH_UNIONS = {
       "packages/core/src/next/testing/replay-admission-generated-12.test.ts",
     ],
     union: "packages/core/src/next/testing/replay-admission-seed-2.reach.test.ts",
+  },
+  "next-write-form-pressure": {
+    files: [
+      "packages/core/src/next/testing/write-form-pressure-1.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-2.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-3.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-4.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-5.test.ts",
+      "packages/core/src/next/testing/write-form-pressure-6.test.ts",
+    ],
+    union: "packages/core/src/next/testing/write-form-pressure.reach.test.ts",
   },
 } as const satisfies Record<string, { files: readonly string[]; union: string }>;

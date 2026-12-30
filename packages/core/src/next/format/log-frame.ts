@@ -1,6 +1,6 @@
 /**
  * The log: frame envelope, header slots, and the recovery scan. Frame bodies are
- * `CommitFrameBody` (codec: write-path track); replay rules are replay.ts.
+ * `CommitFrameBody` (encoded by write/body.ts); replay rules are replay.ts.
  *
  * ## Envelope (little-endian; every frame a multiple of 8 bytes)
  *   0  u32 magic "MNLF"        4  u32 salt            8  u32 lsn lo     12  u32 lsn hi
@@ -38,6 +38,7 @@
  *   body loses at most the newest acknowledged group silently (older loss is detected); an
  *   in-order write-back loss may drop a suffix of groups, never reorder or invent one.
  */
+import { LogCorruptionError } from "../errors.js";
 import { validLogHeaderEnvelope } from "../storage/durable-header.js";
 import {
   DURABLE_CODECS,
@@ -48,9 +49,8 @@ import {
 import { xxHash32 } from "../hash/xxhash32.js";
 import { reportProgress } from "../task.js";
 
-export const FRAME_MAGIC = DURABLE_FORMATS.logFrame.magic; // "MNLF"
-export const HEADER_MAGIC = DURABLE_FORMATS.logHeader.magic; // "MNLH"
-export const LOG_FORMAT_VERSION = DURABLE_FORMATS.logHeader.version;
+export { LogCorruptionError };
+
 export const FRAME_HEADER_BYTES = 28;
 export const LOG_HEADER_BYTES = 52;
 /** Largest frame, envelope included; bigger transactions split into parts. */
@@ -66,16 +66,7 @@ export const MAX_FRAME_BODY_BYTES = MAX_FRAME_BYTES - 32;
 export const RECOVERY_SCAN_BYTES = MAX_FRAME_BYTES + FRAME_HEADER_BYTES;
 export const MAX_FRAME_PARTS = 0xffff;
 
-export const FrameKind = DURABLE_CODECS.frame;
-export type FrameKind = (typeof FrameKind)[keyof typeof FrameKind];
-
-export class LogCorruptionError extends Error {
-  readonly code = "MINNOW_LOG_CORRUPT";
-  constructor(message: string) {
-    super(message);
-    this.name = "LogCorruptionError";
-  }
-}
+export type FrameKind = (typeof DURABLE_CODECS.frame)[keyof typeof DURABLE_CODECS.frame];
 
 const SAFE_HIGH_WORD = 0x1f_ffff;
 
@@ -123,11 +114,11 @@ export function encodeFrame(
   bytes[26] = 0;
   bytes[27] = 0;
   bytes.fill(0, FRAME_HEADER_BYTES + body.length, bytes.length - 4);
-  view.setUint32(0, FRAME_MAGIC, true);
+  view.setUint32(0, DURABLE_FORMATS.logFrame.magic, true);
   view.setUint32(4, salt >>> 0, true);
   setU53(view, 8, lsn);
   view.setUint32(16, body.length, true);
-  bytes[20] = FrameKind.commit;
+  bytes[20] = DURABLE_CODECS.frame.commit;
   view.setUint16(22, partIndex, true);
   view.setUint16(24, partCount, true);
   bytes.set(body, FRAME_HEADER_BYTES);
@@ -153,8 +144,8 @@ export function encodeLogHeader(header: LogHeader, into?: Uint8Array): Uint8Arra
   const bytes = into ?? new Uint8Array(LOG_HEADER_BYTES);
   if (bytes.length !== LOG_HEADER_BYTES) throw new RangeError("Bad log header output length");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  view.setUint32(0, HEADER_MAGIC, true);
-  view.setUint32(4, LOG_FORMAT_VERSION, true);
+  view.setUint32(0, DURABLE_FORMATS.logHeader.magic, true);
+  view.setUint32(4, DURABLE_FORMATS.logHeader.version, true);
   view.setUint32(8, header.salt >>> 0, true);
   setU53(view, 12, header.generation);
   setU53(view, 20, header.ackEnd);
@@ -408,9 +399,18 @@ export interface ScanCharge {
 }
 
 /**
- * Recovery's view of a log of any size. Memory: `RECOVERY_SCAN_BYTES` (one frame header and one
- * frame of at most `MAX_FRAME_BYTES`), allocated from `charge` before the first read; recovery
- * admits that minimum first (`RangeError` otherwise). No frame is kept after its delivery.
+ * Recovery's view of a log of any size. Memory: `RECOVERY_SCAN_BYTES` (one window of at most
+ * that many bytes, which always holds a whole frame of at most `MAX_FRAME_BYTES`), allocated from
+ * `charge` before the first read; recovery admits that minimum first (`RangeError` otherwise). No
+ * frame is kept after its delivery.
+ *
+ * Reads: the scan reads the log in windows of up to `RECOVERY_SCAN_BYTES`, clamped to the log's
+ * end, and parses every frame the window holds before reading the next one from the first frame
+ * it did not hold, so a log of small frames costs one read per window, not two per frame (on
+ * IndexedDB, a transaction each). The window is dropped before the next is read, so at most one
+ * is alive. A window read that fails falls back to the exact per-frame reads (a header, then
+ * its frame) for the rest of the scan, so a reader that cannot serve bytes past the valid frames
+ * fails, or not, exactly where those reads would.
  *
  * Failure: if the reader, the sink or validation throws, the sink's `abandon` is called for the
  * parts delivered since the last `commit` (so it can drop staged parts), the charge is freed, and
@@ -428,12 +428,42 @@ export async function scanLogIncremental(
   let delivered = 0;
   try {
     const state = new LogScanState(slots, incarnation);
+    /** The bytes `[windowStart, windowStart + window.length)` of the log, or null. */
+    let window: Uint8Array | null = null;
+    let windowStart = 0;
+    let windowed = true;
+    /** The log's `[offset, offset + length)`: from the window, refilled at `offset` when short. */
+    const bytesAt = async (offset: number, length: number): Promise<Uint8Array> => {
+      if (
+        window === null ||
+        offset < windowStart ||
+        offset + length > windowStart + window.length
+      ) {
+        window = null; // Never two windows alive at once.
+        if (!windowed) return reader.read(offset, length);
+        let loaded: Uint8Array | null;
+        try {
+          loaded = await reader.read(offset, Math.min(RECOVERY_SCAN_BYTES, reader.length - offset));
+        } catch {
+          loaded = null;
+        }
+        if (loaded === null || loaded.length < length) {
+          // Read exactly what the frame-by-frame scan would, and let it fail where that would.
+          windowed = false;
+          return reader.read(offset, length);
+        }
+        window = loaded;
+        windowStart = offset;
+      }
+      const at = offset - windowStart;
+      return window.subarray(at, at + length);
+    };
     for (;;) {
       if (state.offset + FRAME_HEADER_BYTES + 4 > reader.length) break;
-      const length = state.frameLength(await reader.read(state.offset, FRAME_HEADER_BYTES));
+      const length = state.frameLength(await bytesAt(state.offset, FRAME_HEADER_BYTES));
       if (length === null || length > MAX_FRAME_BYTES || state.offset + length > reader.length)
         break;
-      const accepted = state.accept(await reader.read(state.offset, length));
+      const accepted = state.accept(await bytesAt(state.offset, length));
       if (accepted === null) break;
       delivered += 1;
       // Replay reads frame after frame without yielding: each frame is progress (task.ts).
@@ -464,7 +494,7 @@ export async function scanLogIncremental(
 }
 
 /**
- * The contents of a commit transaction (codec: write-path track): an ordered list of effects,
+ * The contents of a commit transaction (encoded by write/body.ts): an ordered list of effects,
  * applied in order on commit and on replay (replay.ts).
  */
 export interface CommitFrameBody {
@@ -551,8 +581,7 @@ export interface TableChange {
     readonly keys: ReadonlyArray<readonly Uint8Array[]>;
     /**
      * A decoded body's keys, unparsed: one copy of the section's bytes, walked in place
-     * (write/body.ts `DeleteKeySection`). `keys` then builds its arrays only when read (#70 round
-     * 10 review: a view and a buffer per key, 31.4 MB for 131,072 keys behind a 934 KB charge).
+     * (`DeleteKeySection`), so `keys` builds its arrays lazily only when read.
      */
     readonly section?: DeleteKeyWalk;
   } | null;

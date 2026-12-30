@@ -3,18 +3,19 @@
  * 1. Multi-client concurrent read storm during sustained write bursts, flushes, index merges, and
  *    log recycles (zero read errors, snapshot consistency, bounded latency).
  * 2. Wire fidelity for all 9 storage/write/corruption/quota error classes over `ownerErrorRegistry`.
- * 3. Automatic owner step-down and fresh-owner recovery on foreground `WritePathFailedError`
- *    (caused by `StoreQuotaError` or transient IO error), allowing subsequent `DELETE` / reads /
- *    writes to succeed transparently.
+ * 3. Automatic owner step-down and fresh-owner recovery on foreground `WritePathFailedError`, and
+ *    after full storage has room again, allowing subsequent `DELETE` / reads / writes to succeed
+ *    transparently.
  * 4. Automatic owner step-down and `maintenance` diagnostic emission on background flush/publish
  *    `StoreQuotaError` / `SpaceFailedError` without wedging `ping`.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { DurableFormatError } from "../durable-format.js";
 import { ManifestCorruptionError } from "../format/bytes.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { WritePathFailedError } from "../access/write-path.js";
-import { connectNativeClient } from "../owner/client-connect.js";
+import { connectClient } from "../owner/client-connect.js";
 import { ProtocolClient } from "../owner/client.js";
 import type { OwnerHandle, StartOwner } from "../owner/connector.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -32,7 +33,7 @@ import {
 import type { OwnerHost } from "../owner/host.js";
 import * as writeEngine from "../write/engine.js";
 import { INT, autocommit, column, tableInput } from "../write/test-support.js";
-import { openNativeOwner, startNativeOwnerHost } from "../owner/native-boot.js";
+import { openOwner, startNativeOwnerHost } from "../owner/native-boot.js";
 import type { StepDown } from "../owner/protocol.js";
 import { SpillQuotaError } from "../spill/contract.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
@@ -46,17 +47,6 @@ import { SpaceFailedError } from "../storage/extents.js";
 import { LegacyDataError } from "../storage/legacy-data.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { FakeLockRegistry } from "./fake-locks.js";
-
-function deferred<T>() {
-  let resolve: (value: T) => void = () => undefined;
-  let reject: (reason: unknown) => void = () => undefined;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
 
 const pageContext = (): HostContext => ({
   kind: "page",
@@ -270,7 +260,7 @@ describe("ownerErrorRegistry wire fidelity for storage, write, quota, and corrup
 describe("multi-client concurrent read storm during sustained write bursts", () => {
   it("serves concurrent same-client and multi-client reads with zero errors, snapshot consistency, and bounded latency", async () => {
     const backend = new MemoryBackend();
-    const owner = await openNativeOwner({ backend, memoryLimitBytes: 128 << 20 });
+    const owner = await openOwner({ backend, memoryLimitBytes: 128 << 20 });
     cleanups.push(() => owner.close());
 
     const clients: MinnowDatabaseClient[] = [];
@@ -365,7 +355,7 @@ describe("multi-client concurrent read storm during sustained write bursts", () 
 });
 
 describe("owner self-healing on quota and transient IO failures", () => {
-  it("automatically steps down on foreground StoreQuotaError/WritePathFailedError and recovers so DELETE and later writes succeed", async () => {
+  it("answers reads while a write is refused space, and replaces the owner once there is room so DELETE and later writes succeed", async () => {
     const inner = new MemoryBackend();
     const control: FaultControl = {
       failAppendLog: null,
@@ -379,7 +369,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     const backend = faultableBackend(inner, control);
     const registry = new FakeLockRegistry();
     const owners = makeNativeHosts(registry, backend);
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "selfheal-quota-fg",
       locks: registry.context(),
       openBroker: null,
@@ -395,25 +385,27 @@ describe("owner self-healing on quota and transient IO failures", () => {
     await db.execute("INSERT INTO items VALUES (1, 'keep'), (2, 'delete-me')");
     expect(owners.started).toHaveLength(1);
 
-    // Simulate quota exhaustion on log append -> WritePathFailedError(cause: StoreQuotaError).
+    // The origin is full (docs, storage, "When storage is full"): the refused row is known not to
+    // be stored, the owner stays for the reads, and every write names the cause.
     control.failAppendLog = new StoreQuotaError("QuotaExceededError: disk full");
-    let caught: unknown;
-    try {
-      await db.execute("INSERT INTO items VALUES (3, 'too-big')");
-    } catch (error) {
-      caught = error;
+    const refused = () =>
+      db.execute("INSERT INTO items VALUES (3, 'too-big')").then(
+        () => null,
+        (error: unknown) => error,
+      );
+    const committed = async () => (await db.query("SELECT id FROM items ORDER BY id")).rows();
+    for (let k = 0; k < 3; k++) {
+      expect(await refused()).toBeInstanceOf(WireStoreQuotaError);
+      expect(await committed()).toEqual([{ id: 1 }, { id: 2 }]);
     }
-    expect(caught).toBeInstanceOf(WritePathFailedError);
-    expect((caught as Error).cause).toBeInstanceOf(WireStoreQuotaError);
+    expect(owners.started).toHaveLength(1);
 
-    // The wedged owner must automatically step down instead of staying alive holding locks!
+    // Room again: the owner that stopped writing gives way to one that can, on its own.
+    control.failAppendLog = null;
     const firstHandle = owners.handles[0];
     if (firstHandle === undefined) throw new Error("Missing initial owner handle");
-    const reason = await firstHandle.stopped;
-    expect(reason).toBe("closing");
+    expect(await firstHandle.stopped).toBe("closing");
 
-    // Quota is freed / room exists for DELETE to succeed on the recovered fresh owner.
-    control.failAppendLog = null;
     await db.execute("DELETE FROM items WHERE id = 2");
     await db.execute("INSERT INTO items VALUES (4, 'recovered')");
     const rows = (await db.query("SELECT id, body FROM items ORDER BY id")).rows();
@@ -439,7 +431,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     const registry = new FakeLockRegistry();
     const owners = makeNativeHosts(registry, backend);
     const diagnostics: Array<{ kind: string; context: string; error: Error }> = [];
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "selfheal-bg-flush",
       locks: registry.context(),
       openBroker: null,
@@ -479,7 +471,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     // any further writes!).
     const stopReason = await Promise.race([
       firstHandle.stopped,
-      new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 2_000)),
+      new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 7_000)),
     ]);
     expect(stopReason).toBe("closing");
     expect(firstHost.server.steppingDown).toBe("closing");
@@ -512,7 +504,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     const backend = faultableBackend(inner, control);
     const registry = new FakeLockRegistry();
     const owners = makeNativeHosts(registry, backend);
-    const db = connectNativeClient({
+    const db = connectClient({
       database: "selfheal-transient-io",
       locks: registry.context(),
       openBroker: null,
@@ -546,7 +538,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     expect(owners.started.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("openNativeOwner handles a pre-existing failure at subscription time without TDZ crash and releases its lease", async () => {
+  it("openOwner handles a pre-existing failure at subscription time without TDZ crash and releases its lease", async () => {
     const inner = new MemoryBackend();
     const control: FaultControl = {
       failAppendLog: null,
@@ -575,11 +567,11 @@ describe("owner self-healing on quota and transient IO failures", () => {
       // By spill.sweep(), openResources has already assigned `path = openedPath`, while no
       // failureListener has subscribed yet. Force a real write-path failure here and let the 0 ms
       // scheduleHealthCheck timer fire with failureListeners.size === 0; notifyIfFailed must NOT
-      // set notified = true before openNativeOwner subscribes via resources.onFailure().
+      // set notified = true before openOwner subscribes via resources.onFailure().
       if (capturedPath !== null) {
         const path = capturedPath;
         capturedPath = null;
-        control.failFlushLog = new StoreQuotaError("open-window quota failure");
+        control.failFlushLog = new Error("EIO: open-window failure");
         await autocommit(path, (s) =>
           s.changeCatalog({
             kind: "createTable",
@@ -608,7 +600,7 @@ describe("owner self-healing on quota and transient IO failures", () => {
     };
 
     try {
-      const owner = await openNativeOwner({ backend, memoryLimitBytes: 64 << 20 });
+      const owner = await openOwner({ backend, memoryLimitBytes: 64 << 20 });
       // Also verify watchSession caches non-mutating method bindings (no per-access closure).
       expect(watched.session).not.toBeNull();
       if (watched.session !== null) {

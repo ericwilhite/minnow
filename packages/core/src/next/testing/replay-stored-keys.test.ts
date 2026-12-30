@@ -1,6 +1,6 @@
 /**
- * A replayed key its live key delta already holds (REPLAY_EXISTING_KEY_RECHARGE, #123 review
- * P2-2): two indexes over one text column, 256 rows of 8,188-byte values filling each key arena to
+ * A replayed key its live key delta already holds (REPLAY_EXISTING_KEY_RECHARGE):
+ * two indexes over one text column, 256 rows of 8,188-byte values filling each key arena to
  * 256 bytes short of 2 MiB, then the first value committed again. Its step adds an entry to each
  * delta's existing key (`KeyDelta.add`), and grows no key arena; its text chunk's arena doubles
  * (4 MiB used). Its exact charge priced a new key in each, both key arenas doubled: 8,439,876 B
@@ -158,7 +158,7 @@ async function reopen(
 }
 
 /**
- * A NULL tuple is never encoded (#124 review P1-1). An index over (v, i): 256 rows of 8,183-byte
+ * A NULL tuple is never encoded. An index over (v, i): 256 rows of 8,183-byte
  * text, each key 8,191 bytes, leaving 256 bytes of its 2 MiB key arena; then one commit repeating
  * the first row beside (2 MiB of text, NULL). The tuple has no entry, so the writer takes it at any
  * size; replay encoded it whole before skipping it, growing the key batch past the catalog key
@@ -211,7 +211,7 @@ async function heldImage() {
 }
 
 /**
- * Pricing does not depend on credit the row account can give back (#124 review P2-1). Two indexes
+ * Pricing does not depend on credit the row account can give back. Two indexes
  * over v, 256 distinct 8,188-byte values filling each key arena to 256 bytes short of 2 MiB, then
  * the first again. Before each step the row grant's own reclaimer returns its idle credit, as the
  * governor may. The lookup borrowed that credit; refused, the repeated key was priced new in both
@@ -285,9 +285,8 @@ async function watchLookups<T>(
 
 /**
  * Replay gives its lookup batch back when it ends, whether the store opens, the open is cancelled
- * or it is refused (#124 r2 gate P3-2: without the release, 39–49 KB of row credit stayed
- * allocated for the engine's lifetime; released only on success, a cancelled or refused open kept
- * it). Refusals at caps from 13 to 18 MiB: those past the lookup's hold count.
+ * or it is refused (otherwise 39–49 KB of row credit stays allocated for the engine's lifetime or
+ * leaks on a cancelled or refused open). Refusals at caps from 13 to 18 MiB: those past the lookup's hold count.
  */
 it("gives the lookup batch back on success, cancel and refusal", async () => {
   const image = await heldImage();
@@ -341,8 +340,8 @@ it("gives the lookup batch back on success, cancel and refusal", async () => {
 /**
  * The lookup batch is built only after its hold is allocated in the row account (memory/governor.ts:
  * every byte is admitted before it exists). The allocation oracle sees the grant's events, not the
- * lookup's, so building the batch first and holding it after passes every other test (#124 r2 gate
- * P3-2). Here the write path's allocations during replay and the lookup's, in order.
+ * lookup's, so building the batch first and holding it after would pass other checks.
+ * Here the write path's allocations during replay and the lookup's, in order.
  */
 it("builds the lookup batch only after its hold is allocated", async () => {
   const image = await heldImage();
@@ -381,7 +380,7 @@ it("builds the lookup batch only after its hold is allocated", async () => {
 }, 120_000);
 
 /**
- * A NUMERIC key is priced at its encoded width (#124 review P2-2). An index over (v TEXT, n
+ * A NUMERIC key is priced at its encoded width. An index over (v TEXT, n
  * NUMERIC): 256 keys whose n is 0 fill the key arena to 256 bytes short of 2 MiB; then ("s", 0)
  * again and (251 bytes, 0), a key of exactly 256 bytes. Each NUMERIC component was priced 33
  * bytes, 0's two: the new key 287 bytes, the arena doubled. 4,218,084 B charged for 20,996 used.
@@ -438,7 +437,7 @@ it("prices a NUMERIC key at its encoded width", async () => {
 }, 120_000);
 
 /**
- * A held key at six full key arrays (#124 review P3-3). Replay reaches more deltas than a
+ * A held key at six full key arrays. Replay reaches more deltas than a
  * row-filled memtable holds: indexes created over stored rows backfill a row-empty memtable,
  * which takes a step whatever its bytes (`memtableTakes`). 32,768 stored INTs, six indexes
  * created after the log is recycled, then one stored INT again, before the flush publishes. Its
@@ -563,9 +562,9 @@ it("charges a backfill chunk's keys an earlier chunk stored no key growth", asyn
       expect(step.exact, "the step law on crash replay").toBeLessThanOrEqual(step.used + slack);
     }
     // The backfill's last chunk, which only repeats the first key: its key arena does not double.
-    // Its charge, not what it uses: the put adds the key at the slot its pricing found (#124 r3)
+    // Its charge, not what it uses: the put adds the key at the slot its pricing found
     // and encodes nothing, so the key batch charged at its most is never built (55,556 B used).
-    // A doubled 2 MiB arena alone is charged 4 MiB (5,820,376 B before the fix).
+    // A doubled 2 MiB arena alone would be charged 4 MiB (5,820,376 B).
     const last = need(steps.at(-1));
     expect(last.exact, "no key arena doubled").toBeLessThan(2 ** 21);
     expect(watch.unadmitted()).toEqual([]);

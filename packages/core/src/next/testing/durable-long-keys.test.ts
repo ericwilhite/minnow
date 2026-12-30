@@ -183,8 +183,8 @@ for (const seed of seedsFor("next-durable-long-key-recovery", [0xb531]))
   });
 /**
  * Replay enters a step's keys into every valid index, whichever of the table's indexes come first
- * (write/engine.ts `#putEntries`; #70 round 17 gate, P3-2: a shortcut that decided "no valid index"
- * from the first index alone dropped every later index's entries behind an invalidated one).
+ * (write/engine.ts `#putEntries`: deciding "no valid index" from the first index alone would drop
+ * every later index's entries behind an invalidated one).
  */
 it("replays a valid index's entries behind an invalidated one", async () => {
   reach.beginHistory();

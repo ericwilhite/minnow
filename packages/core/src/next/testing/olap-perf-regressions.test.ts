@@ -594,6 +594,67 @@ describe("OLAP execution optimizations", () => {
     }
   });
 
+  // PostgreSQL 18, float8_accum: a finite input that overflows Sxx raises 22003. The snapshot's rows
+  // were in memory when it opened; compact() wrote them as one group with rows it does not see.
+  it("keeps the overflow of AVG(float64) in a snapshot older than the group that holds its rows", async () => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      durability: "relaxed",
+    });
+    try {
+      await db.execute("CREATE TABLE t (id INT, v DOUBLE PRECISION)");
+      await db.execute("INSERT INTO t VALUES (1, 1e200), (2, -1e200)");
+      await expect(
+        db.transaction(
+          async (tx) => {
+            expect((await tx.query("SELECT COUNT(*) AS n FROM t")).rows()).toEqual([{ n: 2 }]);
+            // As many NULLs as the snapshot has rows.
+            await db.execute("INSERT INTO t VALUES (3, NULL), (4, NULL)");
+            await db.compact();
+            return (await tx.query("SELECT AVG(v) AS a FROM t")).rows();
+          },
+          { readOnly: true },
+        ),
+      ).rejects.toThrow(/out of range|overflow/i);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // The same snapshot, for the proof of how many groups a GROUP BY can have: the NULLs of rows it
+  // does not see passed for its own, so the groups' memory was sized for one group.
+  it("groups a snapshot's rows when their stored group has as many NULLs beside them", async () => {
+    const db = await MinnowDatabase.open({
+      backend: new MemoryBackend(),
+      durability: "relaxed",
+    });
+    try {
+      await db.execute("CREATE TABLE t (k TEXT, v DOUBLE PRECISION)");
+      await db.execute(
+        "INSERT INTO t SELECT repeat('k', 400) || n, n FROM generate_series(1, 1000) x(n)",
+      );
+      const queries = [
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY k",
+        "SELECT k, MAX(k) AS n FROM t GROUP BY k ORDER BY k",
+        "SELECT k, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY v) AS n FROM t GROUP BY k ORDER BY k",
+      ];
+      const before: unknown[] = [];
+      for (const sql of queries) before.push((await db.query(sql)).rows());
+      await db.transaction(
+        async (tx) => {
+          expect((await tx.query("SELECT COUNT(*) AS n FROM t")).rows()).toEqual([{ n: 1000 }]);
+          await db.execute("INSERT INTO t SELECT NULL, NULL FROM generate_series(1, 1000) x(n)");
+          await db.compact();
+          for (const [index, sql] of queries.entries())
+            expect((await tx.query(sql)).rows(), sql).toEqual(before[index]);
+        },
+        { readOnly: true },
+      );
+    } finally {
+      await db.close();
+    }
+  });
+
   it("migrates Int64Keys cleanly from safe-f64 mode to wide BigInt64Array mode", () => {
     const charge = memoryCharge();
     const table = new GroupTable([I64], charge, 64);

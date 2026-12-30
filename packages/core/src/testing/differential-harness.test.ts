@@ -1,7 +1,7 @@
 // eslint-disable-next-line no-restricted-imports -- Repository-only corpus IO, excluded from tarballs.
 import { readFileSync } from "node:fs";
 import { afterAll, expect, it } from "vitest";
-import { currentEngine } from "./differential-current.js";
+import { nextDifferentialEngine } from "./next-driver.js";
 import {
   assertIdentical,
   compareEngines,
@@ -28,7 +28,7 @@ for (const workload of sources) {
     const entered = new Set<string>([workload.name.split(":")[0] ?? ""]);
     try {
       for (const store of ["memory", "indexeddb", "opfs"] as const)
-        engines.push(await currentEngine(store));
+        engines.push(await nextDifferentialEngine(store));
       await compareEngines(workload, engines, (outcome) => {
         entered.add(outcome.ok ? "success" : "refusal");
         if (outcome.ok) {
@@ -54,7 +54,11 @@ it("matches the frozen evidence through the ordinary engine API", async () => {
   ) as { version: number; corpus: Array<{ workload: Workload; outcomes: CanonicalOutcome[] }> };
   expect(frozen.version).toBe(1);
   for (const { workload, outcomes } of frozen.corpus)
-    assertIdentical(workload, outcomes, await runWorkload(currentEngine, "memory", workload));
+    assertIdentical(
+      workload,
+      outcomes,
+      await runWorkload(nextDifferentialEngine, "memory", workload),
+    );
 }, 120_000);
 
 const probe: Workload = {
@@ -69,7 +73,7 @@ const probe: Workload = {
 for (const mutation of ["drop", "reorder", "scale", "error", "negative-zero"] as const)
   it(`mutant ${mutation}: ${mutation === "reorder" ? "passes" : "fails"} for its intended difference`, async () => {
     const factory: EngineFactory = async (store) => {
-      const inner = await currentEngine(store);
+      const inner = await nextDifferentialEngine(store);
       let step = 0;
       return {
         close: () => inner.close(),
@@ -87,7 +91,7 @@ for (const mutation of ["drop", "reorder", "scale", "error", "negative-zero"] as
         },
       };
     };
-    const expected = await runWorkload(currentEngine, "memory", probe);
+    const expected = await runWorkload(nextDifferentialEngine, "memory", probe);
     const actual = await runWorkload(factory, "memory", probe);
     if (mutation === "reorder") assertIdentical(probe, expected, actual);
     else {
@@ -98,7 +102,7 @@ for (const mutation of ["drop", "reorder", "scale", "error", "negative-zero"] as
       ).toHaveLength(1);
       expect(() => assertIdentical(probe, expected, actual)).toThrow(`"step":${String(index)}`);
     }
-    const engines = [await currentEngine("memory"), await factory("memory")];
+    const engines = [await nextDifferentialEngine("memory"), await factory("memory")];
     try {
       if (mutation === "reorder") await compareEngines(probe, engines);
       else {

@@ -1,5 +1,5 @@
 /**
- * The heap oracle's reading does not count garbage that V8 frees only later (#70 round 19).
+ * The heap oracle's reading does not count garbage that V8 frees only later.
  *
  * Law: the replay heap law (testing/replay-heap.ts; next/README.md) compares live memory after full
  * collections with what the governor holds. Garbage is not live.
@@ -33,8 +33,8 @@ function nativesSyntax(): boolean {
 /**
  * First in this file: the oracle's install call has run only a few times, so V8 keeps it as
  * bytecode, and flushes that bytecode once six collections V8 starts on its own pass without it
- * running (`--bytecode-old-age`). Its next call compiles it again from source (#70 round 19 gate:
- * with natives syntax off, a SyntaxError at the next reading). The engine's own work between two
+ * running (`--bytecode-old-age`). Its next call compiles it again from source (so natives syntax
+ * must stay enabled to avoid a SyntaxError on later readings). The engine's own work between two
  * samples runs far more collections than that (up to 590 in one replay campaign part).
  */
 it("reads again after V8 has collected on its own", async () => {

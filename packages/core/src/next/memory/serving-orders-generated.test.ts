@@ -1,13 +1,12 @@
 /**
- * Generated serving orders against an exact oracle (#71 r6 review, the reviewer's brute force
- * `orders.test.ts` as a seeded property): two queued holders and two waiting statements over a
- * writer account of eight 1 MiB regions, each pin a set of regions.
+ * Generated serving orders against an exact oracle: two queued holders and two waiting statements
+ * over a writer account of eight 1 MiB regions, each pin a set of regions.
  *
  * Law (GOVERNOR-WAIT-POLICY points 5–6, memory/README.md "Holder inventory", "Admission order
  * (R*)"): a statement is refused 53200 only when no safety order could serve it once everything
  * finite is released. So no statement is refused, or left waiting, when the FIFO serving order
- * finishes: here, every request is served. (#71's FIFO governor also checks each bound against
- * the exact FIFO bound, `exactBound`; R*'s safety order is not FIFO.)
+ * finishes: here, every request is served. (R*'s safety order is not FIFO, so its bound differs
+ * from the FIFO `exactBound`.)
  *
  * The oracle is physical and independent of the governor: what each live request holds, region
  * by region, in the FIFO order (holders first: H, then J; then R, then S). Each must fit beside
@@ -22,12 +21,11 @@
  * - R: a statement keeping `rHeld` and a snapshot pinning `rPins`; S: one keeping `sHeld`.
  *
  * With `listed`, the writer lists R's own account among its grants (`LentHoldings.grants`) while
- * its figure lies in W (#71 r10 review P1 3): R keeps that account whole, and the writer places
+ * its figure lies in W: R keeps that account whole, and the writer places
  * its figure in W (`retainedIn`, the placement contract), so it counts beside it, exactly.
  *
  * Once every finite holder has finished, no request is left waiting: R* refuses a knot's member
- * (memory/README.md "Knots"), and a bound above what can come back is no bound (#71 r10 review
- * P1 3).
+ * (memory/README.md "Knots"), and a bound above what can come back is no bound.
  *
  * Pins are reported by identity (`WaitingHoldings.pins` in W's `PinSpace`), or as figures
  * (`pinned`), which are exact only when the pins are disjoint and one owner is counted (beside
@@ -126,7 +124,7 @@ function permutations<T>(xs: readonly T[]): T[][] {
 }
 
 /**
- * Whether some order R* may serve in finishes (#77 r3 review: the governor must serve wherever its
+ * Whether some order R* may serve in finishes (the governor must serve wherever its
  * own order would, not only where FIFO does): the maintenance tier first (H's growth and J), then
  * the session tier (a statement that keeps credit: R, and S when it keeps any), then the
  * admissions, in any order within a tier; each request fitting beside what the live ones hold.
@@ -291,14 +289,14 @@ const cases: fc.Arbitrary<Case> = fc.record({
 const exact = (c: Case) => c.identity || (!c.two && !c.hPins.some((r) => c.rPins.includes(r)));
 /**
  * Where R*'s refusals carry the FIFO law: as `exact`, and R's pin (it lends no owner) by identity
- * or none. A figure pin that lies in no owner the order can name counts on its own in R* (#77 r3:
- * placed in the one owner counted, it hid that owner's account and left a knot unrefused), so
+ * or none. A figure pin that lies in no owner the order can name counts on its own in R* (placing
+ * it inside the one counted owner would hide that owner's account and leave a knot unrefused), so
  * there R may be refused early, never left waiting (memory/README.md "Knots").
  */
 const rStarExact = (c: Case) => exact(c) && (c.identity || c.rPins.length === 0);
 
-/** The reviewer's grid (orders.test.ts): 576 cases a report kind, each pin of 2 or 4 regions. */
-it("refuses none of the reviewer's grid when the FIFO order finishes", async () => {
+/** Exhaustive grid: 576 cases per report kind, each pin of 2 or 4 regions. */
+it("refuses none of the exhaustive grid when the FIFO order finishes", async () => {
   let finishes = 0;
   const refused: string[] = [];
   for (const identity of [true, false])
@@ -332,7 +330,7 @@ it("refuses none of the reviewer's grid when the FIFO order finishes", async () 
                   if (rStarExact(c) && bounded.settled.some((outcome) => outcome !== "served"))
                     refused.push(JSON.stringify({ c, settled: bounded.settled }));
                 }
-  // 168 of the 576 finish in FIFO order (the reviewer's count).
+  // 168 of the 576 cases finish in FIFO order.
   expect(finishes).toBe(168);
   expect(refused).toEqual([]);
 }, 180_000);
@@ -350,7 +348,7 @@ for (const seed of seedsFor("next-serving-orders", [0x71b1, 0x71b2]))
         // R* (memory/README.md "Admission order (R*)") serves in its safety order, work-
         // conserving, not FIFO: a statement's bound is judged beside the waiting statements its
         // tier serves first, and may serve it ahead of a holder that cannot fit, so the FIFO
-        // bound (`exactBound`, #71's law) is not its bound either way. Its law here is the one
+        // bound (`exactBound`) is not its bound either way. Its law here is the one
         // below: no request is refused or left waiting when the FIFO order finishes.
         void exactBound;
         // R*'s liveness (memory/README.md "Knots"): once the finite holder goes, every request

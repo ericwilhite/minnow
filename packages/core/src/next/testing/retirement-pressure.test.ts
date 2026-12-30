@@ -1,4 +1,4 @@
-/** R25/R8: immutable exact release inventories, fixed retirement window, both roots and pins. */
+/** Immutable exact release inventories, fixed retirement window, both roots and pins. */
 import { afterAll, expect, it } from "vitest";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { createReach, BOUNDED_RETIREMENT_REACH } from "../../testing/reach.js";

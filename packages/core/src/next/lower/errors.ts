@@ -1,5 +1,5 @@
-import { displayNames } from "../../engine/minted-names.js";
 import { UnsupportedPlanError } from "../errors.js";
+import { PlanningError, stackDepthError } from "../planning-error.js";
 import { EscapeStringError } from "../../engine/escape-strings.js";
 import { SqlTypeModifierError } from "../../engine/catalog-ddl-sources.js";
 
@@ -10,9 +10,11 @@ import { SqlTypeModifierError } from "../../engine/catalog-ddl-sources.js";
  * parser's position.
  */
 
+export { PlanningError };
+
 /**
- * A front-end construct lowering does not translate yet: one key per row of the "Unsupported at
- * first" table in INVENTORY.md, so the differential harness can count refusals per construct.
+ * A front-end construct lowering does not translate yet: one key per construct, so the
+ * differential harness can count refusals per construct.
  */
 export type UnsupportedConstruct =
   /** A MERGE form lowering cannot express (a generated column reading a later volatile value). */
@@ -29,7 +31,7 @@ export type UnsupportedConstruct =
   | "correlatedSubquery"
   /** A function or operator overload with no kernel signature yet. */
   | "function"
-  /** A column type the new core's catalog cannot declare yet (an array of an unknown element). */
+  /** A column type the catalog cannot declare yet (an array of an unknown element). */
   | "columnType"
   /** An ALTER TABLE form beyond ADD / RENAME / DROP COLUMN. */
   | "alterTable"
@@ -47,40 +49,16 @@ export type UnsupportedConstruct =
   | "selfReference"
   /** Reserved category for view replacement beyond compatible output descriptors. */
   | "replaceView"
-  /** A batch write that finds rows by key (update / delete batches need a lookup join, M3). */
+  /** A batch write that finds rows by key (update / delete batches need a lookup join). */
   | "batchWrite";
 
-/** Lowering refuses `detail`: the shared `UnsupportedPlanError` (next/errors.ts, R17.6). */
+/** Lowering refuses `detail`: the shared `UnsupportedPlanError` (next/errors.ts). */
 export function unsupported(construct: UnsupportedConstruct, detail: string): UnsupportedPlanError {
   return new UnsupportedPlanError(detail, { stage: "lower", construct });
 }
 
-/**
- * A SQL error found while typing and binding the statement against the catalog: an unknown
- * table (42P01) or column (42703), an ambiguous name (42702), no operator or function for the
- * argument types (42883), a type mismatch (42804), a constant out of its type's range (22003).
- * `sqlState` is PostgreSQL's code for the condition.
- */
-export class PlanningError extends Error {
-  readonly code = "MINNOW_PLANNING";
-  /** Where the parser failed: character offset and length in the statement text (additive). */
-  readonly position?: { readonly offset: number; readonly length: number };
-  constructor(
-    message: string,
-    readonly sqlState: string,
-    options?: {
-      readonly cause?: unknown;
-      readonly position?: { readonly offset: number; readonly length: number };
-    },
-  ) {
-    super(
-      displayNames(message),
-      options?.cause === undefined ? undefined : { cause: options.cause },
-    );
-    this.name = "PlanningError";
-    if (options?.position !== undefined) this.position = options.position;
-  }
-}
+/** Minnow's own limits on the size of a statement, raised as RangeErrors. */
+const SIZE_LIMIT = /^(?:A SQL statement|SQL text) cannot exceed /u;
 
 /**
  * PostgreSQL's SQLSTATE for a front-end failure, by what its message says (the front end's
@@ -88,6 +66,10 @@ export class PlanningError extends Error {
  * with two faults may report the other one PostgreSQL would report first.
  */
 export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^SELECT DISTINCT ON expressions must match initial ORDER BY expressions$/u, "42P10"],
+  [/^recursive (reference to )?query ".*" (must not appear|does not have the form) /u, "42P19"],
+  [/^aggregate functions are not allowed in a recursive query's recursive term$/u, "42P19"],
+  [/ in a recursive query is not implemented$/u, "0A000"],
   [/^Multiple ON .* clauses are not allowed$/u, "42601"],
   // X is the message snapshot's interpolation marker; runtime diagnostics name the operator.
   [
@@ -96,11 +78,14 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   ],
   [/^SELECT \* requires known columns for: /u, "42P01"],
   [/^Unknown table alias: /u, "42P01"],
-  [/^Unknown table for \S+: /u, "42P01"],
+  [/^Unknown table for .+: /su, "42P01"],
+  [/^aggregate functions are not allowed in FROM clause /u, "42803"],
   [/references an unavailable outer source: /u, "42P01"],
   // Grammar constructs, not functions: a wrong argument count is a syntax error in PostgreSQL.
   [/^(COALESCE|NULLIF|GREATEST|LEAST) requires /u, "42601"],
-  [/^(Unknown|Unsupported) function: /u, "42883"],
+  [/^(Unknown|Unsupported) function: |^function \S+ does not exist/u, "42883"],
+  [/^function \S+\(unknown\) is not unique$/u, "42725"],
+  [/^could not determine polymorphic type because input has type unknown$/u, "42804"],
   // An argument count no overload takes: "LENGTH requires exactly one argument", "ROUND
   // requires one or two arguments", "CONCAT takes at least 1 arguments", "NOW takes no arguments".
   [
@@ -109,25 +94,86 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   ],
   // An argument type no overload takes: "UPPER requires a string argument".
   [/^\S+ (requires an? [\w ]+ argument|takes [\w ]+ arguments)$/u, "42883"],
-  [/^Unsupported CAST target: /u, "42704"],
+  [
+    /^(?:REPLACE|LPAD|RPAD|OVERLAY|SUBSTR|LAG|LEAD) (?:requires|takes) a (?:string|value), /u,
+    "42883",
+  ],
+  [/^\S+ takes a string and optional trim characters$/u, "42883"],
+  [/^GENERATE_SERIES takes a start, |^GENERATE_SERIES over timestamps takes /u, "42883"],
+  [/^STRING_AGG requires a value and delimiter$/u, "42883"],
+  [/^\S+\(DISTINCT\) requires exactly one scalar argument$/u, "42883"],
+  [/^\S+ requires WITHIN GROUP \(ORDER BY \.\.\.\)$/u, "42883"],
+  [/^\S+ takes exactly one ORDER BY expression$/u, "42883"],
+  [/^A row (?:comparison takes a row on both sides|IN list takes row constructors)$/u, "42883"],
+  [/^WITHIN GROUP is required for ordered-set aggregate /u, "42809"],
+  [/^window function \S+ requires an OVER clause$/u, "42809"],
+  [/^DISTINCT is only supported inside aggregate functions$/u, "42809"],
+  [/^\S+ cannot order by another aggregate$/u, "42803"],
+  [/^NTILE requires a positive integer bucket count$/u, "22014"],
+  [/^NTH_VALUE requires a positive integer position$/u, "22016"],
+  [/^Unsupported DATE_TRUNC unit: /u, "22023"],
   [/^IDENTITY sequence options /u, "0A000"],
   [/^IDENTITY requires ALWAYS or BY DEFAULT$/u, "42601"],
   [/^Conflicting identity declarations for column /u, "42601"],
+  [/^subquery (has too (few|many) columns|must return only one column)$/u, "42601"],
+  [/^An? (scalar|IN|ANY\/ALL) subquery must select exactly one column$/u, "42601"],
   [/column names must be unique/u, "42701"],
-  [/must appear in (?:the )?GROUP BY/u, "42803"],
+  [/^(?:INSERT|Constraint) columns must be unique$/u, "42701"],
+  [/^Duplicate CTE name: /u, "42712"],
+  [/^MERGE source and target need distinct names$/u, "42712"],
+  [/^CREATE TABLE has two PRIMARY KEYs$/u, "42P16"],
+  [/^FOREIGN KEY and REFERENCES must name the same number of columns$/u, "42830"],
+  [
+    /^(?:CHECK .+|A generated column) cannot take a parameter$|^Parameter numbers start at /su,
+    "42P02",
+  ],
+  [/^table name ".+" specified more than once$/su, "42712"],
+  [/must appear in (?:the )?GROUP BY|uses ungrouped column/u, "42803"],
   [/^HAVING conditions must use aggregates, literals, or GROUP BY expressions$/u, "42803"],
-  [/^column \S+ does not exist$/u, "42703"],
-  [/^column reference \S+ is ambiguous$/u, "42702"],
-  [/^ORDER BY .+ is ambiguous$/u, "42702"],
+  [/^column .+ does not exist$/su, "42703"],
+  [/^(?:CHECK|Generated column) .+ refers to a column this table has no: /su, "42703"],
+  [/^Constraint column is not declared: /u, "42703"],
+  [/^SET qualifier must name the target table: /u, "42703"],
+  [/^Join column .+ is not a column of the join's /su, "42703"],
+  [/^RETURNING qualifier must name the target table: /u, "42P01"],
+  [/^column reference .+ is ambiguous$/su, "42702"],
+  [/^common column name .+ appears more than once in /su, "42702"],
+  [/^SQL (?:nesting cannot exceed|plan exceeds maximum AST size) /u, "54001"],
+  [SIZE_LIMIT, "54000"],
+  // SQL that PostgreSQL runs.
+  [
+    /^Row constructors cannot nest$|^A row constructor is only allowed in |^CUBE supports at most | positions cannot be used with SELECT \*|^GENERATE_SERIES arguments cannot refer to table rows$|^ON CONFLICT DO UPDATE cannot reassign the conflict key$|^JSON_TABLE (?:currently requires a constant document|document must be JSON text)$/u,
+    "0A000",
+  ],
+  [/^number of columns does not match number of values$/u, "42601"],
+  [/^non-integer constant in (?:GROUP BY|ORDER BY|DISTINCT ON)$/u, "42601"],
+  [/^SELECT DISTINCT orders by selected columns or output aliases only$/u, "42P10"],
+  [/^SELECT DISTINCT ON expressions must match initial ORDER BY expressions$/u, "42P10"],
+  [/^(?:GROUP BY|ORDER BY|DISTINCT ON) position -?\d+ is not in select list$/u, "42P10"],
+  [/^ORDER BY .+ is ambiguous$/su, "42702"],
   [/^missing FROM-clause entry for table /u, "42P01"],
   [/^argument of (ROWS|GROUPS) must be type bigint, not type \S+$/u, "42804"],
-  [/^frame (starting|ending) offset must not be negative$/u, "22013"],
-  [/^frame (starting|ending) offset must not be null$/u, "22004"],
   [/^bigint out of range$/u, "22003"],
+  [/^(LIMIT must not be negative|row count cannot be null in FETCH FIRST)/u, "2201W"],
+  [/^OFFSET must not be negative$/u, "2201X"],
+  [/^ORDER BY specified, but \S+ is not an aggregate function$/u, "42809"],
   [/^Offset RANGE frames require exactly one ORDER BY expression$/u, "42P20"],
   [/^Window frame (bounds are reversed|end cannot precede frame start)$/u, "42P20"],
   [/^GROUPS frames require ORDER BY inside/u, "42P20"],
+  [/^(?:table|WITH query) ".*" has \d+ columns available but \d+ columns specified$/su, "42P10"],
+  [/^invalid reference to FROM-clause entry for table .+: the combining JOIN type /su, "42P10"],
+  [/^Unknown window name: /u, "42704"],
+  [/^Duplicate window name: /u, "42P20"],
+  [/^cannot (?:override (?:PARTITION|ORDER) BY clause of|copy) window /u, "42P20"],
+  [/^(?:DISTINCT )?aggregate(?: function)?s are not allowed in /iu, "42803"],
+  [/ must use aggregates or GROUP BY expressions in a grouped query: /u, "42803"],
+  [/^aggregate function calls cannot contain window function calls$/u, "42803"],
+  [/^RETURNING cannot use aggregate functions$/u, "42803"],
+  [/^Generated column .+ cannot reference a generated column: /su, "42P17"],
+  [/^window functions are (?:not allowed in|only allowed in the select list)/iu, "42P20"],
   [/^Ambiguous or missing column: /u, "42702"],
+  [/^invalid input syntax for type json$|^JSON .+ contains an unpaired surrogate /u, "22P02"],
+  [/^unsupported Unicode escape sequence$/u, "22P05"],
   [
     /not supported|is only supported|are supported only|supports? only|cannot (use|contain|select)|^Unsupported /u,
     "0A000",
@@ -148,7 +194,11 @@ export function frontEndSqlState(message: string, positioned: boolean): string {
 
 /** A front-end failure as a `PlanningError` (see FRONT_END_STATES); others are returned as is. */
 export function frontEndError(error: unknown): unknown {
-  if (!(error instanceof TypeError)) return error;
+  if (!(
+    error instanceof TypeError ||
+    (error instanceof RangeError && SIZE_LIMIT.test(error.message))
+  ))
+    return stackDepthError(error) ?? error;
   const message = error.message;
   if (message === "TIMESTAMP precision other than 6 is not supported")
     return unsupported("columnType", message);

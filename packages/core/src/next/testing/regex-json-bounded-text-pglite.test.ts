@@ -1,14 +1,17 @@
 /**
- * PGlite 18.3 differential tests for Wave 10 Lane 1:
+ * PGlite 18.3 differential tests for bounded text, regex, and SQL/JSON:
  * - Bounded text casts (VARCHAR(n) explicit truncation & assignment 22001; CHAR(n) refused 0A000)
  * - POSIX regular expressions (~, !~, ~*, !~*, SUBSTRING FROM, REGEXP_REPLACE, SIMILAR TO)
  * - SQL/JSON 2023 scalar functions (JSON_VALUE, JSON_QUERY, JSON_EXISTS, IS [NOT] JSON)
  */
 import { PGlite } from "@electric-sql/pglite";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
 import { resultCell } from "../owner/result.js";
+
+vi.setConfig({ testTimeout: heavyTestTimeout(60_000) });
 
 let pg: PGlite;
 

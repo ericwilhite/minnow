@@ -1,5 +1,5 @@
 /**
- * The production fallback for an owner that does not place its figure (#71 r12 review P3): test
+ * The production fallback for an owner that does not place its figure: test
  * builds refuse such an owner where placement is ambiguous (`OwnerPlacementRequiredError`), so no
  * other suite runs the fallback. This file loads the governor with that check off
  * (`MINNOW_REQUIRE_HOLDER_REPORTS` unset), as production runs it.

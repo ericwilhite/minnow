@@ -8,12 +8,18 @@ import type { ColumnDef, IndexDef, TableDef, TableInput } from "../access/catalo
 import type { TableRules } from "../access/modify.js";
 import type { Snapshot, TableSnapshot } from "../access/snapshot.js";
 import type {
+  CommitReceipt,
   Durability,
   ExtentDeltaSink,
   WritePath,
   WriteTransaction,
 } from "../access/write-path.js";
-import { Governor, type MemoryGovernor, type Grant } from "../memory/governor.js";
+import {
+  Governor,
+  returnIdleOnReclaim,
+  type MemoryGovernor,
+  type Grant,
+} from "../memory/governor.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import { linkSignals, ownedController } from "../signals.js";
 import type { PhysicalType } from "../types.js";
@@ -23,6 +29,7 @@ import { allocateSelection } from "../vector/validity.js";
 import { allocateFlat, DecimalSpecial, type Batch, type FlatVector } from "../vector/vector.js";
 import { decodeUtf8, VarlenBuilder } from "../vector/varlen.js";
 import { MEMORY_CHUNK_ROWS } from "./columns.js";
+import { RunBuilder, type EncodedRun, type SortedKey } from "./runs.js";
 import { WritePathImpl, type EngineInput } from "./engine.js";
 import type { StatementImpl } from "./transaction.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -186,7 +193,7 @@ export function tableInput(
 
 /**
  * A write path that can be reopened over the same store: the simulated disk by default (crash
- * model), or the memory backend (`"memory"`) for benchmarks. The data space is B1's extent space
+ * model), or the memory backend (`"memory"`) for benchmarks. The data space is the extent space
  * (`openExtentSpace`) with format's reachability walk over the write path's manifest codecs.
  */
 export class Harness {
@@ -196,12 +203,14 @@ export class Harness {
   #release: (() => Promise<void>) | null = null;
   space!: ExtentSpace;
   path!: WritePathImpl;
-  /** The R25 extent-delta sink passed to every open (access/write-path.ts `ExtentDeltaSink`). */
+  /** The extent-delta sink passed to every open (access/write-path.ts `ExtentDeltaSink`). */
   extentDeltas: ExtentDeltaSink | null = null;
   /** Permanent owner grants passed to every open (`EngineInput.ownerHoldings`). */
   ownerHoldings: (() => number) | null = null;
   /** Called with the extent space before the write path opens over it (tests instrument reads). */
   onSpace: ((space: ExtentSpace) => void) | null = null;
+  /** The next opens' clock and `keyForwardRetentionMs`; by default the engine's. */
+  keyForwarding: { readonly now: () => number; readonly retentionMs: number } | null = null;
   /** The next open's signal (`EngineInput.options.signal`): cancels an open that waits. */
   signal: AbortSignal | undefined = undefined;
   /** Wall time of the last open's two phases: the extent space (its walk), then the write path. */
@@ -262,9 +271,11 @@ export class Harness {
         minimumBytes: 8 * 1024 * 1024,
         spillable: true,
       });
+      // As the native owner's (owner/native-boot.ts): the space's budget returns its idle credit.
+      returnIdleOnReclaim(startup);
       const started = performance.now();
-      // Ruling R25: startup reads the roots' extent lists; every open (and audit) cross-checks
-      // them against the full walk.
+      // Startup reads the roots' extent lists; every open and audit cross-checks them against the
+      // full walk.
       space = this.space = await openExtentSpace(session, {
         reachable: listedRootExtents(),
         walk: reachableExtents(),
@@ -278,7 +289,16 @@ export class Harness {
         session,
         space: this.space,
         governor: this.governor,
-        options: { durability: this.durability, signal: linked?.signal ?? stop.signal },
+        options: {
+          durability: this.durability,
+          signal: linked?.signal ?? stop.signal,
+          ...(this.keyForwarding === null
+            ? {}
+            : {
+                now: this.keyForwarding.now,
+                keyForwardRetentionMs: this.keyForwarding.retentionMs,
+              }),
+        },
         ...(this.extentDeltas === null ? {} : { extentDeltas: this.extentDeltas }),
         ...(this.ownerHoldings === null ? {} : { ownerHoldings: this.ownerHoldings }),
         tuning: {
@@ -323,7 +343,7 @@ export class Harness {
   }
 
   /** Abandons the write path as a crashed process does (no final header), leaving the store for
-   * any next opener (this harness, or `openNativeOwner` over `backend`). */
+   * any next opener (this harness, or `openOwner` over `backend`). */
   async abandon(): Promise<void> {
     await this.path.flush();
     WritePathImpl.abandonForCrash(this.path);
@@ -592,8 +612,16 @@ export async function autocommit(
     throw error;
   }
   const receipt = await tx.commit(null);
-  await receipt.durable;
+  await stored(path, receipt);
   return receipt.lsn;
+}
+
+/**
+ * Waits until the commit is stored, in both modes. On a full disk this rejects: the receipt of a
+ * relaxed commit waits for room instead, so a scenario that has the only path would never go on.
+ */
+export async function stored(path: WritePath, receipt: CommitReceipt): Promise<void> {
+  await (path.durability === "strict" ? receipt.durable : path.durable(receipt.lsn));
 }
 
 /** Independent test-only inventory of descriptors charged to the write path's metadata owner.
@@ -724,4 +752,12 @@ export function onGroupWait(
     return admitted;
   };
   return counts;
+}
+
+/** Test helper: encodes sorted keys (byte order; entries per key in row-id order) as a run. */
+export function encodeRun(keys: readonly SortedKey[]): EncodedRun | null {
+  const builder = new RunBuilder();
+  for (const { key, entries } of keys)
+    for (const entry of entries) builder.add(key, entry.rowId, entry.tombstone);
+  return builder.finish();
 }

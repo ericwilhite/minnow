@@ -1,6 +1,7 @@
 /** Read-only membership in a resident hash pass. Uses the existing table in place;
  * there is no second materialization of all keys when pressure starts.
  */
+import { noRoom } from "../errors.js";
 import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { Batch, Vector } from "../../vector/vector.js";
@@ -17,7 +18,7 @@ export class FrozenGroups {
     readonly charge: ByteCharge,
     readonly groups: number,
   ) {
-    if (!charge.allocate(2)) throw new Error("Frozen lookup row was not admitted");
+    if (!charge.allocate(2)) throw noRoom("aggregate", 2, "a group's lookup");
     this.#row = new Uint16Array(1);
     this.#encoded = new KeyBatch(charge, Infinity);
   }
@@ -37,7 +38,7 @@ export class FrozenGroups {
       { length: key.length, selection: { rows: this.#row, count: 1 } },
       this.#encoded,
     );
-    if (!result.done) throw new Error("Frozen key exceeded its admitted step");
+    if (!result.done) throw noRoom("aggregate", result.requiredBytes, "a group's key");
     return this.#encoded.key(0);
   };
   find(position: number): number {

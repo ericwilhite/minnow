@@ -51,6 +51,15 @@ function input(options: { signal?: AbortSignal; windowBytes?: number } = {}) {
   return { plan, request, governor };
 }
 
+it("installs the recipes of any number of sources", () => {
+  const h = input();
+  // A table that keeps nothing to install: the next source comes at once.
+  const view = { table: () => ({ segments: [], columns: [] }) } as unknown as Snapshot;
+  const runtime = new QueryRuntime(h.plan, h.request, view, new AbortController().signal);
+  const sources = Array.from({ length: 50_000 }, (_, tableId) => ({ tableId }));
+  expect(runtime.retryResidentSources(sources)).toBe(false);
+});
+
 it("reserves nested loan owners before fixed buffers and keeps them independent behind a queued admission", async () => {
   const h = input();
   const runtime = new QueryRuntime(
@@ -192,6 +201,59 @@ it.each(seedsFor("next-executor-explicit-loans", [0xb4cd, 0xb4ce]))(
           ["filter", 2, 4096],
         ],
       },
+    );
+    reach.assertReached();
+  },
+);
+
+/**
+ * Law (GOVERNOR-WAIT-POLICY point 5, memory/README.md): a request that can never be served beside
+ * what its own statement keeps is refused 53200; any other waits, and is served once the memory
+ * of others is free. An operator admitted outside the plan's reservation is such a request.
+ */
+it.each(seedsFor("next-executor-unreserved", [0xb4d1, 0xb4d2]))(
+  "refuses an unreserved operator that never fits beside its own statement (seed %i)",
+  async (seed) => {
+    const reach = createReach("unreserved operators", ["fits at once", "waits", "never fits"]);
+    const share = fc.integer({ min: 0, max: 12 });
+    await fc.assert(
+      fc.asyncProperty(share, share, share, async (kept, others, asked) => {
+        reach.beginHistory();
+        const h = input(),
+          runtime = new QueryRuntime(
+            h.plan,
+            h.request,
+            h.request.snapshot,
+            new AbortController().signal,
+          );
+        const room = h.governor.capBytes - h.governor.reserveBytes;
+        const unit = Math.floor(room / 12);
+        fc.pre(kept + others <= 12);
+        const own = await runtime.admit("own", kept * unit, false);
+        const other = await h.governor.admit({
+          label: "another statement",
+          minimumBytes: others * unit,
+          spillable: false,
+        });
+        let outcome = "waits";
+        const settled = Promise.resolve(runtime.admit("late", asked * unit, false)).then(
+          () => (outcome = "served"),
+          (error: unknown) =>
+            (outcome = (error as { sqlState?: string }).sqlState ?? String(error)),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        const never = kept + asked > 12;
+        const now = kept + others + asked <= 12;
+        expect(outcome).toBe(never ? "53200" : now ? "served" : "waits");
+        reach.reach(never ? "never fits" : now ? "fits at once" : "waits");
+        other.close();
+        await settled;
+        expect(outcome).toBe(never ? "53200" : "served");
+        own.close();
+        await runtime.close();
+        expect(h.governor.usedBytes).toBe(0);
+      }),
+      { seed, numRuns: 60 },
     );
     reach.assertReached();
   },
@@ -499,6 +561,32 @@ it.each(seedsFor("producer-phase-retirement", [0xb4c7, 0xb4c8]))(
   },
 );
 
+it("reports what stopped a phase, and what its cleanup met only when nothing else did", async () => {
+  // A full disk refuses a statement's spill, and then the cleanup of the same spill: the
+  // statement's error is the refusal, as `SpillQuotaError`'s documentation promises.
+  const h = input(),
+    signal = new AbortController().signal,
+    runtime = new QueryRuntime(h.plan, h.request, h.request.snapshot, signal);
+  const phase = (body: () => Promise<void>) =>
+    runtime
+      .resource(
+        async () => {
+          runtime.dispose(() => Promise.reject(new Error("cleanup")));
+          await body();
+        },
+        () => undefined,
+        true,
+      )
+      ?.then(
+        () => null,
+        (error: unknown) => error,
+      );
+  const refused = new Error("refused");
+  expect(await phase(() => Promise.reject(refused))).toBe(refused);
+  expect(await phase(() => Promise.resolve())).toBeInstanceOf(AggregateError);
+  await runtime.close();
+});
+
 it("retires production native parts and atomically binds the remaining plan on the same pin", async () => {
   const h = input(),
     signal = new AbortController().signal,
@@ -572,7 +660,11 @@ it.each(seedsFor("next-phase-progress-envelope", [0xb4d9, 0xb4da]))(
             );
           const result = new DeferredGrant("phase result");
           runtime.atomicResult(result, 64);
-          runtime.progressEnvelope(65536, multiple);
+          runtime.progressEnvelope({
+            bytes: 65536,
+            multiplicity: multiple,
+            sourceMultiplicity: multiple,
+          });
           runtime.readMinimum(0, source);
           const entries = [{ rel: { id: 9, op: "aggregate" as const }, minimum: 64, loanSlots: 1 }];
           const progress = source * multiple + 65536;

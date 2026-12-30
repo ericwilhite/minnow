@@ -202,9 +202,8 @@ describe.each(seedsFor("next-json-group-scoped-workspace", [0xb73c, 0xb73d]))(
                 opening = core.open();
                 await opening;
                 guard();
-                // Wide window peer-flag allocation has a separate native failure on55684d20
-                // too (B6-window-peer-flags-pressure.md). Keep these added window controls
-                // in its working range; original16MiB grouping controls stay60–64KiB.
+                // Keep these added window controls in wide window peer-flag allocation's
+                // working range; the 16 MiB grouping controls stay 60–64 KiB.
                 const width =
                   parentKind === "window"
                     ? kind === "array"

@@ -5,7 +5,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { createReach, OUTPUT_BUCKET_POOL_REACH } from "../../testing/reach.js";
 import { OBJECT_OVERHEAD_BYTES, Governor } from "../memory/governor.js";
 import { outputCapacity, ReturnPool } from "../exec/return-pool.js";
-import { recyclingFrame } from "../owner/recycling-frame.js";
+import { recyclingFrame } from "./recycling-frame.js";
 import { frameTransferList, FrameBufferError } from "../exec/result.js";
 import { referenceCapacity } from "../exec/output-class-test-support.js";
 

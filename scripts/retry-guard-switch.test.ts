@@ -55,8 +55,7 @@ const BUDGET = fileURLToPath(new URL("../packages/core/src/next/write/budget.ts"
 /**
  * A metadata pressure retry run by the shipped code, bundled for a browser (no `process`) with
  * the given defines, in a fresh context whose `setTimeout` counts its calls. Returns how many
- * timers the retry scheduled (Astra's re-check of #60: the guard's epoch timer was armed in a
- * shipped build).
+ * timers the retry scheduled (the guard's epoch timer must not arm in a shipped build).
  */
 async function timersOfPressureRetry(define: Record<string, string>): Promise<number> {
   const bundled = await build({

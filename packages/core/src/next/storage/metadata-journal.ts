@@ -1,10 +1,12 @@
 /**
- * Owner-private page chains for R8 descriptors, saved roots and reclaim worklists. Nothing here
- * is a recovery authority: a new owner resets MetadataStore and reconstructs from durable roots.
- * Callers serialize workspace use BEFORE acquiring the ownership-transition barrier. Every
- * operation then uses prepaid frames; it never asks the governor for memory or awaits a loan.
+ * Owner-private page chains for two-generation reclaim descriptors, saved roots and reclaim
+ * worklists. Nothing here is a recovery authority: a new owner resets MetadataStore and
+ * reconstructs from durable roots. Callers serialize workspace use BEFORE acquiring the
+ * ownership-transition barrier. Every operation then uses prepaid frames; it never asks the
+ * governor for memory or awaits a loan.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
+import { quotaRefusal } from "../storage-errors.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
 import {
   METADATA_PAGE_BYTES as SHARED_METADATA_PAGE_BYTES,
@@ -25,8 +27,6 @@ import {
 const METADATA_PAGE_BYTES = SHARED_METADATA_PAGE_BYTES;
 
 export const METADATA_WORKSPACE_BYTES = 512 * 1024;
-/** Eight direct-mapped compact control pages, including buffer/view/header allowance. */
-export const METADATA_CONTROL_CACHE_BYTES = 2752;
 const MAGIC = 0x504d4e4d; // MNMP; private to this owner, not a supported database encoding.
 const HEADER = 24;
 const CHECKSUM = METADATA_PAGE_BYTES - 4;
@@ -278,19 +278,25 @@ export interface ChainDescriptor {
 export class MetadataJournal {
   #next = 1;
   #free = 0;
-  #failed = false;
+  /** What a page access failed with first: pages may be half changed, so none is used again. */
+  #failure: unknown = null;
   constructor(
     readonly store: MetadataStore,
     readonly workspace: MetadataWorkspace,
   ) {}
   get failed(): boolean {
-    return this.#failed;
+    return this.#failure !== null;
   }
   get pages(): number {
     return this.#next - 1;
   }
   #live(): void {
-    if (this.#failed) throw new StoreCorruptionError("Owner-private metadata journal failed");
+    if (this.#failure === null) return;
+    // Refused space keeps its name: nothing is corrupt.
+    throw (
+      quotaRefusal(this.#failure) ??
+      new StoreCorruptionError("Owner-private metadata journal failed")
+    );
   }
   async read(handle: number, frame: Uint8Array, expected?: number): Promise<void> {
     this.#live();
@@ -317,7 +323,7 @@ export class MetadataJournal {
       )
         throw new StoreCorruptionError("Malformed owner-private metadata page");
     } catch (error) {
-      this.#failed = true;
+      this.#failure ??= error;
       throw error;
     }
   }
@@ -341,7 +347,7 @@ export class MetadataJournal {
       );
       this.workspace.writtenControl(handle, frame, view.getUint32(4, true), span);
     } catch (error) {
-      this.#failed = true;
+      this.#failure ??= error;
       throw error;
     }
   }

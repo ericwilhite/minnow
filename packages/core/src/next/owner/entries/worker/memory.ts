@@ -1,5 +1,5 @@
-/** Internal worker recipe: explicitly install with this store; importing installs nothing. */
-export { installNativeOwnerWorker } from "../../native-worker.js";
-export type { NativeWorkerScope } from "../../native-worker.js";
-export type { NativeBootOptions } from "../../native-boot.js";
-export * from "../storage/memory.js";
+/** Worker recipe: `installOwnerWorker` over an in-memory store. Importing installs nothing. */
+export { installOwnerWorker } from "../../native-worker.js";
+export type { OwnerWorkerScope } from "../../native-worker.js";
+export type { OwnerBootOptions } from "../../native-boot.js";
+export { MemoryBackend } from "../storage/memory.js";

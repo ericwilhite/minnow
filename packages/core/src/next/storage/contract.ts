@@ -37,7 +37,7 @@
  * - **Scratch** (`ScratchSpace`). The spill service's byte space: never flushed, never named by a
  *   root, emptied on open. OPFS: the `spill` file. IndexedDB: a dedicated `spill` object store.
  *
- * ## Startup order (lead rulings R13/R16.6; the ownership track drives it)
+ * ## Startup order
  * 1. `acquire` the fence (Web Lock, then handles or epoch).
  * 2. `open` the store session.
  * 3. Open the extent space (`extents.ts` `OpenExtentSpace`): read the current and previous roots
@@ -81,6 +81,13 @@
  *    rejects with `OwnershipLostError` and changes nothing. Its reads may reject the same way
  *    (OPFS closes its handles; IndexedDB checks the epoch in every read transaction), and are never
  *    answered from a store the newer owner has rearranged.
+ * 8. **What an open reads stays.** The roots and the log that a session reads are durable by the
+ *    time it answers, also when the process that wrote them was killed before its own flush. An
+ *    owner clears a log because a root covers it, and shows rows because the log holds them, so a
+ *    later power loss must take neither away. If they cannot be made durable, the read rejects and
+ *    the open fails: nothing is shown that the store may still lose. Flushing takes no new space,
+ *    so a full disk does not stand in the way. The file store flushes each file before its first
+ *    read; on IndexedDB the strict commit that takes the epoch covers every earlier commit.
  *
  * With an honest flush every acknowledged commit survives. With a lying flush (a write-back cache
  * lost on power failure) a cleanly truncated log loses at most the newest group, and that loss is
@@ -108,7 +115,7 @@
  *   epoch fence checked inside every read-write transaction, ArrayBuffer values (never Blobs) and
  *   byte records keyed by offset; over the platform's IndexedDB in browsers, over `sim-idb.ts` (a
  *   write-ahead log on the simulated disk, same crash model) in the storage kit.
- *   **Platform assumption** (decided 2026-11-05): data, log and spill writes commit `relaxed`;
+ *   **Platform assumption**: data, log and spill writes commit `relaxed`;
  *   `publish` and `flushLog` commit `strict`. Guarantees 1 and 3 then rest on each engine keeping
  *   one write-ahead log per database and committing in order, so that a strict commit makes every
  *   earlier relaxed commit durable too (Chromium's LevelDB log, Firefox's and WebKit's SQLite in
@@ -121,7 +128,9 @@
  * - `select.ts` (`chooseBackend`): OPFS where sync handles work, else IndexedDB, else memory.
  * Every implementation runs `storage/conformance.ts`.
  */
-import type { CacheMemory } from "./extents.js";
+import { MinnowError } from "../../minnow-error.js";
+import type { StorageUnresponsiveError } from "../storage-errors.js";
+import type { ByteBudget, CacheMemory } from "./extents.js";
 
 /** Data-space extents start at multiples of this. */
 export const DATA_ALIGN = 4096;
@@ -170,6 +179,15 @@ export interface ScratchSpace {
    * (OPFS) keeps nothing per extent and has no such method.
    */
   chargeTo?(memory: CacheMemory): void;
+  /**
+   * Optional (additive): dedicated I/O batching floor in bytes for a scratch backend whose writes
+   * each cost a platform transaction (IndexedDB). When positive, the owner admits a permanent
+   * grant of this size and passes it to `attachIoBudget` so spill writes can batch even while
+   * spilling operators occupy all ordinary memory.
+   */
+  ioBufferBytes?(capBytes: number): number;
+  /** Optional (additive): installs the dedicated I/O batching budget returned by `ioBufferBytes`. */
+  attachIoBudget?(budget: ByteBudget, bytes: number): void;
   /** Optional (additive): drop that bookkeeping and return its charge (sweep, close). */
   dispose?(): Promise<void>;
 }
@@ -228,10 +246,16 @@ export interface OwnerLease {
   /** Aborted when ownership is lost (lock stolen, epoch moved). The session refuses mutations. */
   readonly signal: AbortSignal;
   /**
+   * Calls `listener` once if the platform's storage stops answering, after the operations that
+   * waited for it failed with `StorageUnresponsiveError`: every later one does too, so the owner
+   * should release the lease. Absent where nothing can wait without an end.
+   */
+  onUnresponsive?(listener: (error: StorageUnresponsiveError) => void): void;
+  /**
    * Closes handles and releases the lock. Idempotent. The owner awaits it before terminating its
    * worker (IndexedDB: in-flight transactions finish, bounded, then any left are aborted, and the
-   * connection closes before the lock is released; WebKit can otherwise block IndexedDB for the
-   * session: DECISIONS.md "Step-down"). Backends with transactions to settle report them.
+   * connection closes before the lock is released, so WebKit cannot leave IndexedDB blocked for the
+   * session). Backends with transactions to settle report them.
    *
    * Rejects with `ReleaseUnsettledError` when an aborted transaction never reported its end within
    * a second bound: the lock is released and the connection closed anyway, so a successor can take
@@ -283,6 +307,15 @@ export interface StorageBackend {
    */
   scratch(lease: OwnerLease): ScratchSpace | null;
 }
+
+/** One range of `StoreSession.readDataRanges`: fills `target` from `offset`. */
+export interface RangeRead {
+  readonly offset: number;
+  readonly target: Uint8Array;
+}
+
+/** Runs one bounded step of an audit when its caller has room for it. */
+export type AuditTurn = (step: () => Promise<void>) => Promise<void>;
 
 export interface StoreSession {
   readonly epoch: number;
@@ -340,12 +373,29 @@ export interface StoreSession {
    * the data length.
    */
   readDataInto(offset: number, target: Uint8Array, options?: ReadDataOptions): Promise<void>;
+  /**
+   * `readDataInto` for several disjoint ranges, ascending by offset, in ONE platform request. Only
+   * a session whose reads each cost a transaction has it (IndexedDB: a wide table's directories,
+   * one small range per column, took one transaction each). The session bounds the platform's own
+   * copies in flight. Absent, a range read alone costs no more than it would in a group, and the
+   * caller loops.
+   */
+  readDataRanges?(reads: readonly RangeRead[]): Promise<void>;
   /** Guarantee 5. */
   releaseData(ranges: readonly DataRange[]): Promise<void>;
   /** Bytes in the data space (the allocator's high-water mark on open). */
   dataLength(): Promise<number>;
-  /** Optional backend-wide physical integrity check; called by audit and test-build open. */
-  audit?(signal?: AbortSignal): Promise<void>;
+  /**
+   * About how many more bytes the platform would store, or null when it does not say. An estimate:
+   * a write within it may still be refused. Absent for a store without a limit it knows of. One
+   * that throws, rejects, gives NaN, or does not answer within a second counts as null too.
+   */
+  estimateRoom?(): Promise<number | null>;
+  /**
+   * Optional backend-wide physical integrity check; called by audit and test-build open. Writes may
+   * run beside it: it reads in steps, each consistent in itself, and `turn` runs one step at a time.
+   */
+  audit?(signal?: AbortSignal, turn?: AuditTurn): Promise<void>;
 
   /** Body length in bytes (excluding header slots), as this session sees it. */
   logLength(): number;
@@ -364,7 +414,21 @@ export interface StoreSession {
   writeLogHeader(slot: 0 | 1, bytes: Uint8Array): Promise<void>;
   /** Guarantee 3. */
   flushLog(): Promise<void>;
-  /** Cuts the body to `length` bytes, durably. Recovery uses it to drop an invalid tail. */
+  /**
+   * Cuts the body to `length` bytes, durably. Recovery uses it to drop an invalid tail, and the
+   * log appender to settle a refused append.
+   *
+   * **Refused space.** Any call may reject with `StoreQuotaError`. It then stored nothing that
+   * counts: `publish` did not publish (the previous root stays the durable one), a data write may
+   * have left bytes no root reaches, and log bytes appended since the last `flushLog` may or may
+   * not be there. A session may refuse every later mutation with the same error, except that
+   * `truncateLog(length)`, for a `length` no later than the last flushed end, still runs. It needs
+   * no space, so other writes still queued are dropped, not stored with it. (An IndexedDB record
+   * that a later batch had already extended is written again, shorter. If that is refused, the
+   * outcome is unknown, and the caller must say so.) Once it resolves
+   * nothing past `length` will ever be replayed, the log may be written or reset again, and fresh
+   * data written. No root may be published through that session afterwards.
+   */
   truncateLog(length: number): Promise<void>;
   /** Empties the body and both header slots, durably. */
   resetLog(): Promise<void>;
@@ -373,7 +437,7 @@ export interface StoreSession {
   close(): Promise<void>;
 }
 
-/** Error names a sync-handle open throws while another context holds the file (probe 2026-11-05). */
+/** Error names a sync-handle open throws while another context holds the file. */
 export function isBusyError(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -384,7 +448,7 @@ export function isBusyError(error: unknown): boolean {
 }
 
 /** A mutation from a session whose ownership has been lost (stolen lock or moved epoch). */
-export class OwnershipLostError extends Error {
+export class OwnershipLostError extends MinnowError {
   readonly code = "MINNOW_OWNERSHIP_LOST";
   constructor(epoch: number) {
     super(`Store ownership of epoch ${String(epoch)} was lost`);
@@ -398,12 +462,13 @@ export { OwnerUnresponsiveError } from "../errors.js";
 /** Defined once in next/storage-errors.ts: storage, spill, owner and client share the same classes. */
 export {
   SpillQuotaError,
+  StorageUnresponsiveError,
   StoreCorruptionError,
   StoreLockedError,
   StoreQuotaError,
 } from "../storage-errors.js";
 
-export class StoreClosedError extends Error {
+export class StoreClosedError extends MinnowError {
   readonly code = "MINNOW_STORE_CLOSED";
   constructor(message = "Store session is closed") {
     super(message);
@@ -442,10 +507,12 @@ export class ReleaseUnsettledError extends Error {
       readonly transactions: readonly UnsettledTransaction[];
       readonly waitedMs: number;
     },
+    options?: ErrorOptions,
   ) {
     super(
       `The lease was released with ${String(report.unsettled)} transaction(s) that never ended ` +
         `after being aborted (${String(report.waitedMs)} ms): their outcome is unknown`,
+      options,
     );
     this.name = "ReleaseUnsettledError";
     this.drained = report.drained;

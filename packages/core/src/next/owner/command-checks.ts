@@ -1,12 +1,21 @@
 /** Native, non-ending command checks over immutable accepted images and bounded index cursors.
  * Root funds the shared cursor step; image leases end before its progress callback. */
 import { linkSignals, ownedController, ownedSignal, withLinkedSignal } from "../signals.js";
-import type { CatalogView, ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
+import {
+  supportIndexOf,
+  type CatalogView,
+  type ColumnDef,
+  type ForeignKeyDef,
+  type IndexDef,
+  type TableDef,
+} from "../access/catalog.js";
 import type { IndexCursor, IndexRangePlan } from "../access/key-index.js";
 import {
   ForeignKeyViolationError,
   UniqueViolationError,
   RestrictViolationError,
+  foreignKeyViolationNames,
+  uniqueViolationNames,
 } from "../access/modify.js";
 import {
   ROW_IMAGE_UNREAD,
@@ -234,6 +243,7 @@ export class NativeCommandChecks {
       image.release();
     }
   }
+  /** Up to `maximum` rows under `key`: their count; `#out` holds their native IDs. */
   async #matches(
     tableId: number,
     index: IndexDef,
@@ -263,6 +273,8 @@ export class NativeCommandChecks {
         if (part === 0) break;
         count += part;
       }
+      const table = view.internalTable(tableId);
+      for (let i = 0; i < count; i++) out[i] = table.rowId(out[i] ?? invalid());
       return count;
     } finally {
       cursor?.close();
@@ -298,7 +310,7 @@ export class NativeCommandChecks {
       )
         invalid();
       const index = def.indexes.find((candidate) => candidate.id === fk.parentIndexId),
-        support = child.indexes.find((candidate) => candidate.id === fk.supportIndexId);
+        support = supportIndexOf(child, fk);
       if (!index) invalid();
       if (
         (!support && !fk.enforced) ||
@@ -317,8 +329,8 @@ export class NativeCommandChecks {
         scope = this.scope,
         out = this.#out ?? invalid();
       return targets.capture(async function* (captureSignal) {
-        // Linked for this capture (next/signals.ts): one per changed parent row of a cascade
-        // (#84 review: an `AbortSignal.any` per parent). Checked from its sources, released here.
+        // Linked for this capture (next/signals.ts), one per changed parent row of a cascade,
+        // checked from its sources and released on exit.
         const linked = linkSignals([stop, captureSignal]),
           combined = linked.signal;
         try {
@@ -543,26 +555,75 @@ export class NativeCommandChecks {
   }
 
   /** Unchanged and NULL OLD keys have no RI action. Save equality bytes in prepaid
-   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode. */
+   * scratch before encoding NEW; the shared KeyBatch is overwritten on each encode.
+   * `columnId`: asks about this column of the key alone. */
   parentKeyChanged(
     row: Pick<AcceptedCommandRow, "tableId" | "images">,
     indexId: number,
     signal: AbortSignal,
+    columnId?: number,
   ): Promise<boolean> {
     return this.#work(signal, async (stop) => {
       const table = tableOf(this.scope.statement.catalog, row.tableId),
         index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
-        old = await this.#key(row, index, index.columnIds, stop, "old"),
+        columnIds = columnId === undefined ? index.columnIds : [columnId],
+        old = await this.#key(row, index, columnIds, stop, "old"),
         previous = this.#previous ?? invalid();
       if (!old) return false;
       if (old.length > previous.length) invalid();
       previous.set(old);
       const length = old.length,
-        next = await this.#key(row, index, index.columnIds, stop, "new");
+        next = await this.#key(row, index, columnIds, stop, "new");
       if (next?.length !== length) return true;
       for (let i = 0; i < length; i++) if (previous[i] !== next[i]) return true;
       return false;
     });
+  }
+  /** Whether `row` had the values of the key `indexId` in the columns `others` too before its change. */
+  hadInBoth(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
+    others: readonly number[],
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid();
+      return this.#sameKey(row, index.columnIds, row, others, index, stop);
+    });
+  }
+  /** Whether `child` references the key that `parent` had before its change. */
+  referencesOldKey(
+    child: Pick<AcceptedCommandRow, "tableId" | "images">,
+    fk: ForeignKeyDef,
+    parent: Pick<AcceptedCommandRow, "tableId" | "images">,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, fk.parentTableId),
+        index = table.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid();
+      return this.#sameKey(child, fk.columnIds, parent, index.columnIds, index, stop);
+    });
+  }
+  /** Whether two rows had the same values, as a key of `index`, in some of their columns each. */
+  async #sameKey(
+    a: Pick<AcceptedCommandRow, "tableId" | "images">,
+    aColumns: readonly number[],
+    b: Pick<AcceptedCommandRow, "tableId" | "images">,
+    bColumns: readonly number[],
+    index: IndexDef,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const held = await this.#key(a, index, aColumns, signal, "old"),
+      previous = this.#previous ?? invalid();
+    if (!held) return false;
+    if (held.length > previous.length) invalid();
+    previous.set(held);
+    const length = held.length,
+      key = await this.#key(b, index, bColumns, signal, "old");
+    if (key?.length !== length) return false;
+    for (let i = 0; i < length; i++) if (previous[i] !== key[i]) return false;
+    return true;
   }
   /** A NULL NEW reference has no child check. Unlike parent actions, NULL OLD to
    * non-NULL NEW is a change and must not be silently skipped. */
@@ -637,6 +698,76 @@ export class NativeCommandChecks {
       return key !== null && (await this.#matches(table.id, index, key, 1, stop)) !== 0;
     });
   }
+  /** The row that holds the parent key `row` left, or gets, by its native ID; null when none does. */
+  parentKeyHolder(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
+    signal: AbortSignal,
+    side: "old" | "new" = "old",
+  ): Promise<number | null> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        key = await this.#key(row, index, index.columnIds, stop, side);
+      if (key === null || (await this.#matches(table.id, index, key, 1, stop)) === 0) return null;
+      return this.#out?.[0] ?? invalid();
+    });
+  }
+  /** The refusal (23505) of a statement where another row took the key of `row` before it left it. */
+  takenKeyRefusal(
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
+    signal: AbortSignal,
+  ): Promise<Error> {
+    return this.#work(signal, async (stop) => {
+      const { catalog } = this.scope.statement,
+        table = tableOf(catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        key = (await this.#key(row, index, index.columnIds, stop, "old")) ?? invalid();
+      const names = uniqueViolationNames(catalog, table.id, indexId);
+      return new UniqueViolationError(table.id, indexId, key.slice(), names);
+    });
+  }
+  /** The refusal (23503) of a child that got the key of `row` when no row held it any more. */
+  missingParentRefusal(
+    child: TableDef,
+    fk: ForeignKeyDef,
+    row: Pick<AcceptedCommandRow, "tableId" | "images">,
+    signal: AbortSignal,
+  ): Promise<Error> {
+    return this.#work(signal, async (stop) => {
+      const table = tableOf(this.scope.statement.catalog, row.tableId),
+        index = table.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid(),
+        key = (await this.#key(row, index, index.columnIds, stop, "old")) ?? invalid();
+      return new ForeignKeyViolationError(child.id, fk.id, "missingParent", key.slice(), {
+        tableName: child.name,
+        constraintName: fk.name,
+      });
+    });
+  }
+  /** Whether two rows of one parent table left the same key. */
+  sameParentKeyLeft(
+    a: Pick<AcceptedCommandRow, "tableId" | "images">,
+    b: Pick<AcceptedCommandRow, "tableId" | "images">,
+    indexId: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    return this.#work(signal, async (stop) => {
+      if (a.tableId !== b.tableId) invalid();
+      const table = tableOf(this.scope.statement.catalog, a.tableId),
+        index = table.indexes.find((index) => index.id === indexId) ?? invalid(),
+        first = await this.#key(a, index, index.columnIds, stop, "old"),
+        previous = this.#previous ?? invalid();
+      if (!first) return false;
+      if (first.length > previous.length) invalid();
+      previous.set(first);
+      const length = first.length,
+        second = await this.#key(b, index, index.columnIds, stop, "old");
+      if (second?.length !== length) return false;
+      for (let i = 0; i < length; i++) if (previous[i] !== second[i]) return false;
+      return true;
+    });
+  }
   /** Ordered parent constraint action. A complete fresh child capture established
    * referenced; no callback or mutation runs between that capture and this check. */
   verifyParentRestriction(
@@ -658,19 +789,34 @@ export class NativeCommandChecks {
         key = await this.#key(row, index, index.columnIds, stop, "old");
       if (!key) return;
       if (!restrict && (await this.#matches(table.id, index, key, 1, stop)) !== 0) return;
-      if (restrict) throw new RestrictViolationError(table.id, foreignKeyId, key.slice());
-      throw new ForeignKeyViolationError(table.id, foreignKeyId, "referenced", key.slice());
+      const names = foreignKeyViolationNames(this.scope.statement.catalog, table.id, foreignKeyId);
+      if (restrict) throw new RestrictViolationError(table.id, foreignKeyId, key.slice(), names);
+      throw new ForeignKeyViolationError(table.id, foreignKeyId, "referenced", key.slice(), names);
     });
   }
+  /**
+   * Refuses the row if an earlier one holds its key. PostgreSQL names the row that repeats a key, so
+   * a later holder is refused in its own turn. Row IDs ascend in the order of the writes.
+   */
   verifyUnique(row: AcceptedCommandRow, signal: AbortSignal): Promise<void> {
     return this.#work(signal, async (stop) => {
       if (!(await this.#live(row, stop))) return;
+      const isEarlier = (rowId: number): boolean => rowId < (row.newRowId ?? invalid());
       const table = tableOf(this.scope.statement.catalog, row.tableId);
       for (const index of table.indexes) {
         if (!index.unique || index.invalid === true) continue;
         const key = await this.#key(row, index, index.columnIds, stop);
-        if (key && (await this.#matches(table.id, index, key, 2, stop)) > 1)
-          throw new UniqueViolationError(table.id, index.id, key.slice());
+        if (
+          key &&
+          (await this.#matches(table.id, index, key, 2, stop)) > 1 &&
+          (this.#out ?? invalid()).subarray(0, 2).some(isEarlier)
+        )
+          throw new UniqueViolationError(
+            table.id,
+            index.id,
+            key.slice(),
+            uniqueViolationNames(this.scope.statement.catalog, table.id, index.id),
+          );
       }
     });
   }
@@ -684,7 +830,10 @@ export class NativeCommandChecks {
         index = parent.indexes.find((index) => index.id === fk.parentIndexId) ?? invalid(),
         key = await this.#key(row, index, fk.columnIds, stop);
       if (key && (await this.#matches(parent.id, index, key, 1, stop)) === 0)
-        throw new ForeignKeyViolationError(table.id, fk.id, "missingParent", key.slice());
+        throw new ForeignKeyViolationError(table.id, fk.id, "missingParent", key.slice(), {
+          tableName: table.name,
+          constraintName: fk.name,
+        });
     });
   }
   close(): Promise<void> {

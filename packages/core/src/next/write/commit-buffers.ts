@@ -8,6 +8,14 @@ export const COMMIT_MINIMUM_BYTES = 6 * 1024 * 1024;
 /** Typed-array/buffer headers, ownership entry and a queue slot (governor object unit). */
 export const COMMIT_BUFFER_OVERHEAD = 192;
 export const LOG_QUEUE_BYTES = 1024 * 1024;
+/**
+ * Commit credit the writer keeps beyond its resident buffers from a ready open to close, for standalone
+ * frames that log sequence reservations (`WritePathImpl.#logSequence`). A statement calls
+ * `nextval` in the middle of its work, beside all it holds, so a reservation may never wait in the
+ * governor: that wait could be for the statement's own memory. It waits for the log to drain
+ * instead, which needs none. Room for about forty frames, the buffer that joins them included.
+ */
+export const SEQUENCE_LOG_BYTES = 16 * 1024;
 
 export interface BufferAllocator {
   create(bytes: number): Uint8Array;

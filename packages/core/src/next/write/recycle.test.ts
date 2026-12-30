@@ -373,8 +373,8 @@ const SEQUENCE_REACH = [
 ] as const;
 const sequenceReach = createReach("next-write-log-recycle-sequences", SEQUENCE_REACH);
 
-describe("log recycling under sequence-only traffic (review B3-p2b-1 #5)", () => {
-  it("standalone sequence frames trigger recycling (the reviewer's probe)", async () => {
+describe("log recycling under sequence-only traffic", () => {
+  it("standalone sequence frames trigger recycling", async () => {
     const bound = 4096;
     const harness = new Harness("strict", "memory", undefined, undefined, {
       logRecycleBytes: bound,

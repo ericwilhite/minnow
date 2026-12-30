@@ -1,22 +1,22 @@
 /**
- * An import cancelled at every step, at four caps, through the real owner protocol (#71 r7
- * review's matrix). The cancel is delivered to the `OwnerServer` before the step goes on, so the
+ * An import cancelled at every step, at four caps, through the real owner protocol.
+ * The cancel is delivered to the `OwnerServer` before the step goes on, so the
  * server, not the client, sees it.
  *
- * Law (lead ruling 2026-11-29; next/README.md "Import replaces the target"; storage/contract.ts
+ * Law (next/README.md "Import replaces the target"; storage/contract.ts
  * `publish`): publication is atomic, and what recovery reads decides it, not the publish call's
  * acknowledgement.
  * - A publish attempted and refused, not cancelled: `ImportNotPublishedError` with the store's
- *   fault as its cause, the old data (lead ruling 2026-12-01).
+ *   fault as its cause, the old data.
  * - Before publication: the caller's own abort reason, the old data, and no wait on memory; a
- *   publish that fails as it is cancelled is the caller's reason too (#71 r8 P2). When the owner
+ *   publish that fails as it is cancelled is the caller's reason too. When the owner
  *   stepped down, the next call on that connection is `OwnerUnreachableError`.
- * - After publication: success when the reopen fits; otherwise a typed 53200 saying the snapshot
- *   was published, at once, never a wait on an independent holder. A fresh open sees the new
+ * - After publication: success when the reopen fits; otherwise `ImportPublishedError`
+ *   (40003), at once, never a wait on an independent holder. A fresh open sees the new
  *   data.
  * - When the store cannot say which (the read deciding it fails): `ImportOutcomeUnknownError`
- *   (40003) with that error as its cause, never the caller's reason (#71 r8 P1). One readable slot
- *   holding the newer root says so, whatever the other does (#71 r10 review P2): here the new root
+ *   (40003) with that error as its cause, never the caller's reason. One readable slot
+ *   holding the newer root says so, whatever the other does: here the new root
  *   lands in slot 1, so a failing slot 0 is published, a failing slot 1 unknown.
  * - An I/O error during an ordinary reopen stays that I/O error, cancelled or not.
  * - Every governor drains to zero.
@@ -31,16 +31,15 @@
  * the read deciding a lost publication failing (either slot).
  */
 import { afterEach, expect, it, vi } from "vitest";
-import { Governor, type Grant } from "../memory/governor.js";
+import type { Grant } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { OwnerServer } from "../owner/server.js";
-import { createLowerer } from "../lower/create.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { IDBFactory } from "fake-indexeddb";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
+import { openBackendSession, registerAccountingOpener } from "../storage/session-accounting.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
@@ -60,7 +59,6 @@ const STAGES = [
   "the owner minimum waits",
   "a root read fails",
   "a root read fails, not cancelled",
-  // #71 r8 review.
   "the import's admission",
   "the spool's write",
   "a load data write",
@@ -97,7 +95,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           stop = new AbortController(),
           reason = new Error("caller reason");
         const factory = new IDBFactory();
-        const backend =
+        const realBackend =
           store === "OPFS"
             ? createOpfsBackend({
                 name: "target",
@@ -109,7 +107,6 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                 locks: new SimLocks(),
                 database: () => openIndexedDb(factory, "target"),
               });
-        const realOpen = backend.open.bind(backend);
         // Set from the publish proxy (a state object: closures' writes are not narrowed away).
         const seen = { published: false };
         let armed = false,
@@ -128,9 +125,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           stage === "the publish's ack is lost" ||
           stage === "the publish's ack is lost, room to reopen" ||
           deciding;
-        backend.open = async (lease) => {
-          const session = await realOpen(lease);
-          return new Proxy(session, {
+        const wrapSession = (session: Awaited<ReturnType<typeof realBackend.open>>) =>
+          new Proxy(session, {
             get(target, key) {
               if (key === "publish")
                 return async (root: Uint8Array) => {
@@ -148,68 +144,84 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                     if (ackLost) throw new Error("publication acknowledgement lost");
                   }
                 };
-              if (key === "writeData" && armed && stage === "a load data write")
+              if (key === "writeData")
                 return async (...args: unknown[]) => {
                   await (target.writeData as (...a: unknown[]) => Promise<unknown>)(...args);
-                  if (!cancelled) await abort();
+                  if (armed && stage === "a load data write" && !cancelled) await abort();
                 };
-              if (
-                key === "readRootSlot" &&
-                armed &&
-                !faulted &&
-                (stage === "the first root read fails" || (seen.published && deciding))
-              )
+              if (key === "readRootSlot" && target.readRootSlot !== undefined) {
+                const read = target.readRootSlot.bind(target);
                 return async (slot: 0 | 1) => {
                   if (
-                    stage === "the first root read fails" ||
-                    stage.endsWith(`(slot ${String(slot)})`)
+                    armed &&
+                    !faulted &&
+                    (stage === "the first root read fails" || (seen.published && deciding))
                   ) {
+                    if (
+                      stage === "the first root read fails" ||
+                      stage.endsWith(`(slot ${String(slot)})`)
+                    ) {
+                      faulted = true;
+                      throw new Error("injected root read I/O failure");
+                    }
+                    return read(slot);
+                  }
+                  if (armed && seen.published && ioStage && !faulted) {
                     faulted = true;
+                    if (stage === "a root read fails") await abort();
                     throw new Error("injected root read I/O failure");
                   }
-                  return target.readRootSlot?.(slot);
+                  return read(slot);
                 };
-              if (key === "readRootSlot" && armed && seen.published && ioStage && !faulted)
-                return async () => {
-                  faulted = true;
-                  if (stage === "a root read fails") await abort();
-                  throw new Error("injected root read I/O failure");
-                };
+              }
               const value: unknown = Reflect.get(target, key, target);
               return typeof value === "function"
                 ? (value as (...args: unknown[]) => unknown).bind(target)
                 : value;
             },
           });
+        const backend: typeof realBackend = {
+          fence: realBackend.fence,
+          acquire: (options) => realBackend.acquire(options),
+          open: async (lease) => wrapSession(await realBackend.open(lease)),
+          scratch: (lease) => {
+            const inner = realBackend.scratch(lease);
+            if (inner === null) return null;
+            return new Proxy(inner, {
+              get(target, key) {
+                if (key === "write")
+                  return async (...args: unknown[]) => {
+                    await (target.write as (...a: unknown[]) => Promise<unknown>)(...args);
+                    if (armed && !cancelled && stage === "the spool's write") await abort();
+                  };
+                const value: unknown = Reflect.get(target, key, target);
+                return typeof value === "function"
+                  ? (value as (...a: unknown[]) => unknown).bind(target)
+                  : value;
+              },
+            });
+          },
         };
+        registerAccountingOpener(backend, async (lease, accounting) =>
+          wrapSession(await openBackendSession(realBackend, lease, accounting)),
+        );
         async function open(capMiB: number) {
-          const governor = new Governor(capMiB * M),
-            lease = await backend.acquire();
-          const engine = await openNativeOwnerEngine({
-            backend,
-            lease,
-            governor,
-            planner: createLowerer(),
-          });
-          const server = new OwnerServer(engine, {
-            ownerId: "matrix",
-            epoch: lease.epoch,
-            build: "matrix",
-          });
+          const owner = await openOwner({ backend, memoryLimitBytes: capMiB * M });
+          owner.onReopenDue(() => undefined);
           const pair = new MessageChannel(),
             client = new ProtocolClient();
-          server.accept(pair.port1);
+          owner.accept(pair.port1);
           await client.connect(pair.port2);
           const extra: Array<{ client: ProtocolClient; pair: MessageChannel }> = [];
           return {
-            governor,
+            governor: owner.governor,
             client,
             /** What a new connection to this owner reads (the unchanged incarnation, if it serves). */
             async read(sql: string): Promise<unknown> {
               const more = new MessageChannel(),
                 reader = new ProtocolClient();
               extra.push({ client: reader, pair: more });
-              server.accept(more.port1);
+              owner.accept(more.port1);
               await reader.connect(more.port2);
               return (await reader.query(sql)).rows();
             },
@@ -220,35 +232,16 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                 more.port2.close();
               }
               client.close();
-              const end = server.quiesce("closing");
-              await end.drained;
-              end.finish();
-              await engine.close();
-              pair.port1.close();
-              pair.port2.close();
-              await lease.release();
-              expect(governor.usedBytes, "the owner drains to zero").toBe(0);
+              try {
+                await owner.close();
+              } finally {
+                pair.port1.close();
+                pair.port2.close();
+              }
+              expect(owner.governor.usedBytes, "the owner drains to zero").toBe(0);
             },
           };
         }
-        const scratch = backend.scratch.bind(backend);
-        backend.scratch = (lease) => {
-          const inner = scratch(lease);
-          if (inner === null) return null;
-          return new Proxy(inner, {
-            get(target, key) {
-              if (key === "write")
-                return async (...args: unknown[]) => {
-                  await (target.write as (...a: unknown[]) => Promise<unknown>)(...args);
-                  if (armed && !cancelled && stage === "the spool's write") await abort();
-                };
-              const value: unknown = Reflect.get(target, key, target);
-              return typeof value === "function"
-                ? (value as (...a: unknown[]) => unknown).bind(target)
-                : value;
-            },
-          });
-        };
         const first = await open(64);
         await first.client.query("CREATE TABLE t (v INTEGER)");
         await first.client.query("INSERT INTO t VALUES (-1)");
@@ -293,7 +286,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           stage === "the sweep, then pressure";
         if (startupPressure)
           g.admit = async (options) => {
-            if (options.label === "native owner startup") {
+            if (options.label === "owner startup") {
               await pressure();
               if (stage === "the startup waits") await abort();
             }
@@ -371,12 +364,13 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           // Stepped down unopened: the next call says the owner is gone (reconnect to recover).
           expect(next, `${context}: the next call`).toBe("MINNOW_OWNER_UNREACHABLE");
         if (stage === "the deciding read fails (slot 0)") {
-          // The older slot fails, the newer one shows the new root: published (#71 r10 P2).
+          // The older slot fails, the newer one shows the new root: published.
           expect(faulted, context).toBe(true);
-          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.sqlState, context).toBe("40003");
+          expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
         } else if (deciding) {
-          // Published, and the store could not say so: unknown, with the read's error (#71 r8 P1).
+          // Published, and the store could not say so: unknown, with the read's error.
           expect(faulted, context).toBe(true);
           expect(error?.sqlState, context).toBe("40003");
           expect(error?.name, context).toBe("ImportOutcomeUnknownError");
@@ -387,8 +381,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           expect(faulted, context).toBe(true);
           expect(error?.message, context).toMatch(/root read I\/O/);
         } else if (stage === "the publish fails, not cancelled") {
-          // Attempted, refused, and nothing published: typed, the fault its cause (lead ruling
-          // 2026-12-01, #71 r11 review P2: answered bare).
+          // Attempted, refused, and nothing published: typed, with the fault as its cause (never bare).
           expect(error?.name, context).toBe("ImportNotPublishedError");
           expect(String((error?.cause as Error | undefined)?.message), context).toContain(
             "write stopped before commit",
@@ -403,10 +396,11 @@ for (const store of ["OPFS", "IndexedDB"] as const)
             expect(served, `${context}: the old owner still serves`).toEqual([[-1]]);
           expect(waitedForRelease, `${context}: no wait`).toBe(false);
         } else if (ioStage) {
-          // Published (acknowledged), and the reopen failed with a storage fault: the typed 53200
-          // saying so, with the fault as its cause; a bare storage error always means the old
-          // database stands (#71 r9 review P1 1, lead ruling: never a bare storage error).
-          expect(error?.sqlState, context).toBe("53200");
+          // Published (acknowledged), and the reopen failed with a storage fault: typed, saying
+          // so, with the fault as its cause; a bare storage error always means the old
+          // database stands.
+          expect(error?.sqlState, context).toBe("40003");
+          expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
           expect(String((error?.cause as Error | undefined)?.message), context).toMatch(
             /root read I\/O/,
@@ -419,7 +413,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         )
           expect(outcome, context).toBe("ok");
         else {
-          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.sqlState, context).toBe("40003");
+          expect(error?.name, context).toBe("ImportPublishedError");
           expect(error?.message, context).toMatch(/published/);
           expect(waitedForRelease, `${context}: no wait`).toBe(false);
         }

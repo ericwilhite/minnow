@@ -1,4 +1,4 @@
-/** Replays B1/B2's immutable MetadataJournal inventory through one charged window.
+/** Replays the immutable MetadataJournal inventory through one charged window.
  * Generic preparation uses captureAudit's cooperative producer boundary, not a second store.
  */
 import { ownedController, sharedSignal } from "../signals.js";

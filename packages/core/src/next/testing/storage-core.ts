@@ -1,9 +1,12 @@
-/** Differential/Node-bench adapter over B3's actual write path and B1's extent storage. */
-import type { CreateTableInput, DatabaseRow } from "../../engine/database.js";
+/** Differential/Node-bench adapter over the write path and extent storage. */
+import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { StoreKind } from "../../testing/differential-harness.js";
 import type { CatalogChange, TableDef } from "../access/catalog.js";
 import type { Statement } from "../access/modify.js";
+import type { WriteTransaction } from "../access/write-path.js";
+import { withAddedDefault } from "../owner/added-default.js";
 import { createExecutor } from "../exec/create.js";
+import type { CompileOptions } from "../exec/plan.js";
 import {
   EXECUTOR_COSTS,
   type Execution,
@@ -19,18 +22,29 @@ import { StatementRules } from "../exec/statement-rules.js";
 import { compileTableRules } from "../exec/rules.js";
 import type { LoweringContext } from "../lower/lowerer.js";
 import { createLowerer } from "../lower/create.js";
+import { evalConstScalar } from "../owner/const-eval.js";
 import { directChunkReads } from "../exec/scan.js";
+import type { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { Harness } from "../write/test-support.js";
-import type { NextCore, NextStatementResult } from "./differential-adapter.js";
+import type {
+  DatabaseRow,
+  NextCore,
+  NextRows,
+  NextStatementResult,
+} from "./differential-adapter.js";
 
 export class StorageCore implements NextCore {
   lastProfile: ExecutionProfile | null = null;
   readonly harness: Harness;
-  readonly lowerer = createLowerer();
-  readonly executor = createExecutor();
+  readonly lowerer = createLowerer({ evalConst: evalConstScalar });
+  readonly executor: ReturnType<typeof createExecutor>;
   readonly spill = new MemorySpillService();
+  /** What lowering knows of the tables: nothing before `useStoredStatistics`. */
+  statistics: LoweringContext["statistics"] = { table: () => null };
+  /** The time the statements read, in microseconds since 2000-01-01. */
+  statementTime = 0n;
   #queryId = 0;
 
   constructor(
@@ -38,17 +52,26 @@ export class StorageCore implements NextCore {
     tuning?: ConstructorParameters<typeof Harness>[4],
     /** An open harness to run SQL over instead of a new one (its `open` is not called again). */
     harness?: Harness,
+    /** Compiler controls, such as one fixed plan where the executor would choose. */
+    controls: CompileOptions = {},
   ) {
+    this.executor = createExecutor(controls);
     this.harness = harness ?? new Harness("strict", "memory", memtableRows, undefined, tuning);
   }
+  /** Whether reads run to their end by themselves, as a database's do, or as a cursor's. */
+  endsByItself = false;
   async open(): Promise<this> {
     await this.harness.open();
     return this;
   }
+  /** Lowers with the statistics the tables have, as a database does. */
+  useStoredStatistics(): void {
+    this.statistics = { table: (id) => this.harness.path.statistics(id) };
+  }
   context(): LoweringContext {
     return {
       catalog: this.harness.path.catalog,
-      statistics: { table: () => null },
+      statistics: this.statistics,
       costs: EXECUTOR_COSTS,
     };
   }
@@ -58,7 +81,7 @@ export class StorageCore implements NextCore {
   async change(change: CatalogChange): Promise<void> {
     await this.write((statement) => statement.changeCatalog(change));
   }
-  async write<T>(work: (statement: Statement) => T | Promise<T>): Promise<T> {
+  async write<T>(work: (statement: Statement, tx: WriteTransaction) => T | Promise<T>): Promise<T> {
     const tx = await this.harness.path.begin();
     const statement = tx.statement({
       rules: (id) => {
@@ -72,7 +95,7 @@ export class StorageCore implements NextCore {
       },
     });
     try {
-      const result = await work(statement);
+      const result = await work(statement, tx);
       await statement.end();
       const receipt = await tx.commit(null);
       await receipt.durable;
@@ -92,35 +115,51 @@ export class StorageCore implements NextCore {
     return this.executor.prepare(lowered.plan);
   }
   /** Caller consumes results concurrently with execution and releases this pin after executed. */
-  start(prepared: PreparedPlan, params: readonly ParameterValue[] = [], signal?: AbortSignal) {
+  start(
+    prepared: PreparedPlan,
+    params: readonly ParameterValue[] = [],
+    signal?: AbortSignal,
+    /** Another governor than the store's, such as one with a small cap. */
+    governor: Governor = this.harness.governor,
+    /** An open snapshot to read, which its owner releases. */
+    held?: ReturnType<Harness["path"]["pin"]>,
+  ) {
     signal?.throwIfAborted();
-    const snapshot = this.harness.path.pin();
+    const snapshot = held ?? this.harness.path.pin();
     let execution: Execution;
     try {
       execution = prepared.execute({
         snapshot,
         statement: null,
         parameters: params,
-        statementTime: 0n,
+        statementTime: this.statementTime,
         ...(signal === undefined ? {} : { signal }),
-        governor: this.harness.governor,
+        governor,
         spill: this.spill,
         queryId: ++this.#queryId,
+        endsByItself: this.endsByItself,
         reads: directChunkReads,
         sequences: null,
         sequenceSession: null,
         returning: "atExecuted",
       });
     } catch (error) {
-      snapshot.release();
+      if (held === undefined) snapshot.release();
       throw error;
     }
-    return { execution, release: () => snapshot.release() };
+    return {
+      execution,
+      release: () => {
+        if (held === undefined) snapshot.release();
+      },
+    };
   }
   async execute(
     sql: string,
     params: readonly ParameterValue[] = [],
     signal?: AbortSignal,
+    /** The governor a query runs under (`start`). */
+    governor?: Governor,
   ): Promise<NextStatementResult> {
     signal?.throwIfAborted();
     this.lastProfile = null;
@@ -128,7 +167,21 @@ export class StorageCore implements NextCore {
     if (lowered.kind === "ddl") {
       if (lowered.followUp !== null)
         throw new UnsupportedPlanError("CREATE TABLE AS in the test adapter", { construct: "ddl" });
-      if (lowered.change !== null) await this.change(lowered.change);
+      const { change, added } = lowered;
+      if (change !== null)
+        await this.write(async (statement, tx) =>
+          statement.changeCatalog(
+            added === undefined
+              ? change
+              : await withAddedDefault(change, added, {
+                  statement,
+                  holderChain: tx.holderChain,
+                  governor: this.harness.governor,
+                  statementTime: this.statementTime,
+                  signal: signal ?? new AbortController().signal,
+                }),
+          ),
+        );
       return { kind: "ddl" };
     }
     if (lowered.kind === "modify") {
@@ -158,7 +211,7 @@ export class StorageCore implements NextCore {
         rowRules,
         statement,
         parameters: params,
-        statementTime: 0n,
+        statementTime: this.statementTime,
         ...(signal === undefined ? {} : { signal }),
         governor: this.harness.governor,
         spill: this.spill,
@@ -193,12 +246,19 @@ export class StorageCore implements NextCore {
     if (lowered.kind !== "query")
       throw new UnsupportedPlanError(`the adapter's ${lowered.kind}`, { construct: lowered.kind });
     const prepared = this.executor.prepare(lowered.plan);
-    const run = this.start(prepared, params, signal);
+    return { kind: "rows", ...(await this.read(prepared, params, signal, governor)) };
+  }
+  /** Runs a query to its end (`start`). */
+  async read(
+    prepared: PreparedPlan,
+    ...rest: Parameters<StorageCore["start"]> extends [PreparedPlan, ...infer Rest] ? Rest : never
+  ): Promise<NextRows> {
+    const run = this.start(prepared, ...rest);
     try {
       const batches = await this.collect(run.execution, prepared);
       this.lastProfile = (await run.execution.executed).profile;
       await run.execution.delivered;
-      return { kind: "rows", columns: prepared.columns, batches };
+      return { columns: prepared.columns, batches };
     } catch (error) {
       run.execution.cancel(error);
       await Promise.allSettled([run.execution.executed, run.execution.delivered]);
@@ -359,3 +419,11 @@ export function expandTextDictionary(column: WireDictionary, parts: readonly Wir
     data: { layout: "varlen", bytes, offsets },
   };
 }
+
+/**
+ * A core that always evaluates expanding expressions in the spooled plan (exec/expansion.ts), for
+ * a suite about that plan's own phases, checkpoints and scratch files. The ordinary executor
+ * chooses it only for wide or unbounded values.
+ */
+export const spooledCore = (memtableRows?: number): StorageCore =>
+  new StorageCore(memtableRows, undefined, undefined, { expansion: "spooled" });

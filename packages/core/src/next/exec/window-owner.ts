@@ -120,17 +120,22 @@ export class WindowPage extends WindowOwner<{
     return data.columns;
   }
 
+  /**
+   * `beside`: how much more a step beside this page may need while the page is held. When the page
+   * needs a loan, it asks for that too: the page may stay for many rows, and there is one loan.
+   */
   static async read(
     io: SpillIo,
     run: SpilledRun,
     index: number,
     start: number,
     types: readonly PhysicalType[],
+    beside = 0,
   ): Promise<WindowPage> {
     const ref = run.pages[index];
     if (ref === undefined) throw new RangeError("No such spill page");
     if (!io.pool.allocate(ref.length)) {
-      await io.need(ref.length);
+      await io.needUpTo(ref.length, ref.length + beside);
       if (!io.pool.allocate(ref.length)) throw new RangeError("A spill page could not be read");
     }
     const target = new Uint8Array(ref.length);

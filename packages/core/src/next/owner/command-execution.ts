@@ -18,7 +18,6 @@ import type { NativeCommandChecks } from "./command-checks.js";
 import type { RegistryImages } from "./registry-images.js";
 import type { RegistryCommands } from "./registry-commands.js";
 import type { RegistryFollowing } from "./registry-following.js";
-import type { NativeFollowUnique } from "./follow-unique.js";
 
 function invalid(): never {
   throw new TypeError("Invalid native command execution");
@@ -38,9 +37,10 @@ export interface NativeCommandExecutionScope {
   >;
   /** Capture original follow identities after uniqueness, before named AFTER work. New
    * accepted rows on an existing token need a fresh checkpoint; completed ranges never re-probe. */
-  readonly following: Pick<RegistryFollowing, "prepare" | "close">;
-  /** Concrete root supplies original-member deferral; absent only in callback-only fixtures. */
-  readonly followUnique?: NativeFollowUnique;
+  readonly following: Pick<
+    RegistryFollowing,
+    "prepare" | "wrote" | "movesPending" | "startsGroup" | "close"
+  >;
   readonly charge: ByteCharge;
   readonly signal: AbortSignal;
   /** Synchronous root-owned AbortController.abort, never a recursive close/rollback.
@@ -54,6 +54,8 @@ export interface NativeCommandExecutionScope {
     hooks: NativeRowHooks,
     signal: AbortSignal,
   ): Promise<void>;
+  /** The last work of a command, once all its bodies and checks are through. */
+  beforeRetire?(command: CommandToken): Promise<void>;
 }
 function sameEntry(a: ReferentialEntry, b: ReferentialEntry): boolean {
   return (
@@ -83,6 +85,8 @@ export class NativeCommandExecution implements NativeCommandBoundary {
   #failure: { reason: unknown } | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
+  /** Per command, tables with rows whose unique keys wait for others to leave theirs. */
+  readonly #moving = new Map<number, Set<number>>();
   readonly #bytes: number;
   constructor(scope: NativeCommandExecutionScope) {
     scope.signal.throwIfAborted();
@@ -202,23 +206,49 @@ export class NativeCommandExecution implements NativeCommandBoundary {
     }
   }
   verifyCommandUnique(command: CommandToken, signal: AbortSignal): Promise<void> {
+    return this.#prepare(command, true, signal);
+  }
+  #prepare(command: CommandToken, own: boolean, signal: AbortSignal): Promise<void> {
     return this.#run(signal, async (stop) => {
-      const { commands, checks, following } = this.scope;
-      await commands.verify(
-        command,
-        "unique",
-        async (row, s) => {
-          if (!(await this.scope.followUnique?.defer(row, s))) await checks.verifyUnique(row, s);
-        },
-        stop,
-      );
-      this.#check(stop);
-      await following.prepare(command, stop);
+      await this.#verifyUnique(command, stop);
+      await this.scope.following.prepare(command, stop, own);
     });
+  }
+  /** The unique keys of the rows written since it last ran, those that waited (`#waits`) too. */
+  async #verifyUnique(command: CommandToken, signal: AbortSignal): Promise<void> {
+    const { commands, checks } = this.scope;
+    this.#moving.delete(command.id);
+    await commands.verify(
+      command,
+      "unique",
+      async (row, s) => {
+        if (row.newRowId !== null) this.scope.following.wrote(row.tableId);
+        await checks.verifyUnique(row, s);
+      },
+      signal,
+    );
+    this.#check(signal);
+  }
+  /** Whether rows of the command may hold a key that a row of their table is still to leave. */
+  #waits(entry: ReferentialEntry): boolean {
+    const { catalog, following } = this.scope;
+    let tables = this.#moving.get(entry.commandId);
+    if (entry.kind === "cascade") {
+      const child = catalog.tables.find(({ foreignKeys }) =>
+        foreignKeys.some(({ id }) => id === entry.fkId),
+      );
+      if (child && following.movesPending(child.id)) {
+        if (tables === undefined) this.#moving.set(entry.commandId, (tables = new Set()));
+        tables.add(child.id);
+      }
+    }
+    for (const id of tables ?? []) if (following.movesPending(id)) return true;
+    return false;
   }
   verifyCommandReferences(command: CommandToken, signal: AbortSignal): Promise<void> {
     return this.#run(signal, async (stop) => {
       const { commands, checks } = this.scope;
+      if (this.#moving.has(command.id)) await this.#verifyUnique(command, stop);
       await commands.verify(
         command,
         "references",
@@ -232,6 +262,8 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         },
         stop,
       );
+      this.#check(stop);
+      await this.scope.beforeRetire?.(command);
       this.#check(stop);
       commands.retireCommand(command);
     });
@@ -268,15 +300,14 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       let grouped = false;
       try {
         if (entry.kind === "follow") {
-          if (hooks.followGroup && !this.scope.followUnique) invalid();
-          grouped = (await this.scope.followUnique?.begin(entry, stop)) ?? false;
+          grouped = await this.scope.following.startsGroup(entry.id, stop);
           if (grouped) hooks.followGroup?.(command, "begin", entry.triggerBudget);
         }
         await this.scope.runReferential(entry, hooks, stop);
         this.#check(stop);
         // Never cache this by token: this action may have added new child work.
-        await this.verifyCommandUnique(command, stop);
-        if (grouped) await this.scope.followUnique?.finish(command, stop);
+        if (this.#waits(entry)) await this.scope.following.prepare(command, stop);
+        else await this.#prepare(command, false, stop);
         this.#check(stop);
         await commands.retireReferential(entry.id);
       } finally {
@@ -302,7 +333,6 @@ export class NativeCommandExecution implements NativeCommandBoundary {
       }
       await Promise.allSettled(this.#jobs.filter((job) => job !== null));
       for (const close of [
-        () => scope.followUnique?.close(),
         () => scope.following.close(),
         () => scope.images.close(),
         () => scope.checks.close(),

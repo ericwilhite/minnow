@@ -1,4 +1,4 @@
-/** R16/R18: lost delivery never changes the original native mutation's identity or effect. */
+/** Lost delivery never changes the original native mutation's identity or effect. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

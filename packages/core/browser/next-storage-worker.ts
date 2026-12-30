@@ -1,8 +1,10 @@
 import { ChaosRequestGate, gatedChaosPoster } from "./next-storage-gate.js";
+import { storageImage, writeLegacyDatabase } from "./next-storage-legacy.js";
+import type { ChooseResult } from "./next-storage-run.js";
 import { buildListedReopenSpace, openListedReopen } from "./next-storage-listed-reopen.js";
 let reopenClose: (() => Promise<void>) | null = null;
 /**
- * The rebuild core's storage in a real dedicated worker over real OPFS sync access handles
+ * The engine's storage in a real dedicated worker over real OPFS sync access handles
  * (packages/core/src/next/storage). Driven by next-storage-run.ts through a small RPC; each
  * operation names its database directory, so the page can kill this worker and verify the same
  * files from another one.
@@ -14,10 +16,8 @@ import type { StorageObserver, SyncFile } from "../src/next/storage/contract.js"
 import {
   createOpfsBackend,
   OPFS_FILE_NAMES,
-  webLocks,
   type OpfsDirectoryLike,
   type OpfsFileHandleLike,
-  type WebLocksLike,
 } from "../src/next/storage/opfs.js";
 import { openIndexedDb, type IdbDatabaseLike } from "../src/next/storage/idb-like.js";
 import { createIndexedDbBackend } from "../src/next/storage/indexeddb.js";
@@ -48,6 +48,7 @@ import {
   measureReopen,
   type ReopenLayout,
 } from "./next-storage-reopen.js";
+import { webLocks, type WebLockManager } from "../src/next/web-locks.js";
 
 /** Which backend an operation runs on (OPFS by default). */
 export type StoreKind = "opfs" | "indexeddb";
@@ -62,8 +63,8 @@ export type NextStorageRequest = {
   | { readonly op: "listed-reopen-close" }
   | { readonly op: "conformance"; readonly prefix: string }
   | { readonly op: "choose"; readonly name?: string }
+  | { readonly op: "refuse-legacy"; readonly name: string; readonly fixture: unknown }
   | { readonly op: "idb-scenarios" }
-  | { readonly op: "bench-idb"; readonly dir: string; readonly batching: boolean }
   | { readonly op: "publish-loop"; readonly dir: string; readonly rounds: number }
   | {
       readonly op: "verify";
@@ -83,15 +84,6 @@ export type NextStorageRequest = {
       readonly timeoutMs: number;
     }
   | { readonly op: "spill"; readonly dir: string }
-  | {
-      readonly op: "bench-builders";
-      readonly dir: string;
-      readonly columns: number;
-      readonly pagesPerColumn: number;
-      readonly pageBytes: number;
-      readonly alternating: boolean;
-      readonly buffered: boolean;
-    }
   | { readonly op: "remove"; readonly dir: string }
   | {
       readonly op: "heavy-open";
@@ -289,7 +281,7 @@ function tracingDirectory(
 
 /** `navigator.locks` with each request traced (requested, granted, released or refused) and each
  * query traced. */
-function tracingLocks(trace: (step: string) => void): WebLocksLike {
+function tracingLocks(trace: (step: string) => void): WebLockManager {
   return {
     query: () => traced(trace, "locks.query", () => navigator.locks.query()),
     request(name, options, callback) {
@@ -580,23 +572,32 @@ async function heavySample(count: number): Promise<void> {
   }
 }
 
+async function choose(name: string): Promise<ChooseResult> {
+  try {
+    const chosen = await chooseBackend(name);
+    return { kind: chosen.kind, opfsRefused: chosen.opfsRefused, error: null };
+  } catch (error) {
+    const failure = error as Error & { store?: string; location?: string };
+    return {
+      kind: null,
+      opfsRefused: null,
+      error: { name: failure.name, store: failure.store, location: failure.location },
+    };
+  }
+}
+
 async function handle(request: NextStorageRequest): Promise<unknown> {
   store = request.store ?? "opfs";
   serializeIdb = request.serialize ?? true;
   switch (request.op) {
-    case "choose": {
-      try {
-        const chosen = await chooseBackend(request.name ?? `choose-${String(Date.now())}`);
-        return { kind: chosen.kind, opfsRefused: chosen.opfsRefused, error: null };
-      } catch (error) {
-        const failure = error as Error & { store?: string; location?: string };
-        return {
-          kind: null,
-          opfsRefused: null,
-          error: { name: failure.name, store: failure.store, location: failure.location },
-        };
-      }
+    case "refuse-legacy": {
+      await writeLegacyDatabase(store, request.name, request.fixture);
+      const before = await storageImage();
+      const result = await choose(request.name);
+      return { result, before, after: await storageImage() };
     }
+    case "choose":
+      return choose(request.name ?? `choose-${String(Date.now())}`);
     case "idb-scenarios": {
       // The same scenarios on the platform's IndexedDB and on the simulator: they must agree.
       const name = `next-test:scenarios-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
@@ -610,43 +611,6 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
         real.close();
         indexedDB.deleteDatabase(name);
       }
-    }
-    case "bench-idb": {
-      const backend = createIndexedDbBackend({
-        database: () => openIndexedDb(indexedDB, `next-test:${request.dir}`),
-        name: `next-test:${request.dir}`,
-        locks,
-        batching: request.batching,
-        serializeTransactions: serializeIdb,
-      });
-      const lease = await backend.acquire();
-      const session = await backend.open(lease);
-      const space = await openExtentSpace(session, {
-        reachable: jsonReachable,
-        budget: countingBudget(Infinity),
-        registerCache: () => countingMemory(Infinity),
-      });
-      // Bulk: 16 MiB as 32 KiB pages through 16 interleaved builders, then one publish.
-      let start = performance.now();
-      const writer = space.beginWrite("bench", { budget: countingBudget(Infinity) });
-      const builders = Array.from({ length: 16 }, () => writer.open(1 << 20));
-      const page = bytesOf(32_768, 3);
-      for (let index = 0; index < 32; index++)
-        for (const builder of builders) await builder.append([page]);
-      const blobs: BlobRef[] = [];
-      for (const builder of builders) blobs.push(...((await builder.seal())?.blobs ?? []));
-      await space.publish(encodeRoot({ round: 1, blobs }), { writers: [writer], retired: [] });
-      const bulkMs = performance.now() - start;
-      // Commits: 100 groups of 4 small log appends and one flush.
-      start = performance.now();
-      for (let group = 0; group < 100; group++) {
-        for (let frame = 0; frame < 4; frame++) await session.appendLog(bytesOf(200, frame));
-        await session.flushLog();
-      }
-      const commitMs = performance.now() - start;
-      await space.close();
-      await lease.release();
-      return { bulkMs, commitMs };
     }
     case "conformance": {
       const results: Array<{ name: string; error: string | null }> = [];
@@ -769,35 +733,6 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
       await lease.release();
       return { pages: refs.length, inUse, after: service.bytesInUse };
     }
-    case "bench-builders": {
-      const { space, lease } = await openSpace(request.dir);
-      const writer = space.beginWrite(
-        "bench",
-        request.buffered ? { budget: countingBudget(Infinity) } : {},
-      );
-      const capacity = request.pagesPerColumn * request.pageBytes;
-      const builders = Array.from({ length: request.columns }, () => writer.open(capacity));
-      const page = bytesOf(request.pageBytes, 7);
-      let start = performance.now();
-      if (request.alternating) {
-        for (let index = 0; index < request.pagesPerColumn; index++)
-          for (const builder of builders) await builder.append([page]);
-      } else {
-        for (const builder of builders)
-          for (let index = 0; index < request.pagesPerColumn; index++) await builder.append([page]);
-      }
-      const appendMs = performance.now() - start;
-      start = performance.now();
-      const blobs: BlobRef[] = [];
-      for (const builder of builders) blobs.push(...((await builder.seal())?.blobs ?? []));
-      const sealMs = performance.now() - start;
-      start = performance.now();
-      await space.publish(encodeRoot({ round: 1, blobs }), { writers: [writer], retired: [] });
-      const publishMs = performance.now() - start;
-      await space.close();
-      await lease.release();
-      return { appendMs, sealMs, publishMs, bytes: blobs.length * request.pageBytes };
-    }
     case "heavy-open": {
       const started = performance.now();
       const opened = await openSpace(request.dir, 30_000);
@@ -864,9 +799,9 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
       return { filled, before, after: space.stats.dataBytes, freeAfter: space.stats.freeBytes };
     }
     case "heavy-quota-write": {
-      // Write until the platform refuses: the writer fails, the space does not. The same space
-      // then reads retained blobs and audits exactly, still under the lowered quota (review
-      // B1-p2d finding 5); `heavy-continue` writes and publishes on it.
+      // Write until the platform refuses: the writer fails, and the space takes no more writes
+      // (contract.ts "Refused space"). It still reads retained blobs under the lowered quota;
+      // `heavy-continue` writes and publishes once there is room and it was opened again.
       const space = heavyState().opened.space;
       const writer = space.beginWrite("over quota");
       let error: string | null = null;
@@ -880,13 +815,11 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
         error = failure instanceof Error ? failure.name : String(failure);
       }
       if (writer.state === "open") await writer.abort();
-      const spaceFailed = space.failed?.name ?? null;
       await heavySample(16);
-      await space.audit();
-      return { error, spaceFailed, writtenMib, afterAudit: space.failed?.name ?? null };
+      return { error, spaceFailed: space.failed?.name ?? null, writtenMib };
     }
     case "heavy-continue": {
-      // The space that saw a writer refused writes and publishes again.
+      // The store that refused a writer space writes and publishes again.
       const state = heavyState();
       const before = state.round;
       await heavyFill(request.mib, request.mib);
@@ -1064,7 +997,7 @@ async function handle(request: NextStorageRequest): Promise<unknown> {
     case "chaos": {
       const port = chaosPort;
       if (port === null) throw new Error("no chaos channel");
-      // Claim each numbered message atomically BEFORE posting it (review B1-p2h-4).
+      // Claim each numbered message atomically BEFORE posting it.
       // A kill between postMessage and the next instruction cannot hide a posted ack.
       const gate =
         killControl === null ? null : new ChaosRequestGate(killControl, store === "indexeddb");

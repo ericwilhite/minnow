@@ -1,4 +1,4 @@
-/** R23.5: one worker clock slices admission work across many small tables, including cancellation. */
+/** One worker clock slices admission work across many small tables, including cancellation. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { taskClock } from "../exec/pipeline.js";

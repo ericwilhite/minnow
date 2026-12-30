@@ -1,5 +1,5 @@
 /**
- * The catalog as the new core stores and serves it (owner: write path, track B3). Lowering reads
+ * The catalog as the core stores and serves it. Lowering reads
  * it to resolve names and compile defaults, checks and generated columns; the executor reads
  * column types and index definitions; the write path enforces what it declares.
  *
@@ -24,13 +24,13 @@
  *   CREATE TABLE and ALTER take the first such index, else build one; a built one goes when no
  *   enforced key uses it. A parent's delete or rekey probes it while it is valid; after an
  *   oversized nonunique tuple invalidates it, an exact scan of the reference columns takes over.
- * - **Named types** (ruling R17.7): `CREATE TYPE … AS ENUM` is a `TypeDef`; a column of that type
+ * - **Named types:** `CREATE TYPE … AS ENUM` is a `TypeDef`; a column of that type
  *   has an enum `PhysicalType` with the same name and labels. A type a column uses cannot be
  *   dropped.
- * - **Owned identity sequences** (R17.7): a `TableInput` column with `identity` gets a sequence
+ * - **Owned identity sequences:** a `TableInput` column with `identity` gets a sequence
  *   created with the table, owned by that column (`SequenceDef.ownedBy`, `identitySequence`), and
  *   dropped with it.
- * - **Self-referencing foreign keys** (R17.7): `parentTableId: "self"` names the table being
+ * - **Self-referencing foreign keys:** `parentTableId: "self"` names the table being
  *   created; its `parentIndexId` is then `"primary"` or `{ unique: name }` of the same input.
  */
 import type { SqlTypeDescriptor, PhysicalType } from "../types.js";
@@ -44,7 +44,7 @@ export interface CatalogView {
   readonly tables: readonly TableDef[];
   readonly sequences: readonly SequenceDef[];
   readonly views: readonly ViewDef[];
-  /** Named types (ruling R17.7). */
+  /** Named types. */
   readonly types: readonly TypeDef[];
   readonly fts: readonly FtsDef[];
   readonly triggers: readonly TriggerDef[];
@@ -105,7 +105,7 @@ export interface ColumnDef {
   readonly id: number;
   readonly name: string;
   readonly type: PhysicalType;
-  /** The declared SQL type, kept for the front end (DECISIONS.md C5: widths are mandatory). */
+  /** The declared SQL type, kept for the SQL front end (declared widths are preserved). */
   readonly declared: SqlTypeDescriptor;
   readonly nullable: boolean;
   /** Default expression (SQL text), or null. Applied by lowering, never by the write path. */
@@ -124,7 +124,7 @@ export interface ColumnDef {
   /**
    * The value of rows stored before the column existed (ALTER TABLE ADD COLUMN with a constant
    * default; PostgreSQL's `attmissingval`): a length-1 flat vector, null via its validity. Null
-   * when such rows read as SQL NULL.
+   * when such rows read as SQL NULL. Whether SQL or a schema's backfill gave it: added-value.ts.
    */
   readonly missing: FlatVector | null;
   /** Preserve the API backfill's -0 spelling; integer missing vectors store SQL zero. */
@@ -189,6 +189,54 @@ export interface ForeignKeyDef {
   readonly enforced: boolean;
 }
 
+/** What `key` does when a key of its parent changes: one NOT ENFORCED follows, whatever it says. */
+export const updateAction = (
+  key: Pick<ForeignKeyDef, "enforced" | "onUpdate">,
+): ForeignKeyUpdateAction => (key.enforced ? key.onUpdate : "follow");
+
+/**
+ * What an UPDATE of a parent key does to the children of `key`, a foreign key of `child`. PostgreSQL
+ * has no key that follows. Alone, or beside others that move the children along, such a key does so for
+ * all parent rows at once. But where another key, linked to it by the columns they share, asks for the
+ * children or clears them, each has to find them as the ones before it left them: it then acts as
+ * CASCADE, parent row by parent row. A key of another parent table that only asks does not need that:
+ * the rows it asks for are changed by the same statement, and the children move before or after all of
+ * them.
+ */
+export function updateActionOf(child: TableDef, key: ForeignKeyDef): ForeignKeyUpdateAction {
+  if (updateAction(key) !== "follow") return key.onUpdate;
+  const linked = new Set([key]);
+  // (The walk meets what it adds.)
+  for (const { columnIds } of linked)
+    for (const other of child.foreignKeys) {
+      if (linked.has(other) || !other.columnIds.some((id) => columnIds.includes(id))) continue;
+      const action = updateAction(other),
+        asks = action === "restrict" || action === "noAction";
+      if (asks && other.parentTableId !== key.parentTableId) continue;
+      if (action !== "follow" && action !== "cascade") return "cascade";
+      linked.add(other);
+    }
+  return "follow";
+}
+
+/**
+ * The index that finds the children of a foreign key: the one built for it, or, for one that is NOT
+ * ENFORCED, any that holds every row with a reference by its first columns. Null if there is none.
+ */
+export function supportIndexOf(child: TableDef, fk: ForeignKeyDef): IndexDef | null {
+  const isNotNull = (id: number): boolean =>
+    child.columns.some((column) => column.id === id && !column.nullable);
+  return (
+    child.indexes.find(({ id, invalid, columnIds }) =>
+      fk.enforced
+        ? id === fk.supportIndexId
+        : invalid !== true &&
+          fk.columnIds.every((column, k) => columnIds[k] === column) &&
+          columnIds.slice(fk.columnIds.length).every(isNotNull),
+    ) ?? null
+  );
+}
+
 export interface CheckDef {
   readonly id: number;
   readonly name: string;
@@ -211,7 +259,7 @@ export interface SequenceDef {
   readonly ownedBy: { readonly tableId: number; readonly columnId: number } | null;
 }
 
-/** `CREATE TYPE name AS ENUM (labels…)` (ruling R17.7). */
+/** `CREATE TYPE name AS ENUM (labels…)`. */
 export interface TypeDef {
   readonly id: number;
   readonly name: string;
@@ -283,8 +331,8 @@ export interface TableInput {
       readonly generatedDependencies?: InputExpressionDependencies;
       readonly id?: number;
       /**
-       * An owned identity sequence to create with the table (SERIAL, IDENTITY, AUTOINCREMENT;
-       * ruling R17.7). Then `identitySequence` is ignored and set by the write path.
+       * An owned identity sequence to create with the table (SERIAL, IDENTITY, AUTOINCREMENT).
+       * When set, `identitySequence` is ignored and populated by the write path.
        */
       readonly identity?: {
         readonly start: bigint;
@@ -309,7 +357,7 @@ export interface TableInput {
       readonly id?: number;
       readonly columns: readonly number[];
       readonly onUpdate?: ForeignKeyUpdateAction;
-      /** `"self"`: the table this input defines (ruling R17.7). */
+      /** `"self"`: the table this input defines. */
       readonly parentTableId: number | "self";
       /** For `"self"`: this input's `"primary"` key or one of its `unique` constraints by name. */
       readonly parentIndexId: number | "primary" | { readonly unique: string };

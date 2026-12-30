@@ -4,7 +4,6 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_INDEX_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { Rel } from "../ir/ir.js";
 import { StorageCore } from "./storage-core.js";
@@ -19,8 +18,7 @@ it.each(seedsFor("next-modify-index-inputs", [0xb5bf, 0xb5c0]))(
   "executes selected native lookups/ranges (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8).open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const original = core.context.bind(core);
     core.context = () => ({
@@ -60,15 +58,12 @@ it.each(seedsFor("next-modify-index-inputs", [0xb5bf, 0xb5c0]))(
         }
       }
       const actual = await core.execute(sql, params),
-        expected = await pg.query(sql, [...params]),
-        old = await shipped.run({ kind: "sql", sql, params });
+        expected = await pg.query(sql, [...params]);
       if ("returning" in actual) {
         expect(bag(oracleRows(actual.returning))).toEqual(bag(expected.rows));
-        expect(bag(oracleRows(actual.returning))).toEqual(bag(old.rows));
       }
       if (actual.kind === "rows" && "batches" in actual) {
         expect(oracleRows(actual)).toEqual(expected.rows);
-        expect(oracleRows(actual)).toEqual(old.rows);
       }
       expect(core.spill.bytesInUse).toBe(0);
       if (route) await all("SELECT * FROM ixmod ORDER BY id");
@@ -163,7 +158,6 @@ it.each(seedsFor("next-modify-index-inputs", [0xb5bf, 0xb5c0]))(
     } finally {
       await core.close();
       await pg.close();
-      await shipped.close();
     }
     expect(core.harness.governor.usedBytes).toBe(0);
   },

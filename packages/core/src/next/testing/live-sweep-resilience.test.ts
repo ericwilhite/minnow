@@ -1,11 +1,10 @@
 /**
- * Regression suite for FTS workspace sizing, ChangeFeed poll-vs-dispatch isolation,
- * eviction-resilient live deduplication, plan caching, and headroom-aware sweep concurrency.
+ * Live queries beside full-text search, a poll that is faster than the change feed, results that
+ * stay as they are, a database without a plan cache, and a query that closes as its turn comes.
  */
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { LiveRuntime } from "../live/runtime.js";
 import { ChangeFeed } from "../access/changes.js";
-import type { EvictableCache } from "../memory/governor.js";
 import { Governor } from "../memory/governor.js";
 import { FTS_WORKSPACE_BYTES, ftsWorkspaceBytes } from "../exec/fts-value.js";
 import { tokenize } from "../full-text.js";
@@ -18,7 +17,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { Harness } from "../write/test-support.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
 
-describe("FTS workspace sizing and live-sweep resilience", () => {
+describe("full-text workspace and many live queries", () => {
   it("keeps FTS workspace sizing bounded and proportional to input bytes while covering worst-case Unicode NFKC", () => {
     expect(ftsWorkspaceBytes(0)).toBe(32 * 1024);
     expect(ftsWorkspaceBytes(30)).toBeLessThan(64 * 1024);
@@ -155,7 +154,7 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       expect(errors).toEqual([]);
       expect(h.governor.peakBytes).toBeLessThan(110 << 20);
 
-      // Write to t_b so both SQL and FTS subscriptions re-sweep under concurrent load.
+      // Write to t_b so both SQL and FTS live queries run again under concurrent load.
       await client.query("INSERT INTO t_b VALUES (99, 'quick fresh document', 'hello fresh body')");
       await publicationTurn();
       await until(() => {
@@ -293,17 +292,8 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     expect(used).toBe(0);
   });
 
-  it("preserves deduplication after governor cache eviction without aliases on NaN", async () => {
-    let registeredCache: EvictableCache | undefined;
-    const active = await setup(64 << 20, (engine, governor) => {
-      const register = governor.registerCache.bind(governor);
-      const spy = vi.spyOn(governor, "registerCache").mockImplementationOnce((options) => {
-        registeredCache = options;
-        return register(options);
-      });
-      void engine.live;
-      spy.mockRestore();
-    });
+  it("sends no unchanged result, though it keeps none to compare with, and no alias for a NaN", async () => {
+    const active = await setup(64 << 20);
     const { client, engine, h } = active;
     const runtime = engine.live;
     if (!runtime) throw new Error("Missing live runtime");
@@ -336,11 +326,6 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
           runtime.stats.waiting === 0,
       );
 
-      // Force governor eviction of the retained result baseline.
-      expect(registeredCache).toBeDefined();
-      const evicted = registeredCache?.evict(Number.MAX_SAFE_INTEGER) ?? 0;
-      expect(evicted).toBeGreaterThan(0);
-
       // Write a row that does NOT change the query output (v = 200 filtered out).
       await client.query("INSERT INTO items VALUES (2, 200)");
       await publicationTurn();
@@ -351,7 +336,6 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
           runtime.stats.running === 0 &&
           runtime.stats.waiting === 0,
       );
-      // Fingerprint dedup suppressed the spurious notification even with retained baseline evicted.
       expect(deliveries).toBe(1);
 
       // Write a row that DOES change the query output -> must deliver immediately.
@@ -367,7 +351,7 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       expect(deliveries).toBe(2);
       expect(lastVersion).toBeGreaterThan(1);
 
-      // NaN must not alias with finite float 1.060738863e-314 after baseline eviction.
+      // NaN must not alias with finite float 1.060738863e-314.
       await client.query("CREATE TABLE floats (id INTEGER PRIMARY KEY, x DOUBLE PRECISION)");
       await client.query("INSERT INTO floats VALUES (1, $1)", [Number.NaN]);
       nanHandle = runtime.subscribe(
@@ -389,7 +373,6 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
           runtime.stats.running === 0 &&
           runtime.stats.waiting === 0,
       );
-      registeredCache?.evict(Number.MAX_SAFE_INTEGER);
       await client.query("UPDATE floats SET x = $1 WHERE id = 1", [1.060738863e-314]);
       await publicationTurn();
       await until(
@@ -412,8 +395,6 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     const h = new Harness("strict", "memory");
     Object.defineProperty(h, "governor", { value: new Governor(64 << 20) });
     await h.open();
-    let registeredCache: EvictableCache | undefined;
-    const register = h.governor.registerCache.bind(h.governor);
     const engine = composeEngine({
       planner: createLowerer(),
       writePath: h.path,
@@ -422,12 +403,7 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       reads: chunkReads,
       planCacheBytes: 0,
     });
-    const spy = vi.spyOn(h.governor, "registerCache").mockImplementationOnce((options) => {
-      registeredCache = options;
-      return register(options);
-    });
     const runtime = engine.live;
-    spy.mockRestore();
     if (!runtime) throw new Error("Missing live runtime");
 
     let planCalls = 0;
@@ -482,10 +458,8 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
       );
       expect(planCalls).toBe(1);
 
-      // Evict retained baseline frames; Entry must not hold an unbudgeted strong plan reference.
-      registeredCache?.evict(Number.MAX_SAFE_INTEGER);
       const retainedDelta = h.governor.usedBytes - beforeSubBytes;
-      // With planCacheBytes: 0 and baseline evicted, only tiny subscription/catalog metadata remains.
+      // With planCacheBytes: 0 only the small subscription and catalog metadata remains.
       expect(retainedDelta).toBeLessThan(16 * 1024);
 
       // Subsequent write must go through session.plan (respecting planCacheBytes: 0 & stats drift).
@@ -514,7 +488,7 @@ describe("FTS workspace sizing and live-sweep resilience", () => {
     expect(h.governor.usedBytes).toBe(0);
   }, 60_000);
 
-  it("does not deadlock a sweep when a waiting subscription closes right at wakeup handoff", async () => {
+  it("goes on when a waiting live query closes just as its turn comes", async () => {
     const active = await setup(64 << 20);
     const { client, engine, h } = active;
     const runtime = engine.live;

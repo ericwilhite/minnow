@@ -1,6 +1,6 @@
-import { joinKeyPageBytes } from "./join-key-size.js";
 /** Pressure-only native records that outlive a producer's admitted buffers. The
  * detached descriptor holds files and types, never its writer's pool or grant. */
+import { joinKeyPageBytes } from "./join-key-size.js";
 import type { SpillService } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
 import type { FlatVector, Vector } from "../vector/vector.js";

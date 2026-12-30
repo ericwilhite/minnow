@@ -12,9 +12,11 @@
  * Released ranges become reusable only after the native release succeeds. Nothing is recovered:
  * startup sweep discards payload and private allocator pages under the owner's fence.
  */
+import { MinnowError } from "../../minnow-error.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import {
   DATA_ALIGN,
+  StoreCorruptionError,
   StoreQuotaError,
   type DataRange,
   type ScratchSpace,
@@ -22,6 +24,7 @@ import {
 import type { ByteBudget, CacheMemory } from "../storage/extents.js";
 import { RangeChain, ScratchRanges, SCRATCH_RELEASE_BATCH } from "./scratch-ranges.js";
 import {
+  SPILL_BATCH_BYTES,
   SpillCorruptionError,
   SpillQuotaError,
   type SpillFile,
@@ -29,8 +32,7 @@ import {
   type SpillService,
 } from "./contract.js";
 
-/** The preferred batch buffer a file asks its budget for. */
-export const SPILL_BATCH_BYTES = 256 * 1024;
+export { SPILL_BATCH_BYTES };
 /** Stepped fallback batch sizes when a tight or bounded budget refuses 256 KiB. */
 const SPILL_BATCH_FALLBACKS = [SPILL_BATCH_BYTES, 64 * 1024, 16 * 1024] as const;
 
@@ -40,6 +42,22 @@ function spillError(error: unknown): Error {
     : error instanceof Error
       ? error
       : new Error(String(error));
+}
+
+/**
+ * The error a caller sees while the service is poisoned: a fresh one, so its stack names the
+ * operation that ran into the poison, with the stored failure as `cause`. Corruption keeps its
+ * class (and so its code). Any other Minnow error (OwnershipLostError fences the owner) is
+ * rethrown as it is, because callers dispatch on its identity.
+ */
+function poisonedError(failure: Error): Error {
+  const message = `The spill space failed earlier and is unusable until its files close: ${failure.message}`;
+  if (failure instanceof SpillCorruptionError)
+    return Object.assign(new SpillCorruptionError(message), { cause: failure });
+  if (failure instanceof StoreCorruptionError)
+    return Object.assign(new StoreCorruptionError(message), { cause: failure });
+  if (failure instanceof MinnowError) return failure;
+  return new Error(message, { cause: failure });
 }
 
 function isQuotaError(error: unknown): boolean {
@@ -63,14 +81,24 @@ export class ScratchSpillService implements SpillService {
 
   constructor(
     scratch: ScratchSpace,
-    options: { readonly budget: ByteBudget; readonly memory?: CacheMemory },
+    options: {
+      readonly budget: ByteBudget;
+      readonly memory?: CacheMemory;
+      /** Allocator pages kept in memory, charged to `budget` (default 0). */
+      readonly metadataPages?: number;
+    },
   ) {
     this.#scratch = scratch;
-    this.#ranges = new ScratchRanges(() => {
-      const metadata = scratch.metadata?.();
-      if (metadata === undefined) throw new TypeError("Scratch allocator needs a metadata backing");
-      return metadata;
-    }, options.budget);
+    this.#ranges = new ScratchRanges(
+      () => {
+        const metadata = scratch.metadata?.();
+        if (metadata === undefined)
+          throw new TypeError("Scratch allocator needs a metadata backing");
+        return metadata;
+      },
+      options.budget,
+      options.metadataPages,
+    );
     this.#pool = Array.from({ length: SCRATCH_RELEASE_BATCH }, () => ({ offset: 0, length: 0 }));
     this.#release = [];
     try {
@@ -90,10 +118,17 @@ export class ScratchSpillService implements SpillService {
     return bytes;
   }
 
+  #isUnavailable(): boolean {
+    return this.#closing !== null || this.#sweeping;
+  }
+
   async create(queryId: number, budget: ByteBudget): Promise<SpillFile> {
-    if (this.#closing !== null || this.#sweeping)
-      throw new TypeError("The spill service is closed or sweeping");
-    if (this.#failure !== null) throw this.#failure;
+    if (this.#isUnavailable()) throw new TypeError("The spill service is closed or sweeping");
+    if (this.#failure !== null) {
+      if (this.#hasOtherAllocatedFiles(null)) throw poisonedError(this.#failure);
+      await this.#recover();
+      if (this.#isUnavailable()) throw new TypeError("The spill service is closed or sweeping");
+    }
     const file = new ScratchSpillFile(this, queryId, budget, this.#generation, ++this.#identity);
     file.next = this.#first;
     if (this.#first !== null) this.#first.previous = file;
@@ -111,7 +146,7 @@ export class ScratchSpillService implements SpillService {
 
   #serial<T>(work: () => Promise<T>): Promise<T> {
     const run = this.#queue.then(async () => {
-      if (this.#failure !== null) throw this.#failure;
+      if (this.#failure !== null) throw poisonedError(this.#failure);
       try {
         return await work();
       } catch (error) {
@@ -182,12 +217,16 @@ export class ScratchSpillService implements SpillService {
       const after = chain.lastOffset + chain.lastLength;
       let offset: number | null = null;
       let fromFree = false;
-      const prevEnd = this.#end;
+      let prevEnd = this.#end;
       const prevTail = chain.tail;
       const prevCount = chain.count;
       const prevLastOffset = chain.lastOffset;
       const prevLastLength = chain.lastLength;
       try {
+        // A free run that ends the space is not space to search: give it back to `#end` so this
+        // chain can extend contiguously (a quota-interrupted release can leave one behind).
+        if (chain.tail !== 0 && after < this.#end)
+          this.#end = prevEnd = await this.#ranges.dropTail(this.#end);
         offset = chain.tail === 0 ? null : await this.#ranges.take(size, after);
         fromFree = offset !== null;
         if (offset === null && chain.tail !== 0 && after === this.#end) offset = this.#end;
@@ -247,7 +286,11 @@ export class ScratchSpillService implements SpillService {
     }
   }
   async readInto(offset: number, target: Uint8Array): Promise<void> {
-    await this.#scratch.readInto(offset, target);
+    try {
+      await this.#scratch.readInto(offset, target);
+    } catch (error) {
+      throw spillError(error);
+    }
   }
 
   trim(extent: DataRange, used: number, chain: RangeChain): Promise<number> {
@@ -256,6 +299,13 @@ export class ScratchSpillService implements SpillService {
       if (freed > 0) {
         await this.#ranges.flush();
         await this.#ranges.trim(chain, freed);
+        if (extent.offset + extent.length === this.#end) {
+          // The extent ends the space: lower the end instead of leaving a hole there. The chain's
+          // next extent then starts exactly at its end and coalesces into the same run, so a
+          // sequential file stays one run whatever its page sizes, and the free list stays empty.
+          this.#end -= freed;
+          return freed;
+        }
         try {
           await this.#ranges.add(extent.offset + extent.length - freed, freed);
         } catch (error) {
@@ -270,7 +320,42 @@ export class ScratchSpillService implements SpillService {
     });
   }
 
-  #hasOtherAllocatedFiles(target: ScratchSpillFile): boolean {
+  /**
+   * Discards the whole space and clears the poison, in queue order so no allocation interleaves.
+   * Only succeeds when no open file holds extents. A reset that fails keeps `#failure` set so
+   * later calls can retry recovery once the fault clears, while surfacing the reset error cleanly
+   * instead of discarding it.
+   */
+  #recover(): Promise<void> {
+    const run = this.#queue.then(() => this.#recoverLocked(null));
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async #recoverLocked(exclude: ScratchSpillFile | null): Promise<void> {
+    const failure = this.#failure;
+    if (failure === null) return;
+    if (this.#hasOtherAllocatedFiles(exclude)) throw poisonedError(failure);
+    try {
+      await this.#scratch.truncate(0);
+      await this.#ranges.reset();
+    } catch (resetError) {
+      const mapped = spillError(resetError);
+      if (mapped instanceof MinnowError) throw mapped;
+      const message = `The spill space failed earlier (${failure.message}) and recovery reset failed: ${mapped.message}`;
+      if (failure instanceof SpillCorruptionError)
+        throw Object.assign(new SpillCorruptionError(message), { cause: resetError });
+      if (failure instanceof StoreCorruptionError)
+        throw Object.assign(new StoreCorruptionError(message), { cause: resetError });
+      if (failure instanceof MinnowError) throw failure;
+      throw new Error(message, { cause: resetError });
+    }
+    this.#end = 0;
+    this.#leakedOnQuota = false;
+    this.#failure = null;
+  }
+
+  #hasOtherAllocatedFiles(target: ScratchSpillFile | null): boolean {
     for (let cursor = this.#first; cursor !== null; cursor = cursor.next)
       if (cursor !== target && cursor.chain.head !== 0) return true;
     return false;
@@ -281,8 +366,15 @@ export class ScratchSpillService implements SpillService {
       this.#unlink(file);
       return;
     }
-    try {
-      await this.#serial(async () => {
+    const run = this.#queue.then(async () => {
+      try {
+        if (this.#failure !== null) {
+          // Poisoned: the allocator's pages cannot be trusted, so the file's chain is not walked.
+          // Checked atomically inside `#queue`: once no other file holds extents, the whole space
+          // is discarded and spilling works again.
+          await this.#recoverLocked(file);
+          return;
+        }
         const ranges = this.#ranges,
           frame = ranges.releaseFrame,
           view = new DataView(frame.buffer);
@@ -334,19 +426,38 @@ export class ScratchSpillService implements SpillService {
             await this.#scratch.truncate(this.#end);
           }
         } catch (error) {
-          if (!isQuotaError(error)) throw error;
+          if (!isQuotaError(error)) {
+            this.#failure = spillError(error);
+            if (!this.#hasOtherAllocatedFiles(file)) {
+              await this.#recoverLocked(file);
+              return;
+            }
+            throw this.#failure;
+          }
           quotaDuringRelease = true;
           this.#leakedOnQuota = true;
         }
         // When no other file holds extents, reclaim any quota-orphaned space and reset allocator
         // metadata in one shot without needing additional metadata writes.
         if ((quotaDuringRelease || this.#leakedOnQuota) && !this.#hasOtherAllocatedFiles(file)) {
-          await resetWholeSpace();
+          try {
+            await resetWholeSpace();
+          } catch (error) {
+            // Refused: nobody has lost anything, and the next file to close tries it again.
+            if (isQuotaError(error)) {
+              this.#leakedOnQuota = true;
+              return;
+            }
+            this.#failure = spillError(error);
+            throw this.#failure;
+          }
         }
-      });
-    } finally {
-      this.#unlink(file);
-    }
+      } finally {
+        this.#unlink(file);
+      }
+    });
+    this.#queue = run.catch(() => undefined);
+    return run;
   }
 }
 
@@ -364,6 +475,8 @@ class ScratchSpillFile implements SpillFile {
   #batch: Uint8Array | null;
   /** Exact byte charge held on `#budget` for `#batch` (0 when `#batch` is null). */
   #batchBytes = 0;
+  /** The writer said it is done: a later append takes no new batch. */
+  #sealed = false;
   /** Valid bytes currently buffered inside `#batch`. */
   #batchLength = 0;
   /** True while batch 0 stays in RAM without an allocated scratch extent yet. */
@@ -389,15 +502,15 @@ class ScratchSpillFile implements SpillFile {
     this.queryId = queryId;
     this.#budget = budget;
     this.generation = generation;
-    let allocated = 0;
-    for (const candidate of SPILL_BATCH_FALLBACKS) {
-      if (budget.allocate(candidate)) {
-        allocated = candidate;
-        break;
-      }
-    }
-    this.#batchBytes = allocated;
-    this.#batch = allocated > 0 ? new Uint8Array(allocated) : null;
+    this.#batchBytes = this.#reserve(1);
+    this.#batch = this.#batchBytes > 0 ? new Uint8Array(this.#batchBytes) : null;
+  }
+
+  /** Charges the largest batch of at least `least` bytes the budget has room for; else 0. */
+  #reserve(least: number): number {
+    for (const candidate of SPILL_BATCH_FALLBACKS)
+      if (candidate >= least && this.#budget.allocate(candidate)) return candidate;
+    return 0;
   }
 
   get length(): number {
@@ -426,6 +539,22 @@ class ScratchSpillFile implements SpillFile {
   append(page: Uint8Array): Promise<SpillPageRef> {
     return this.#serial(async () => {
       const checksum = xxHash32(page);
+      if (!this.#sealed && page.length > this.#batchBytes) {
+        // The budget refused a batch when the file was made, often because the operator was
+        // full and had only just begun to spill. It may have the room by now.
+        const larger = this.#reserve(page.length);
+        if (larger > 0) {
+          try {
+            await this.#flush();
+          } catch (error) {
+            this.#budget.free(larger);
+            throw error;
+          }
+          this.#dropBatch();
+          this.#batchBytes = larger;
+          this.#batch = new Uint8Array(larger);
+        }
+      }
       const batch = this.#batch;
       if (batch !== null && page.length <= batch.length) {
         if (this.#batchLength + page.length > batch.length) await this.#flush();
@@ -540,12 +669,18 @@ class ScratchSpillFile implements SpillFile {
     this.#batchLength = 0;
     this.#batchDeferred = false;
     this.#batchExtent = null;
-    this.#deferredDiskOffset = 0;
-    this.#deferredSize = 0;
     if (charged > 0) this.#budget.free(charged);
   }
 
-  /** Every caller shares one cleanup (review B1-p2b finding 4): all resolve when it is done. */
+  seal(): Promise<void> {
+    return this.#serial(async () => {
+      await this.#flush();
+      this.#dropBatch();
+      this.#sealed = true;
+    });
+  }
+
+  /** Every caller shares one cleanup: all resolve when it is done. */
   close(): Promise<void> {
     this.#closing ??= this.#close();
     return this.#closing;
@@ -555,6 +690,8 @@ class ScratchSpillFile implements SpillFile {
     this.#state = "closed";
     await this.#queue;
     this.#dropBatch();
+    this.#deferredDiskOffset = 0;
+    this.#deferredSize = 0;
     this.#extentBytes = 0;
     this.#length = 0;
     try {

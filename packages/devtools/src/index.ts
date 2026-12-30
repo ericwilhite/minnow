@@ -3,7 +3,7 @@ import type { DevtoolsOptions, DevtoolsTheme } from "./options.js";
 import type { DevtoolsAttachable } from "./target.js";
 
 export { createDevtools, type DevtoolsHandle } from "./devtools.js";
-export { defineMinnowDevtools, elementName, MinnowDevtoolsElement } from "./element.js";
+export { defineMinnowDevtools, MinnowDevtoolsElement } from "./element.js";
 export type {
   DevtoolsCorner,
   DevtoolsMode,
@@ -20,12 +20,11 @@ export type {
   DevtoolsIntegrityReport,
   DevtoolsInvalidIndexReport,
   DevtoolsMemoryStats,
-  DevtoolsNativeLiveStore,
-  DevtoolsNativeResult,
+  DevtoolsLiveStore,
+  DevtoolsResult,
   DevtoolsReindexReport,
   DevtoolsStorageStats,
-  DevtoolsTarget,
-  NativeDevtoolsAttachable,
+  DevtoolsClient,
 } from "./target.js";
 
 export interface MountOptions extends DevtoolsOptions {

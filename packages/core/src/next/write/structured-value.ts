@@ -1,10 +1,11 @@
 /** Streaming structured-value grammar for portable snapshots. One forward pass,
  * bounded workspace, no decoded graph. Parts stay borrowed until the consume callback settles. */
+import { MinnowError } from "../../minnow-error.js";
 import { DURABLE_FORMATS } from "../durable-format.js";
 import type { PhysicalType } from "../types.js";
 import { arrayElementTag, MAX_ARRAY_ELEMENTS, numericFits } from "../vector/array-value.js";
 
-export class StructuredValueCorruptionError extends Error {
+export class StructuredValueCorruptionError extends MinnowError {
   readonly code = "MINNOW_VALUE_CORRUPT";
   constructor(message: string) {
     super(message);
@@ -341,7 +342,7 @@ async function json(cursor: Cursor, account: ValidationAccount, binary: boolean)
     numberState = 0,
     literal = "",
     literalAt = 0;
-  // Native JSONB semantics (exec/semantic.ts parseJsonb; PG NUMERIC/Unicode limits).
+  // Native JSONB semantics (kernels/jsonb-canonical.ts; PG NUMERIC/Unicode limits).
   // Keep only counters and one pending UTF-16 unit, never token text or parsed values.
   const unit = (code: number) => {
     if (!binary) return;

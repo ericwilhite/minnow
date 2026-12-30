@@ -106,10 +106,3 @@ export async function inflateInto(stored: Uint8Array, target: Uint8Array): Promi
   }
   if (at !== target.length) throw new PageCorruptionError("gzip page inflates to the wrong length");
 }
-
-/** Inflates into a fresh buffer (tests and tools; readers use `inflateInto` with a charge). */
-export async function inflatePage(stored: Uint8Array): Promise<Uint8Array> {
-  const target = new Uint8Array(inflatedLength(stored));
-  await inflateInto(stored, target);
-  return target;
-}

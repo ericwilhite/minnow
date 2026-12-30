@@ -1,4 +1,5 @@
 /** Native, caller-owned outputs for the publication-stable MemorySegment contract. */
+import { PageBudgetError } from "../page/reader.js";
 import type { ChunkOutput, MemoryOutputNeed } from "../access/snapshot.js";
 import type { ByteBudget } from "../access/space.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
@@ -48,7 +49,9 @@ export class MemoryOutputs {
     const bytes =
       OBJECT_OVERHEAD_BYTES +
       needs.reduce((sum, need) => sum + need.bytes + 24 * OBJECT_OVERHEAD_BYTES + 8, 0);
-    if (!this.budget.allocate(bytes)) throw new RangeError("Admitted memory output did not fit");
+    // A refused read, as a refused page is: an upsert's fetch retries with more room, an index
+    // lookup reads the row by the ordinary scan, and any other reader ends with SQLSTATE 53200.
+    if (!this.budget.allocate(bytes)) throw new PageBudgetError(bytes);
     try {
       const out = needs.map((need, i): ChunkOutput => {
         const type = this.types[i];

@@ -10,12 +10,12 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, NATIVE_WORKER_BUNDLE_REACH } from "../../testing/reach.js";
-import { connectNativeWorkerClient } from "../owner/client-worker-connect.js";
+import { connectWorkerClient } from "../owner/client-worker-connect.js";
 import type * as Memory from "../owner/entries/worker/memory.js";
 import type * as IndexedDb from "../owner/entries/worker/indexeddb.js";
 import type * as Opfs from "../owner/entries/worker/opfs.js";
 import type * as Auto from "../owner/entries/worker/auto.js";
-import type { NativeWorkerScope } from "../owner/native-worker.js";
+import type { OwnerWorkerScope } from "../owner/native-worker.js";
 import type { OwnerHostCommand, OwnerHostStatus } from "../owner/host.js";
 import type { ComposeOptions } from "../owner/compose.js";
 import type { StorageBackend } from "../storage/contract.js";
@@ -80,11 +80,11 @@ for (const kind of ["memory", "indexeddb", "opfs", "auto"] as const)
                       : (await entry.chooseBackend("bundled", {}, locks)).backend;
               let listener: ((event: { data: OwnerHostStatus }) => void) | null = null;
               let terminated = 0;
-              const scope: NativeWorkerScope = {
+              const scope: OwnerWorkerScope = {
                 onmessage: null,
                 postMessage: (data) => queueMicrotask(() => listener?.({ data })),
               };
-              const service = entry.installNativeOwnerWorker(
+              const service = entry.installOwnerWorker(
                 scope,
                 () => backend,
                 { memoryLimitBytes: 64 << 20 },
@@ -106,7 +106,7 @@ for (const kind of ["memory", "indexeddb", "opfs", "auto"] as const)
                   terminated++;
                 },
               } as unknown as Worker;
-              const db = connectNativeWorkerClient({
+              const db = connectWorkerClient({
                 database: `bundle-${kind}`,
                 locks: registry.context(),
                 openBroker: null,

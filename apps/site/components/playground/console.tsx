@@ -2,9 +2,9 @@
 /**
  * The playground: a real database, built in the visitor's browser, with two consoles over it.
  *
- * The engine runs in a worker and stores its blocks in IndexedDB, so the first visit builds the
- * dataset behind a progress bar and every visit after that opens what is already on disk. That
- * persistence is not a detail of the demo — it is the demo.
+ * The engine runs in a worker and persists in OPFS (or IndexedDB when OPFS is unavailable), so the
+ * first visit builds the dataset behind a progress bar and every visit after that opens what is
+ * already on disk. That persistence is not a detail of the demo — it is the demo.
  *
  * This component owns the database and nothing else draws it. Both tabs are handed the same
  * client, so switching between them costs nothing and a row written through one is visible to the
@@ -54,7 +54,11 @@ export function PlaygroundConsole({
   const client = useRef<MinnowDatabaseClient | undefined>(undefined);
   const [status, setStatus] = useState<Status>({ kind: "starting" });
   const [scale, setScale] = useState(0.25);
-  const [build, setBuild] = useState({ generation: 0, force: false });
+  const [build, setBuild] = useState<{
+    generation: number;
+    force: boolean;
+    preserveExisting?: boolean;
+  }>({ generation: 0, force: false });
   const [language, setLanguage] = useState<Language>("sql");
   /** Sticky: once the type checker has been fetched, its tab stays mounted and keeps its state. */
   const [everTyped, setEverTyped] = useState(false);
@@ -87,7 +91,7 @@ export function PlaygroundConsole({
     };
 
     async function start(): Promise<void> {
-      const { connectNativeWorkerClient } = await import("@minnowdb/core/client");
+      const { connectWorkerClient } = await import("@minnowdb/core/client");
       if (stopped()) return;
 
       const openBroker =
@@ -97,7 +101,7 @@ export function PlaygroundConsole({
                 type: "module",
               }).port
           : null;
-      const connection = connectNativeWorkerClient({
+      const connection = connectWorkerClient({
         database: PLAYGROUND_DATABASE,
         locks: navigator.locks,
         openBroker,
@@ -118,30 +122,35 @@ export function PlaygroundConsole({
       await connection.ready();
       if (stopped()) return;
 
-      const already = build.force ? undefined : await isLoaded(connection, scale);
-      let rows: number;
-      if (already !== undefined) {
-        rows = already.rows;
-        setStatus({ kind: "building", label: "Opening your database", done: 0, total: 1 });
-      } else {
-        rows = await loadRetailDataset(connection, {
-          scale,
-          onProgress: (progress) => {
-            if (stopped()) return;
-            setStatus({
-              kind: "building",
-              label:
-                progress.phase === "schema"
-                  ? "Creating tables"
-                  : `Loading ${progress.table.replace("_", " ")}`,
-              done: progress.rows,
-              total: progress.estimatedRows,
-            });
-          },
-        });
+      let rows = 0;
+      let fresh = false;
+      if (build.preserveExisting !== true) {
+        const already = build.force ? undefined : await isLoaded(connection, scale);
+        if (stopped()) return;
+        if (already !== undefined) {
+          rows = already.rows;
+          setStatus({ kind: "building", label: "Opening your database", done: 0, total: 1 });
+        } else {
+          fresh = true;
+          rows = await loadRetailDataset(connection, {
+            scale,
+            onProgress: (progress) => {
+              if (stopped()) return;
+              setStatus({
+                kind: "building",
+                label:
+                  progress.phase === "schema"
+                    ? "Creating tables"
+                    : `Loading ${progress.table.replace("_", " ")}`,
+                done: progress.rows,
+                total: progress.estimatedRows,
+              });
+            },
+          });
+        }
       }
       if (stopped()) return;
-      setStatus({ kind: "ready", client: connection, rows, fresh: already === undefined });
+      setStatus({ kind: "ready", client: connection, rows, fresh });
     }
 
     setStatus({ kind: "starting" });
@@ -160,10 +169,18 @@ export function PlaygroundConsole({
       cancelled = true;
       releaseAttempt();
     };
-  }, [scale, build.force, build.generation]);
+  }, [scale, build.force, build.generation, build.preserveExisting]);
 
   const reset = useCallback(() => {
     setBuild((current) => ({ generation: current.generation + 1, force: true }));
+  }, []);
+
+  const reopenAfterRestore = useCallback(() => {
+    setBuild((current) => ({
+      generation: current.generation + 1,
+      force: false,
+      preserveExisting: true,
+    }));
   }, []);
 
   const chooseSize = useCallback(
@@ -242,7 +259,12 @@ export function PlaygroundConsole({
       {status.kind === "ready" ? (
         <>
           <div data-minnow-console="sql" hidden={language !== "sql"}>
-            <SqlConsole client={status.client} height={height} theme={theme} />
+            <SqlConsole
+              client={status.client}
+              height={height}
+              theme={theme}
+              onRestored={reopenAfterRestore}
+            />
           </div>
           {everTyped ? (
             <div data-minnow-console="typescript" hidden={language !== "typescript"}>

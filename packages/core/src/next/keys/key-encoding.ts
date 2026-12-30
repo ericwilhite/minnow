@@ -6,11 +6,12 @@
  * - **Sort keys** are query-time only (sorts, merges, range bounds): unsigned byte order = SQL
  *   order.
  * - **What may be a key** (`indexKeyKind`, checked at DDL): scalar types only. Arrays and
- *   JSON/JSONB cannot be indexed at 1.0 (`UnindexableTypeError`); they sort and group through the
- *   semantic comparators (exec/semantic.ts), never through bytes. An enum index is equality-only:
- *   its persisted key is the label (labels can be inserted before others, which changes ranks), so
- *   range predicates on an enum never use the index; ORDER BY enum uses the declaration rank at
- *   query time (the sort key below).
+ *   JSON/JSONB cannot be indexed at 1.0 (`UnindexableTypeError`). A query groups and joins JSONB and
+ *   arrays by an equality key of its own (structural-key.ts), which `encodeKeyBatch` writes and no
+ *   index stores; it sorts them by comparing the stored values (kernels/structural-order.ts). An
+ *   enum index is equality-only: its persisted key is the label (labels can be inserted before
+ *   others, which changes ranks), so range predicates on an enum never use the index; ORDER BY enum
+ *   uses the declaration rank at query time (the sort key below).
  *
  * ## Component layout
  * A key is the concatenation of its components; every component is prefix-free.
@@ -50,6 +51,7 @@
  *   constants and parameters.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
+import { writeArrayKey, writeJsonbKey } from "./structural-key.js";
 import type { EnumType, PhysicalType } from "../types.js";
 import { int128At } from "../vector/int128.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -147,13 +149,28 @@ function enumTable(type: EnumType): Map<number, Array<[Uint8Array, number]>> {
 
 /** The declaration rank of the label in `bytes[start … end)`. */
 export function enumRank(type: EnumType, bytes: Uint8Array, start: number, end: number): number {
+  const rank = enumRankOrNone(type, bytes, start, end);
+  if (rank < 0) throw new RangeError(`A value is not a label of enum ${type.name}`);
+  return rank;
+}
+
+/**
+ * `enumRank`, or −1 for text that is no label. A dictionary of text cast to an enum may hold such
+ * an entry: it is an error only for a row that is read.
+ */
+export function enumRankOrNone(
+  type: EnumType,
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+): number {
   for (const [label, rank] of enumTable(type).get(xxHash32(bytes, 0, start, end)) ?? []) {
     if (label.length !== end - start) continue;
     let same = true;
     for (let k = 0; k < label.length && same; k++) same = label[k] === bytes[start + k];
     if (same) return rank;
   }
-  throw new RangeError(`A value is not a label of enum ${type.name}`);
+  return -1;
 }
 
 /** A safe integer's decimal digits while `KeyWriter.decimal` encodes it (at most 16; the call is
@@ -165,9 +182,8 @@ function digitAt(text: string | null, index: number): number {
   return text === null ? (SAFE_DIGITS[index] ?? 0) : text.charCodeAt(index) - 48;
 }
 
-/** A reusable key buffer (see "Interfaces"). */
 /** Thrown inside a writer when a key would pass its limit or its grant refuses the bytes. */
-class KeyWriterStop extends Error {
+export class KeyWriterStop extends Error {
   constructor(
     readonly reason: "full" | "denied",
     readonly requiredBytes: number,
@@ -177,10 +193,17 @@ class KeyWriterStop extends Error {
 }
 
 /**
+ * Maximum buffer size `KeyWriter.reset()` retains warm between batches (buffers grown past this
+ * shrink back to `initialBytes` and release their excess bytes to the charge).
+ */
+export const KEY_WRITER_WARM_BYTES = 64 * 1024;
+
+/**
  * A reusable key buffer. With a `charge` (a grant's suballocator, memory/governor.ts rule 4), every
  * byte of capacity is allocated before it exists, a resize allocates the new buffer before freeing
- * the old (growth overlap), and `reset` shrinks a buffer an oversized key grew back to its initial
- * size. Without one (tuple helpers for constants and tests) it is uncharged.
+ * the old (growth overlap), and `reset` keeps buffers up to `warmBytes` warm while shrinking
+ * oversized buffers back to `initialBytes`. Without one (tuple helpers for constants and tests)
+ * it is uncharged.
  */
 export class KeyWriter {
   bytes: Uint8Array;
@@ -191,26 +214,47 @@ export class KeyWriter {
   target = Infinity;
   readonly #charge: ByteCharge | null;
   readonly #initialBytes: number;
+  readonly #warmBytes: number;
 
-  constructor(initialBytes = 256, charge: ByteCharge | null = null) {
+  constructor(
+    initialBytes = 256,
+    charge: ByteCharge | null = null,
+    warmBytes = Math.max(initialBytes, KEY_WRITER_WARM_BYTES),
+  ) {
     this.#charge = charge;
     this.#initialBytes = initialBytes;
+    this.#warmBytes = Math.max(initialBytes, warmBytes);
     if (charge !== null && !charge.allocate(initialBytes))
       throw new RangeError("A key writer's minimum must be admitted before it is built");
     this.bytes = new Uint8Array(initialBytes);
   }
 
-  /** The size `reset` shrinks the buffer back to. */
+  /** The size `reset` shrinks oversized buffers back to. */
   get initialBytes(): number {
     return this.#initialBytes;
   }
 
+  /** The largest buffer size `reset` keeps warm without shrinking. */
+  get warmBytes(): number {
+    return this.#warmBytes;
+  }
+
+  /** Bytes this writer keeps across `reset()`. */
+  get residentBytes(): number {
+    return this.bytes.length <= this.#warmBytes ? this.bytes.length : this.#initialBytes;
+  }
+
   reset(): void {
     this.length = 0;
-    if (this.bytes.length > this.#initialBytes) {
-      this.#charge?.free(this.bytes.length - this.#initialBytes);
-      this.bytes = new Uint8Array(this.#initialBytes);
-    }
+    if (this.bytes.length > this.#warmBytes) this.shrink();
+  }
+
+  /** Empties the buffer and frees all that it grew by, a warm buffer's bytes too. */
+  shrink(): void {
+    this.length = 0;
+    if (this.bytes.length <= this.#initialBytes) return;
+    this.#charge?.free(this.bytes.length - this.#initialBytes);
+    this.bytes = new Uint8Array(this.#initialBytes);
   }
 
   /** Returns every byte to the charge. The writer is unusable afterwards. */
@@ -356,8 +400,7 @@ export class KeyWriter {
   /** A finite decimal: `coefficient` (safe number or bigint) × 10^−scale. */
   decimal(coefficient: number | bigint, scale: number): void {
     // |coefficient|'s digits, most significant first: a safe integer's (at most 16) in the shared
-    // digit buffer, a bigint's read from its decimal text. No buffer per writer or per value (#124
-    // review P3-1: each writer built 32 uncharged bytes before its charge could refuse it).
+    // digit buffer, a bigint's read from its decimal text, avoiding uncharged per-writer buffers.
     let count = 0;
     let text: string | null = null;
     if (typeof coefficient === "number" && Number.isSafeInteger(coefficient)) {
@@ -489,13 +532,136 @@ export function encodeEqualityKey(parts: readonly EqualityKeyPart[]): Uint8Array
   return tupleWriter.view().slice();
 }
 
+/**
+ * Exact structural check that `key` contains all `types.length` complete, non-null equality-key
+ * components (never a partial composite prefix, empty probe, or truncated key).
+ */
+export function isCompleteEqualityKey(key: Uint8Array, types: readonly PhysicalType[]): boolean {
+  return key.length > 0 && types.length > 0 && equalityKeyEnd(key, types) === key.length;
+}
+
+/** Where the non-null components of `types` end that start `key`, or −1 when they do not. */
+export function equalityKeyEnd(key: Uint8Array, types: readonly PhysicalType[]): number {
+  let at = 0;
+  for (const type of types) {
+    if (at >= key.length) return -1;
+    const header = key[at++];
+    if (header !== 0x01) return -1;
+    switch (type.kind) {
+      case "bool":
+        at += 1;
+        break;
+      case "int32":
+      case "date":
+        at += 4;
+        break;
+      case "int64":
+      case "time":
+      case "timestamp":
+      case "float64":
+      case "float32":
+        at += 8;
+        break;
+      case "uuid":
+      case "interval":
+        at += 16;
+        break;
+      case "text":
+      case "bytes":
+      case "enum": {
+        let terminated = false;
+        while (at < key.length) {
+          if (key[at] === 0x00) {
+            const next = key[at + 1];
+            if (next === 0xff) {
+              at += 2;
+              continue;
+            }
+            if (next === 0x01) {
+              at += 2;
+              terminated = true;
+              break;
+            }
+            return -1;
+          }
+          at += 1;
+        }
+        if (!terminated) return -1;
+        break;
+      }
+      case "decimal": {
+        if (at >= key.length) return -1;
+        const cls = key[at++];
+        if (cls === 0x01 || cls === 0x03 || cls === 0x05 || cls === 0x06) break;
+        if (cls === 0x04 || cls === 0x02) {
+          at += 4; // 4-byte exponent
+          const term = cls === 0x04 ? 0x00 : 0xff;
+          let terminated = false;
+          while (at < key.length) {
+            if (key[at++] === term) {
+              terminated = true;
+              break;
+            }
+          }
+          if (!terminated) return -1;
+          break;
+        }
+        return -1;
+      }
+      default:
+        return -1;
+    }
+    if (at > key.length) return -1;
+  }
+  return at;
+}
+
+/**
+ * The value of an equality key's first component, of a column of `type`; null for a type whose
+ * values do not read back from their keys as stored (floats, decimals, intervals).
+ */
+export function firstKeyValue(
+  key: Uint8Array,
+  type: PhysicalType,
+): boolean | bigint | Uint8Array | null {
+  const end = equalityKeyEnd(key, [type]);
+  if (end < 0) return null;
+  const view = new DataView(key.buffer, key.byteOffset, key.byteLength);
+  switch (type.kind) {
+    case "bool":
+      return key[1] === 1;
+    case "int32":
+    case "date":
+      return BigInt(view.getUint32(1)) - 0x8000_0000n;
+    case "int64":
+    case "time":
+    case "timestamp":
+      return view.getBigUint64(1) - (1n << 63n);
+    case "uuid":
+      return key.slice(1, end);
+    case "text":
+    case "bytes":
+    case "enum": {
+      const out = new Uint8Array(end - 3);
+      let length = 0;
+      // A zero byte is stored as `0x00 0xFF`.
+      for (let at = 1; at < end - 2; at += key[at] === 0 ? 2 : 1) out[length++] = key[at] ?? 0;
+      return out.subarray(0, length);
+    }
+    default:
+      return null;
+  }
+}
+
+/** Offsets a `KeyBatch` starts with. */
+const FIRST_OFFSETS = 65;
+
 export interface KeyColumn {
   readonly vector: Vector;
   readonly direction: "asc" | "desc";
   readonly nulls: "first" | "last";
 }
 
-/** Keys of a batch's active rows: key k is `writer.bytes[offsets[k] … offsets[k + 1])`. */
 /**
  * Keys of a batch's active rows: key k is `writer.bytes[offsets[k] … offsets[k + 1])`. Its bytes
  * (key buffer and offsets) are allocated from `charge`; the key buffer stops at `targetBytes`,
@@ -505,22 +671,24 @@ export class KeyBatch {
   readonly writer: KeyWriter;
   readonly targetBytes: number;
   readonly #charge: ByteCharge;
-  readonly #initialBytes: number;
   offsets: Int32Array;
   count = 0;
 
   constructor(charge: ByteCharge, targetBytes = BATCH_TARGET_BYTES, initialBytes = 4096) {
     this.#charge = charge;
-    this.#initialBytes = initialBytes;
     this.targetBytes = targetBytes;
     this.writer = new KeyWriter(initialBytes, charge);
     this.writer.target = targetBytes;
-    if (!charge.allocate(4 * 65)) {
-      // Roll back the writer's buffer: a failed constructor must hold nothing.
-      this.writer.close();
-      throw new RangeError("A key batch's minimum must be admitted");
+    let admitted = false;
+    try {
+      admitted = charge.allocate(4 * FIRST_OFFSETS);
+    } finally {
+      // Roll back the writer's buffer: a failed constructor must hold nothing (the write path's
+      // budget refuses by throwing).
+      if (!admitted) this.writer.close();
     }
-    this.offsets = new Int32Array(65);
+    if (!admitted) throw new RangeError("A key batch's minimum must be admitted");
+    this.offsets = new Int32Array(FIRST_OFFSETS);
   }
 
   /** Grows the offsets to `entries`, charged; false if the grant refuses. */
@@ -534,10 +702,45 @@ export class KeyBatch {
     return true;
   }
 
-  /** Bytes kept between batches: the key writer shrinks back to its initial buffer on reset;
-   * the offsets never shrink. */
+  /**
+   * Empties the batch and holds `entries` offsets and `bytes` of keys, charged in one step before
+   * what they replace is freed; false (nothing changed but the reset) when that was refused.
+   */
+  reserve(entries: number, bytes: number): boolean {
+    const writer = this.writer;
+    writer.reset();
+    writer.limit = Infinity;
+    this.count = 0;
+    const offsets = this.offsets.length < entries ? 4 * entries : 0;
+    const buffer = writer.bytes.length < bytes ? bytes : 0;
+    if (!this.#charge.allocate(offsets + buffer)) return false;
+    let freed = 0;
+    if (offsets > 0) {
+      freed += this.offsets.byteLength;
+      this.offsets = new Int32Array(entries);
+    }
+    if (buffer > 0) {
+      freed += writer.bytes.length;
+      writer.bytes = new Uint8Array(buffer);
+    }
+    this.offsets[0] = 0;
+    this.#charge.free(freed);
+    return true;
+  }
+
+  /** Back to the size it was made with: a step that borrowed its growth can give all of it back. */
+  shrink(): void {
+    this.writer.shrink();
+    this.count = 0;
+    if (this.offsets.length <= FIRST_OFFSETS) return;
+    this.#charge.free(this.offsets.byteLength - 4 * FIRST_OFFSETS);
+    this.offsets = new Int32Array(FIRST_OFFSETS);
+  }
+
+  /** Bytes kept between batches: the key writer stays warm up to `warmBytes` (shrinking oversized
+   * buffers back to `initialBytes` on reset); the offsets never shrink. */
   get residentBytes(): number {
-    return this.#initialBytes + this.offsets.byteLength;
+    return this.writer.residentBytes + this.offsets.byteLength;
   }
 
   /** Bytes allocated from the charge. */
@@ -618,6 +821,10 @@ function writeSlot(writer: KeyWriter, flat: FlatVector, index: number, sort: boo
       if (type.kind === "enum" && sort) writer.enumRank(enumRank(type, data.bytes, start, end));
       else if (type.kind === "text" || type.kind === "bytes" || type.kind === "enum")
         writer.escaped(data.bytes, start, end);
+      else if (type.kind === "json" && type.binary && !sort)
+        writeJsonbKey(writer, data.bytes, start, end);
+      else if (type.kind === "array" && !sort)
+        writeArrayKey(writer, type.element, data.bytes, start, end);
       else throw new UnindexableTypeError(type);
       break;
     }
@@ -635,6 +842,89 @@ function writeSlot(writer: KeyWriter, flat: FlatVector, index: number, sort: boo
     }
   }
   return true;
+}
+
+/** Slot `row` of a vector: the flat vector that holds it and its index there (-1 when null). */
+function slotAt(vector: Vector, row: number): { flat: FlatVector; index: number } {
+  if (vector.form === "flat") return { flat: vector, index: row };
+  if (vector.form === "constant") return { flat: vector.value, index: 0 };
+  const index = isValidAt(vector.validity, row) ? (vector.codes[row] ?? 0) : -1;
+  return { flat: vector.dictionary, index };
+}
+
+/** Appends one column of an equality key, as `encodeKeyBatch` writes it. */
+export function writeEqualityPart(writer: KeyWriter, vector: Vector, row: number): void {
+  const { flat, index } = slotAt(vector, row);
+  const header = writer.length;
+  writer.byte(0x01);
+  if (index >= 0 && writeSlot(writer, flat, index, false)) return;
+  writer.length = header;
+  writer.byte(0x00);
+}
+
+/**
+ * The most bytes `writeEqualityPart` appends, from the stored length alone: a buffer of that size
+ * never grows, so a caller short of memory can ask for one step that is certain to suffice.
+ */
+export function equalityPartBound(vector: Vector, row: number): number {
+  const { flat, index } = slotAt(vector, row);
+  if (index < 0 || !isValidAt(flat.validity, index)) return 1;
+  const { data, type } = flat;
+  switch (data.layout) {
+    case "bool":
+      return 2;
+    case "i32":
+      return 5;
+    case "f64":
+    case "f32":
+    case "int64":
+      return 9;
+    case "fixed16":
+    case "interval":
+      return 17;
+    case "decimal": {
+      const { coefficients } = data;
+      // Class, exponent and end, then a byte for each two digits: at most 16, 19 or 39 digits.
+      if (coefficients.repr === "safe" || coefficients.repr === "int64") return 7 + 10;
+      if (coefficients.repr === "int128") return 7 + 20;
+      // 0.1506 bytes a bit: half a decimal digit for each 3.32 bits.
+      return 7 + 2 + Math.ceil(bigintBits(coefficients.values[index] ?? 0n) * 0.151);
+    }
+    case "varlen": {
+      const length = (data.offsets[index + 1] ?? 0) - (data.offsets[index] ?? 0);
+      if (type.kind === "json") return 2 + length;
+      // A FLOAT4 element takes twice its bytes. A NUMERIC one takes 7 and n stored, and at most 7
+      // and 1.21 n here (2.41 decimal digits a byte, two digits to a byte). Others keep theirs.
+      if (type.kind === "array")
+        return 2 + length * (type.element.kind === "float32" ? 2 : 1) + (length >>> 2);
+      // Each 0x00 takes two bytes, and two end the value.
+      return 3 + 2 * length;
+    }
+  }
+}
+
+/** Room that is certain to hold row `row`'s equality key in a `KeyBatch` (`encodeOneKey`). */
+export function equalityKeyRoom(columns: readonly Vector[], row: number): number {
+  return columns.reduce((sum, vector) => sum + equalityPartBound(vector, row), 8);
+}
+
+/**
+ * The equality key of row `row` alone, for a caller whose memory was refused: `out` takes one
+ * buffer of the key's largest size and never grows it. False when `equalityKeyRoom` was refused.
+ */
+export function encodeOneKey(columns: readonly Vector[], row: number, out: KeyBatch): boolean {
+  let bytes = 0;
+  for (const vector of columns) bytes += equalityPartBound(vector, row);
+  if (!out.reserve(2, bytes)) return false;
+  for (const vector of columns) writeEqualityPart(out.writer, vector, row);
+  out.offsets[1] = out.writer.length;
+  out.count = 1;
+  return true;
+}
+
+/** No fewer than the bits of `value`'s magnitude. */
+function bigintBits(value: bigint): number {
+  return 4 * value.toString(16).length;
 }
 
 /**

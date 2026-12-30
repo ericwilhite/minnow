@@ -1,5 +1,5 @@
 /**
- * Lowering's milestone M3 surface against PostgreSQL (PGlite): joins and their order, subqueries
+ * Lowering against PostgreSQL (PGlite): joins and their order, subqueries
  * (decorrelated joins, mark joins, apply, init plans), windows, set operations, recursion, index
  * ranges, UPDATE … FROM, DELETE … USING and MERGE. Each statement runs in PGlite and through
  * lowering + the IR reference interpreter; the rows (ordered queries), result types and errors
@@ -66,7 +66,7 @@ describe("lowering agrees with PostgreSQL on joins", () => {
       },
       {
         // ORDER BY selected columns: the front end's FULL JOIN desugar maps an unselected `c.id`
-        // to the output `id` (o.id), in the current engine too (reported; not lowering's to undo).
+        // to the output `id` (o.id); not lowering's to undo.
         sql: "SELECT c.name, o.id FROM customers c FULL JOIN orders o ON o.customer_id = c.id ORDER BY c.name NULLS LAST, o.id NULLS LAST",
       },
       {
@@ -138,7 +138,7 @@ describe("lowering agrees with PostgreSQL on subqueries", () => {
     ]);
   });
 
-  it("R20.5: a correlated WHERE decides participation, not the mark", async () => {
+  it("a correlated WHERE decides participation, not the mark", async () => {
     const setup = [
       "CREATE TABLE p (x integer, w integer)",
       "CREATE TABLE b (y integer, z integer)",

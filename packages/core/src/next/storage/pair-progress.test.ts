@@ -1,5 +1,5 @@
 /** Prepaid scalar pair fast paths must not create one scheduler turn or view per in-frame pair.
- * Authority: ExtentPairs.next/ExtentPairWriter.append's synchronous return contracts and R23.5.
+ * Authority: ExtentPairs.next/ExtentPairWriter.append's synchronous return contracts and cooperative yielding.
  * Actual native I/O and shared-clock boundaries still suspend; all ownership checks remain.
  */
 import fc from "fast-check";
@@ -14,7 +14,8 @@ import {
   METADATA_PAYLOAD_BYTES,
 } from "./metadata-journal.js";
 import { ExtentPairs, mergeExtents, openPairs, spoolExtents } from "./metadata-extents.js";
-import { validateRetirements, validatePublication } from "./publication-validation.js";
+import { validatePublication } from "./publication-validation.js";
+import { validateRetirements } from "./space-test-support.js";
 import { countingBudget } from "./space-test-support.js";
 import { ScriptedMetadataPages } from "./metadata-test-support.js";
 import type { ExtentRef } from "./extents.js";

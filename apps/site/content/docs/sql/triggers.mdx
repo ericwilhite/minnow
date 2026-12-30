@@ -38,7 +38,47 @@ END
 - **Granularity:** `FOR EACH ROW` (optional — all triggers run per row).
 - **Row references:** `NEW.<column>` on `INSERT` and `UPDATE`; `OLD.<column>` on `UPDATE` and `DELETE`.
 - **Body statements:** one or more semicolon-separated `INSERT ... VALUES`, `UPDATE`, or `DELETE` statements inside `BEGIN ... END` (no `$1` query parameters, `ON CONFLICT`, `RETURNING`, `FROM`/`USING`, or `SAVEPOINT`).
-- **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). Trigger `INSERT ... VALUES` targets a keyless table (such as an append-only audit log); trigger `UPDATE` and `DELETE` target keyed tables (tables with a `PRIMARY KEY`).
+- **Column lists:** an `INSERT` in a body names its columns, or gives a value for every column of the table (SQLSTATE `42601` otherwise).
+- **Target table rules:** a trigger cannot write to its own table (SQLSTATE `0A000`). A trigger can `INSERT ... VALUES` into any other table; trigger `UPDATE` and `DELETE` need a table with a `PRIMARY KEY`.
+
+### Writing to a table that has a trigger
+
+Every write fires the table's triggers: `INSERT`, `UPDATE`, `DELETE`, `ON CONFLICT`, `MERGE`, all of
+them also with `RETURNING` where they accept it, and the batch writes such as `db.insert()`.
+
+Generated values work as in PostgreSQL. This covers identity columns, `nextval()`, `random()`, and
+`gen_random_uuid()`, in the statement, in a column default, and in the trigger body. Minnow makes each
+value once per row, so the stored row, `NEW`, `RETURNING`, and the rows your trigger writes all have
+the same one:
+
+```sql
+CREATE TABLE notes (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), body TEXT);
+CREATE TABLE note_audit (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note UUID, what TEXT);
+
+CREATE TRIGGER audit_notes AFTER INSERT ON notes FOR EACH ROW
+BEGIN
+  INSERT INTO note_audit (note, what) VALUES (NEW.id, 'new');
+END;
+
+INSERT INTO notes (body) VALUES ('a'), ('b') RETURNING id;
+```
+
+A few forms are not supported yet and fail with SQLSTATE `0A000`:
+
+- `RETURNING`, `ON CONFLICT`, or `db.upsert()` when a trigger body fires another trigger, when a
+  foreign-key action writes a table with triggers, or when a write of a `BEFORE` trigger changes the
+  statement's own table through a foreign key. The same can happen with an `ON DELETE SET DEFAULT`
+  action, or an `ON UPDATE` action other than `CASCADE`. Leave the clause out, and read the rows with a
+  `SELECT` in the same transaction.
+- `MATCH`, or a subquery that reads no column of the rows around it (such as
+  `(SELECT MAX(id) FROM notes)`), in the statement or in a trigger body, in the same cases: when a
+  trigger body fires another trigger, and so on. Run the subquery first and pass its value.
+- A `MERGE` that takes values from one sequence in two places, such as two columns or two `WHEN` clauses,
+  in the same cases.
+- A statement that writes several rows and takes numbers from a sequence that one of its `BEFORE`
+  triggers also uses. Write one row per statement, use an `AFTER` trigger, or use two sequences.
+- A statement whose rows swap keys, when the order of its triggers can show: see
+  [below](#when-a-statement-changes-the-keys-of-several-rows).
 
 ## Execution order & foreign-key actions
 
@@ -47,13 +87,102 @@ Minnow follows PostgreSQL's trigger and referential-action ordering:
 1. `BEFORE` triggers fire in alphabetical (UTF-8 byte) order by trigger name.
 2. The row write happens and constraints (`NOT NULL`, `CHECK`, `UNIQUE`, `PRIMARY KEY`) are checked.
 3. `AFTER` triggers and foreign-key referential actions (`CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT` / `NO ACTION`) run in the PostgreSQL `AFTER` queue, ordered by trigger name (`RI_ConstraintTrigger_*` for foreign keys).
+   When an `UPDATE` or `DELETE` breaks more than one rule, the error names the first one in this order: row by row, and for each row its foreign keys in the order they were created.
+   One step differs from PostgreSQL: among rows that are written together, a broken `CHECK` or `NOT NULL` is named before a repeated unique key, even when the repeated key is in an earlier row.
 4. Trigger names starting with `RI_ConstraintTrigger_` are reserved by the engine (attempting to create one fails with SQLSTATE `42939`).
+
+### When a statement changes the keys of several rows
+
+An `AFTER` trigger may look up child rows by the old or the new key. It sees the order above: the
+children of the rows before it have moved to their new keys, and those of the rows after it have not.
+This trigger runs after the foreign-key action of its row, so it finds the orders of that customer and
+of no other one, also with `UPDATE customers SET customer_id = customer_id - 1`:
+
+```sql
+CREATE TRIGGER review_orders AFTER UPDATE ON customers
+FOR EACH ROW BEGIN
+  UPDATE orders SET status = 'review' WHERE customer_id = NEW.customer_id;
+END;
+```
+
+When one row takes the key of another, the row that leaves the key has its turn first. PostgreSQL
+refuses the statement (`23505`) if it meets the rows in another order. Where the triggers and the
+statement share no table or sequence, as listed below, Minnow can run the `AFTER` triggers of the
+changed table in the order in which it finds the rows. You can see that order only in a log that
+numbers its rows.
+
+Rows that swap their keys have no such order. A swap works only when the order of the triggers cannot
+show. So it fails with SQLSTATE `0A000`, and changes nothing, when a trigger does one of these:
+
+- It reads or writes a table that the statement or another of its triggers also writes. The statement
+  writes the table it names and the child tables whose references move or are cleared. Adding a row
+  with a foreign key reads the table it references.
+- It takes a value from a sequence or an identity column that another of its triggers also uses, or
+  that is the default of a foreign key with `ON UPDATE SET DEFAULT`.
+
+This counts all triggers that the statement fires, also those of the child tables. A trigger of a child
+table counts twice if two foreign keys move its rows. Triggers that only add rows with values from
+`OLD` and `NEW` to a log do not stop a swap.
+
+The same happens when an `INSERT ... ON CONFLICT` inserts a row with a key before another row has left
+it. A `MERGE` inserts such a row after the other one has left its key.
+
+Instead, give the rows free keys, which no row has or had, in a statement of their own. No trigger
+stops that, for one row or many. To swap two keys anyway, drop the trigger, swap them, and create the
+trigger again. A swap in steps through a free key does not work: the keys that the first step leaves are
+[old keys](/docs/sql/changing-keys#what-the-old-key-does), and no row can take them for 10 days, unless
+you turn old keys off with `keyForwardRetentionMs: 0`.
 
 ## Nesting depth & safety
 
-Triggers can fire other triggers (for example, an `AFTER INSERT` writing to a summary table that itself has a trigger), up to a bounded depth so runaway recursion stops cleanly with SQLSTATE `54001`.
+Triggers can fire other triggers (for example, an `AFTER INSERT` writing to a summary table that itself has a trigger), but only one level deep: a trigger's write can fire one more trigger. A longer chain fails with SQLSTATE `54001`, so runaway recursion stops cleanly.
 
 If a trigger statement fails any constraint or raises an error, the entire enclosing DML statement rolls back atomically.
+
+## Speed of large writes
+
+When a statement changes many rows, Minnow runs simple trigger bodies for many rows at once, with the
+same result as one row after the other. A trigger then adds a few microseconds per row. This applies
+to:
+
+- `INSERT ... VALUES` bodies, such as an audit log.
+- `UPDATE` and `DELETE` bodies whose `WHERE` compares every column of an index with `=`, such as a
+  primary key. Other conditions beside the key are fine.
+
+Other bodies run once per row. Each run costs about 0.1 to 0.5 ms when the body is an
+`INSERT ... VALUES` or finds its rows with an index, and a millisecond or more when it needs a query.
+The common causes are:
+
+- No index matches the body's `WHERE` (this one also needs a query).
+- The table the body writes has generated columns.
+- A `BEFORE` and an `AFTER` trigger write the same table.
+- The body changes a key, or deletes rows that another table references.
+- The body uses `random()` or `gen_random_uuid()` in a `WHERE`.
+- The statement and a trigger body use the same sequence, or two bodies that write different tables do.
+- A statement with `ON CONFLICT` fires a `BEFORE INSERT` trigger.
+
+The slowest case is a body that fires another trigger, or a foreign-key action that does: each row
+then takes several milliseconds.
+
+A statement that fails also runs its triggers row by row, to report the error of the first row that
+fails. Without triggers, a failed statement takes about as long as one that works, or up to ten times as
+long when two foreign keys change the same child table.
+
+When memory is short, Minnow uses smaller groups of rows. If that is not enough and the statement
+changes more than about a thousand rows, it fails with SQLSTATE `53200` and changes nothing, instead of
+running row by row for minutes. The message says when an open cursor, a live query, or another query
+holds the memory: close it, or retry once it ends. See
+[Memory](/docs/engine/memory).
+
+A body that runs for many rows at once keeps the rows its query returns in memory until it writes them.
+With a limit of 256 MiB (the default is 512 MiB) that is room for about 100 MiB of values. If a body copies very large
+values, change fewer rows per statement.
+
+Foreign-key actions on large writes work the same way: `CASCADE`, `SET NULL`, and `SET DEFAULT` change
+the child rows of many parents at once. For `SET DEFAULT`, and for `ON UPDATE` actions other than
+`CASCADE`, some schemas still take a millisecond or more per parent row: a table that references itself,
+two foreign keys that reach the same child table, or a default that is not a constant. So does a
+`MERGE` that deletes some parent rows and changes the key of others.
 
 ## Dropping a trigger
 

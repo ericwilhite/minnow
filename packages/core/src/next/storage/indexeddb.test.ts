@@ -5,6 +5,8 @@
  * browser-tests/next-storage.spec.ts.
  */
 import { describe, expect, it } from "vitest";
+import { createReach, IDB_WRITE_ORDER_REACH } from "../../testing/reach.js";
+import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { expectBytes } from "./space-test-support.js";
 import {
   OwnershipLostError,
@@ -16,6 +18,13 @@ import type { IdbDatabaseLike } from "./idb-like.js";
 import { EXPECTED_IDB_OUTCOMES, runIdbScenarios } from "./idb-scenarios.js";
 import { runStorageKit } from "./kit.js";
 import { IDB_BATCH_BYTES, createIndexedDbBackend } from "./indexeddb.js";
+import {
+  DURABLE_READER_VERSION,
+  DURABLE_WRITER_VERSION,
+  DurableFormatError,
+} from "../durable-format.js";
+import { xxHash32 } from "../hash/xxhash32.js";
+import { encodeOwnerIdentity } from "./owner-identity.js";
 import { SimDisk, SimLocks, SimulatedCrash } from "./sim-disk.js";
 import { simIndexedDb } from "./sim-idb.js";
 
@@ -98,7 +107,7 @@ describe("IndexedDB backend over the simulated IndexedDB", () => {
     expect(await session.dataLength()).toBe(4096);
   });
 
-  it("queues a transferred whole buffer as it is and copies everything else (p2e)", async () => {
+  it("queues a transferred whole buffer as it is and copies everything else", async () => {
     const backend = backendOver(new SimDisk());
     const session = await backend.open(await backend.acquire());
     expect(session.keepsWrites).toBe(true);
@@ -223,8 +232,7 @@ describe("simulated IndexedDB", () => {
   });
 });
 
-/** Each finding of review B1-p2c, kept as tests. */
-describe("review B1-p2c: IndexedDB epochs, fencing, batching and empty ranges", () => {
+describe("IndexedDB epochs, fencing, batching and empty ranges", () => {
   const setEpoch = (disk: SimDisk, value: unknown) =>
     simIndexedDb(disk).transaction(["meta"], "readwrite", "strict", (tx) => {
       tx.store("meta").put("epoch", value);
@@ -331,6 +339,108 @@ describe("review B1-p2c: IndexedDB epochs, fencing, batching and empty ranges", 
       await session.writeData(index << 20, bytes(1 << 20, index));
     expect(writes).toBeGreaterThanOrEqual(1); // the 4 MiB bound committed without a barrier
     expect(IDB_BATCH_BYTES).toBe(4 << 20);
+  });
+
+  it("6b: coalesces relaxed writes arriving across macrotasks while a transaction is in flight", async () => {
+    const inner = simIndexedDb(new SimDisk());
+    let dataWriteTxs = 0;
+    let releaseFirstTx!: () => void;
+    let firstTxEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      firstTxEntered = resolve;
+    });
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirstTx = resolve;
+    });
+    const backend = createIndexedDbBackend({
+      database: () => ({
+        transaction: async (stores, mode, durability, body) => {
+          if (mode === "readwrite" && stores.includes("data")) {
+            dataWriteTxs += 1;
+            if (dataWriteTxs === 1) {
+              firstTxEntered();
+              await firstGate;
+            }
+          }
+          await inner.transaction(stores, mode, durability, body);
+        },
+        close: () => undefined,
+      }),
+      name: "coalesce-in-flight",
+      locks: new SimLocks(),
+    });
+    const session = await backend.open(await backend.acquire());
+    // First relaxed write starts TX #1 on the next timer tick.
+    await session.writeData(0, bytes(4096, 1));
+    await firstEntered;
+    // While TX #1 is in flight, 8 more relaxed writes arrive across separate macrotask turns
+    // (including an overwrite of offset 0 to prove call order stays exact).
+    for (let i = 1; i <= 7; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      await session.writeData(i * 4096, bytes(4096, i + 1));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    await session.writeData(0, bytes(4096, 99));
+    // Release TX #1 and wait for the single coalesced drain (no barrier needed).
+    releaseFirstTx();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(dataWriteTxs).toBe(2);
+    const [all] = await session.readData([{ offset: 0, length: 8 * 4096 }]);
+    expectBytes(all?.subarray(0, 4096), bytes(4096, 99), "overwritten slot 0");
+    for (let i = 1; i <= 7; i++)
+      expectBytes(all?.subarray(i * 4096, (i + 1) * 4096), bytes(4096, i + 1), `slot ${String(i)}`);
+    await session.close();
+  });
+
+  // Law (contract.ts guarantee 2): a read returns the bytes last written, so writes that overlap
+  // apply in call order, in one batch as across batches.
+  const orderReach = createReach("overlapping queued writes", IDB_WRITE_ORDER_REACH);
+  it.each(seedsFor("next-idb-write-order", [0x6c01, 0x6c02, 0x6c03, 0x6c04]))(
+    "6c: overlapping writes apply in call order, whatever shares their batch (seed %i)",
+    async (seed) => {
+      orderReach.beginHistory();
+      const random = mulberry32(seed);
+      const session = await (async () => {
+        const backend = backendOver(new SimDisk());
+        return backend.open(await backend.acquire());
+      })();
+      const image = new Uint8Array(48 * 4096);
+      let fill = 0;
+      let stored = 0;
+      for (let batch = 0; batch < 8; batch++) {
+        // Half of the batches queue up behind the transaction of a write already issued.
+        const before = random() < 0.5 ? session.flushLog() : null;
+        if (before !== null) orderReach.reach("queued behind a running transaction");
+        const queued: Array<{ start: number; end: number }> = [];
+        for (let count = 3 + Math.floor(random() * 20); count > 0; count--) {
+          const start = Math.floor(random() * 40) * 4096;
+          const end = start + 1 + Math.floor(random() * 6 * 4096);
+          const data = new Uint8Array(end - start).fill(1 + (fill++ % 255));
+          for (const other of queued) {
+            if (start < other.start && end > other.start && end < other.end)
+              orderReach.reach("ends inside a write that starts later");
+            if (start > other.start && start < other.end)
+              orderReach.reach("starts inside a write that starts earlier");
+            if (start <= other.start && end >= other.end) orderReach.reach("covers a whole write");
+          }
+          queued.push({ start, end });
+          await session.writeData(start, data);
+          image.set(data, start);
+          stored = Math.max(stored, end);
+        }
+        await before;
+        await session.flushLog();
+        const length = await session.dataLength();
+        expect(length).toBe(stored);
+        const [all] = await session.readData([{ offset: 0, length }]);
+        expectBytes(all, image.subarray(0, length), `seed ${String(seed)}, batch ${String(batch)}`);
+        await session.audit?.();
+      }
+      await session.close();
+    },
+  );
+  it("6c: the histories reached every kind of overlap", () => {
+    orderReach.assertReached();
   });
 
   it("4: flushLog makes appends durable even when their batch already committed (the flush marker)", async () => {
@@ -479,6 +589,72 @@ describe("IndexedDB durability option", () => {
           durability: bad as never,
         }),
       ).toThrow(TypeError);
+    }
+  });
+});
+
+describe("IndexedDB format-version refusal precedence", () => {
+  it("throws DurableFormatError over corrupt root slots when the fence or log header is from a newer build", async () => {
+    for (const trigger of ["future-fence", "future-log-header"] as const) {
+      for (const inLock of [false, true]) {
+        const disk = new SimDisk();
+        const db = simIndexedDb(disk);
+        const locks = new SimLocks();
+        const setupBackend = createIndexedDbBackend({
+          database: () => db,
+          name: "db",
+          locks,
+        });
+        const lease = await setupBackend.acquire();
+        const session = await setupBackend.open(lease);
+        await session.publish(new Uint8Array([1, 2, 3]));
+        await session.close();
+        await lease.release();
+
+        const mutate = async () => {
+          await db.transaction(["roots", "meta"], "readwrite", "strict", (tx) => {
+            tx.store("roots").put("slot-0", new Uint8Array([0xde, 0xad, 0xbe, 0xef]).buffer);
+            tx.store("roots").put("slot-1", new Uint8Array([0xca, 0xfe, 0xba, 0xbe]).buffer);
+            if (trigger === "future-fence") {
+              tx.store("meta").put(
+                "epoch",
+                encodeOwnerIdentity({
+                  epoch: 9,
+                  generation: 9,
+                  reader: DURABLE_READER_VERSION + 1,
+                  writer: DURABLE_WRITER_VERSION + 1,
+                }).buffer,
+              );
+            } else {
+              const futureLog = new Uint8Array(64);
+              const view = new DataView(futureLog.buffer);
+              view.setUint32(0, 0x484c4e4d, true); // "MNLH"
+              view.setUint32(4, 2, true); // future log header version
+              view.setUint32(48, xxHash32(futureLog, 0, 0, 48), true);
+              tx.store("meta").put("header-0", futureLog.buffer);
+            }
+          });
+        };
+
+        if (!inLock) await mutate();
+        let ownerLocks = 0;
+        const backend = createIndexedDbBackend({
+          database: () => db,
+          name: "db",
+          locks: {
+            request: async (...args: Parameters<SimLocks["request"]>) => {
+              if (args[0].startsWith("minnow-owner:") && ownerLocks++ === 0 && inLock)
+                await mutate();
+              return locks.request(...args);
+            },
+          },
+        });
+
+        await expect(
+          backend.acquire({ timeoutMs: 200 }),
+          `${trigger}/${inLock ? "in-lock" : "pre-lock"}`,
+        ).rejects.toThrow(DurableFormatError);
+      }
     }
   });
 });

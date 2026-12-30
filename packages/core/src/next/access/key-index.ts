@@ -1,5 +1,5 @@
 /**
- * Reading the key index and secondary indexes (owner: write path + key index, track B3). The
+ * Reading the key index and secondary indexes. The
  * executor uses this for point reads (`keyLookup`), index nested-loop joins, index range scans
  * and ordered scans; the write path uses the same structure for constraint checks.
  *
@@ -11,7 +11,7 @@
  * - on disk: immutable sorted runs (format/manifest.ts `RunRef`), each with fences (every Nth key
  *   and its offset) and a partitioned Bloom filter. A run is visible to every view that pins its
  *   root, so run entries need no seq.
- * - **Levels (ruling on B3 increment 2a: tiering, not one run per level).** A flush adds a level-0
+ * - **Levels (tiered runs, not one run per level).** A flush adds a level-0
  *   run; a level holding 8 sorted runs is merged into one sorted run at the next level
  *   (write/merge.ts). With N entries and M entries per memtable flush there are
  *   L = 1 + ⌈log₈(N / M)⌉ levels, and each entry is written L times (2 at 1M keyed rows, 3 at 5M).
@@ -54,6 +54,7 @@
  * - Cancellation: calls are bounded (one batch, one block read per run); callers check their
  *   signal between calls. A cursor is abandoned with `close()`.
  */
+import { MinnowError } from "../../minnow-error.js";
 import type { Grant } from "../memory/governor.js";
 import { compareBytes } from "../vector/varlen.js";
 import type { KeyBatch } from "../keys/key-encoding.js";
@@ -81,6 +82,12 @@ export interface IndexReader {
    * key emits matches in increasing row-id/locator order; a partial composite key
    * may span keys. Key stays immutable through close. */
   planProbe?(key: Uint8Array): IndexRangePlan;
+  /**
+   * Publication-stable minimum bytes for a complete exact-key probe when every complete key on
+   * this index uses the lean point-probe path (cannot widen across flushes), or `null` when a
+   * full range-cursor minimum is needed.
+   */
+  pointProbeMinimumBytes?(): number | null;
   /** Plan without native allocations or admission; range bounds must remain immutable. */
   planRange?(range: KeyRange, direction: "asc" | "desc"): IndexRangePlan;
   /** Optional captured native input. Retains existing owner-charged index arrays,
@@ -102,7 +109,22 @@ export interface ResidentIndexRangePlan extends IndexRangePlan {
  */
 export interface IndexRangePlan {
   readonly minimumBytes: number;
-  open(options: { readonly budget: Grant; readonly signal: AbortSignal }): IndexCursor;
+  open(options: IndexRangeOpen): IndexCursor;
+}
+
+export interface IndexRangeOpen {
+  readonly budget: Grant;
+  readonly signal: AbortSignal;
+  readonly first?: FirstEntries;
+}
+
+/**
+ * The cursor of a range ends after its first `rows` entries, and those after them that equal the
+ * last one in the index's first `tied` columns (0: none).
+ */
+export interface FirstEntries {
+  readonly rows: number;
+  readonly tied: number;
 }
 
 /** Caller-owned probe output. Capacity is `min(probes.length, locators.length)`. */
@@ -222,7 +244,7 @@ export interface IndexEntry {
   readonly tombstone: boolean;
 }
 
-export class IndexCorruptionError extends Error {
+export class IndexCorruptionError extends MinnowError {
   readonly code = "MINNOW_INDEX_CORRUPT";
   constructor(message: string) {
     super(message);

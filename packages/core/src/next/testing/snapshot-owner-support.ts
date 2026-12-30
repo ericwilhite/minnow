@@ -7,10 +7,7 @@ import { createOpfsBackend } from "../storage/opfs.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { StoreQuotaError, type StorageBackend } from "../storage/contract.js";
-import { Governor } from "../memory/governor.js";
-import { openNativeOwnerEngine } from "../owner/native.js";
-import { createLowerer } from "../lower/create.js";
-import { OwnerServer } from "../owner/server.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import type { WritePathImpl } from "../write/engine.js";
 
@@ -87,30 +84,19 @@ export async function snapshotOwner(kind: SnapshotBackend, name: string) {
     },
   };
   const start = async () => {
-    const governor = new Governor(64 << 20),
-      lease = await backend.acquire();
-    const engine = await openNativeOwnerEngine({
-      backend,
-      lease,
-      governor,
-      planner: createLowerer(),
+    const owner = await openOwner({ backend, memoryLimitBytes: 64 << 20 });
+    const { governor, engine, server } = owner;
+    owner.onReopenDue(() => {
+      fatalEvents++;
     });
     activePath = () => (engine as unknown as { readonly writePath: WritePathImpl }).writePath;
-    const server = new OwnerServer(engine, {
-      ownerId: `${name}-${String(lease.epoch)}`,
-      epoch: lease.epoch,
-      build: "snapshot-api",
-      onFatal: () => {
-        fatalEvents++;
-      },
-    });
     const ports: MessagePort[] = [],
       clients: ProtocolClient[] = [];
     let stopped = false;
     const port = (loseDone = false) => {
       const pair = new MessageChannel();
       ports.push(pair.port1, pair.port2);
-      server.accept(
+      owner.accept(
         loseDone
           ? {
               get onmessage() {
@@ -148,14 +134,10 @@ export async function snapshotOwner(kind: SnapshotBackend, name: string) {
         if (stopped) return;
         stopped = true;
         for (const client of clients) client.close();
-        const draining = server.quiesce("closing");
         try {
-          await draining.drained;
-          draining.finish();
-          await engine.close();
+          await owner.close();
         } finally {
           for (const p of ports) p.close();
-          await lease.release();
         }
         expect(governor.usedBytes).toBe(0);
       },

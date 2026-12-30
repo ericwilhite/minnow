@@ -7,12 +7,14 @@
  * casts and `$1` parameter binding share one parsing contract and PostgreSQL SQLSTATEs.
  */
 import type { PhysicalType } from "../../types.js";
-import { applyDecimalTypmod, integerInput, numericInput } from "../../types.js";
+import { integerInput } from "../../types.js";
+import { applyDecimalTypmod, numericInput } from "../../numeric.js";
 import {
   DATE_MAX,
   DATE_MIN,
   DatetimeSyntaxError,
   MICROS_PER_DAY_BIG,
+  PG_EPOCH_UNIX_DAYS,
   TIMESTAMP_END,
   TIMESTAMP_MIN,
   TIMESTAMP_NEG_INFINITY,
@@ -34,6 +36,7 @@ import type {
 } from "../../vector/vector.js";
 import { NumericInputError, NumericRangeError, floatParameter } from "../parameters.js";
 import { DatetimeOverflowError, ExecutionError, NumericOutOfRangeError } from "../errors.js";
+import { PlainNumber, TENS } from "./plain-number.js";
 import { readText } from "./text.js";
 import {
   countIn,
@@ -66,7 +69,7 @@ function outOfRange(text: string): never {
 const BOOL_TRUE = new Set("t tr tru true y ye yes on 1".split(" "));
 const BOOL_FALSE = new Set("f fa fal fals false n no of off 0".split(" "));
 
-export function parseBoolText(text: string): number {
+function parseBoolText(text: string): number {
   const w = text.trim().toLowerCase();
   if (BOOL_TRUE.has(w)) return 1;
   if (BOOL_FALSE.has(w)) return 0;
@@ -194,8 +197,6 @@ function parseFlexibleDatePrefix(source: string): {
   return null;
 }
 
-const PG_EPOCH_UNIX_DAYS = 10_957;
-
 function checkedDateDays(
   rawYear: number,
   month: number,
@@ -221,7 +222,7 @@ function checkedDateDays(
   return days;
 }
 
-export function parseDateText(text: string): number {
+function parseDateText(text: string): number {
   const trimmed = text.trim();
   if (/^epoch$/iu.test(trimmed)) return -PG_EPOCH_UNIX_DAYS;
   try {
@@ -254,7 +255,7 @@ export function parseDateText(text: string): number {
         const hour = tsMatch[4] === undefined ? 0 : Number(tsMatch[4]);
         const minute = tsMatch[5] === undefined ? 0 : Number(tsMatch[5]);
         const second = tsMatch[6] === undefined ? 0 : Number(tsMatch[6]);
-        if (hour > 24 || minute > 59 || second > 59 || (hour === 24 && (minute > 0 || second > 0)))
+        if (hour > 24 || minute > 59 || second > 60 || (hour === 24 && (minute > 0 || second > 0)))
           outOfRange(text);
         return checkedDateDays(
           Number(tsMatch[1]),
@@ -270,6 +271,7 @@ export function parseDateText(text: string): number {
   }
 }
 
+/** (A 60th second is the first of the next minute, as in PostgreSQL.) */
 export function parseTimeText(text: string): bigint {
   const source = text.trim();
   const m = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(AM|PM))?$/iu.exec(source);
@@ -286,7 +288,7 @@ export function parseTimeText(text: string): bigint {
     hours = meridiem === "PM" ? (hours % 12) + 12 : hours % 12;
   }
   if (hours === 24 && minutes === 0 && seconds === 0 && frac === 0) return MICROS_PER_DAY_BIG;
-  if (hours > 23 || minutes > 59 || seconds > 59)
+  if (hours > 23 || minutes > 59 || seconds > 60)
     throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
   const total = BigInt(hours * 3600 + minutes * 60 + seconds) * 1_000_000n + BigInt(frac);
   if (total > MICROS_PER_DAY_BIG)
@@ -294,7 +296,7 @@ export function parseTimeText(text: string): bigint {
   return total;
 }
 
-export function parseTimestampText(text: string, zoned: boolean): bigint {
+function parseTimestampText(text: string, zoned: boolean): bigint {
   const typeName = zoned ? "timestamp with time zone" : "timestamp";
   const source = text.trim();
   if (/^\+?infinity$/iu.test(source)) return TIMESTAMP_POS_INFINITY;
@@ -368,7 +370,7 @@ export function parseTimestampText(text: string, zoned: boolean): bigint {
       day < 1 ||
       hour > 24 ||
       minute > 59 ||
-      second > 59 ||
+      second > 60 ||
       (hour === 24 && (minute > 0 || second > 0 || /[1-9]/.test(fracRaw)))
     )
       throw new DatetimeOverflowError(`date/time field value out of range: "${text}"`);
@@ -407,7 +409,7 @@ export function parseTimestampText(text: string, zoned: boolean): bigint {
   return micros;
 }
 
-export function parseIntervalText(text: string): {
+function parseIntervalText(text: string): {
   readonly months: number;
   readonly days: number;
   readonly micros: bigint;
@@ -451,6 +453,7 @@ class TextInputCast implements Compiled {
   readonly #decWide: bigint[] | null = null;
   readonly #decSpecials: Uint8Array | null = null;
   readonly #decLimit: bigint | null = null;
+  readonly #plain = new PlainNumber();
   #decWideDirty = false;
   #null: Vector | null = null;
 
@@ -537,6 +540,21 @@ class TextInputCast implements Compiled {
     const outValidity = value.form === "constant" ? null : value.validity;
     const type = this.type;
 
+    const { data } = flatOf(value);
+    if (data.layout !== "varlen") throw new TypeError("Expected TEXT to cast");
+    const plain = this.#plain;
+    /** Whether the row's value is number text `plain` reads. */
+    const isPlain = (i: number): boolean => {
+      const slot = slotIndex(value, i);
+      return plain.read(data.bytes, data.offsets[slot] ?? 0, data.offsets[slot + 1] ?? 0);
+    };
+    /** Fills `wide` from `safe` for the rows before `k`: a batch keeps both once one is wide. */
+    const widen = (safe: Float64Array, wide: bigint[] | BigInt64Array, k: number): void => {
+      while (--k >= 0) {
+        const i = active[k] ?? 0;
+        wide[i] = BigInt(safe[i] ?? 0);
+      }
+    };
     const forValid = (fn: (i: number, text: string) => void): void => {
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;
@@ -555,13 +573,26 @@ class TextInputCast implements Compiled {
       case "int32": {
         const out = (this.#out.data as { values: Int32Array }).values;
         const name = type.bits === 16 ? "smallint" : "integer";
-        forValid((i, text) => {
+        const limit = 2 ** (type.bits - 1);
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          if (!isValidSlot(value, i)) continue;
+          if (
+            isPlain(i) &&
+            plain.scale === 0 &&
+            plain.coefficient >= -limit &&
+            plain.coefficient < limit
+          ) {
+            out[i] = plain.coefficient;
+            continue;
+          }
+          const text = readText(value, i);
           const parsed = integerInput(text, type.bits);
           if (parsed === "22P02") syntaxError(name, text, "22P02");
           if (parsed === "22003")
             throw new NumericOutOfRangeError(`value "${text}" is out of range for type ${name}`);
           out[i] = Number(parsed);
-        });
+        }
         break;
       }
       case "int64": {
@@ -572,30 +603,67 @@ class TextInputCast implements Compiled {
         ).values;
         const wide = ((wideVec.data as { values: Int64Values }).values as { values: BigInt64Array })
           .values;
-        forValid((i, text) => {
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          if (!isValidSlot(value, i)) continue;
+          if (isPlain(i) && plain.scale === 0) {
+            safe[i] = plain.coefficient;
+            if (result === wideVec) wide[i] = BigInt(plain.coefficient);
+            continue;
+          }
+          const text = readText(value, i);
           const parsed = integerInput(text, 64);
           if (parsed === "22P02") syntaxError("bigint", text, "22P02");
           if (parsed === "22003")
             throw new NumericOutOfRangeError(`value "${text}" is out of range for type bigint`);
-          wide[i] = parsed;
           if (parsed >= -SAFE_BIG && parsed <= SAFE_BIG) safe[i] = Number(parsed);
-          else result = wideVec;
-        });
+          else if (result !== wideVec) {
+            widen(safe, wide, k);
+            result = wideVec;
+          }
+          if (result === wideVec) wide[i] = parsed;
+        }
         break;
       }
       case "float32":
       case "float64": {
         const out = (this.#out.data as { values: Float32Array | Float64Array }).values;
-        forValid((i, text) => {
+        // Two exact doubles divide to RN_64(c / 10^s) (exact for float64, since |c| < 10^15 < 2^53
+        // and 10^s <= 10^14 < 2^53). For float32 (REAL), storing into Float32Array then rounds
+        // once more to RN_32; for any PlainNumber with scale s <= 12 this equals strtof (no double
+        // rounding):
+        //   1. Nonzero x = |c| / 10^s lies in [10^-12, 10^15), strictly inside normal binary32
+        //      range [2^-126, (2 - 2^-23)*2^127], so it never overflows or underflows; c = 0 gives
+        //      +0 (PlainNumber rejects -0), and IEEE round-to-nearest-even is sign-symmetric.
+        //   2. Double rounding occurs only if x != M yet RN_64(x) = M for some binary32 midpoint
+        //      M = (2m + 1) * 2^(e - 24) in (2^e, 2^(e + 1)) (2^23 <= m < 2^24), which requires
+        //      |x - M| <= 0.5 * ulp_64(M) = 2^(e - 53) (and x > 2^e, since M - 2^e >= 2^(e - 24)).
+        //      (If x = M, M has 25 significand bits <= 53, so RN_64(x) = M = x and RN_32 matches.)
+        //   3. If e + s >= 24: 10^s * (x - M) = c - (2m + 1) * 5^s * 2^(e + s - 24) is a nonzero
+        //      integer, so |x - M| >= 10^-s > (c / 2^53) * 10^-s = x * 2^-53 > 2^(e - 53).
+        //   4. If e + s < 24: with p = 24 - e - s >= 1, 5^s * 2^(24 - e) * (x - M) =
+        //      c * 2^p - (2m + 1) * 5^s is a nonzero integer, so |x - M| >= 5^-s * 2^(e - 24).
+        //      For s <= 12, 5^s <= 5^12 = 244,140,625 < 536,870,912 = 2^29, so
+        //      |x - M| > 2^-29 * 2^(e - 24) = 2^(e - 53).
+        // Thus RN_64(x) never hits a midpoint M != x for s <= 12, so RN_32(RN_64(x)) = RN_32(x).
+        // At s = 14 double rounding occurs (e.g. 1.00004643201828, 1.00001460313797).
+        const maxScale = type.kind === "float32" ? 12 : 15;
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          if (!isValidSlot(value, i)) continue;
+          if (isPlain(i) && plain.scale <= maxScale) {
+            out[i] = plain.coefficient / (TENS[plain.scale] ?? 1);
+            continue;
+          }
           try {
-            out[i] = floatParameter(type, text);
+            out[i] = floatParameter(type, readText(value, i));
           } catch (error) {
             if (error instanceof NumericInputError)
               throw new ExecutionError(error.message, "MINNOW_INVALID_TEXT", "22P02");
             if (error instanceof NumericRangeError) throw new NumericOutOfRangeError(error.message);
             throw error;
           }
-        });
+        }
         break;
       }
       case "decimal": {
@@ -615,6 +683,21 @@ class TextInputCast implements Compiled {
           const i = active[k] ?? 0;
           specials[i] = 0;
           if (!isValidSlot(value, i)) continue;
+          if (isPlain(i)) {
+            // Digits the type's own scale and precision take without rounding or a wide product.
+            const target = type.scale ?? plain.scale;
+            const power = TENS[target - plain.scale];
+            const coefficient = power === undefined ? NaN : plain.coefficient * power;
+            if (
+              Math.abs(coefficient) <= MAX_SAFE &&
+              (type.precision === null || Math.abs(coefficient) < 10 ** type.precision)
+            ) {
+              scales[i] = target;
+              safe[i] = coefficient;
+              if (anyWide) wide[i] = BigInt(coefficient);
+              continue;
+            }
+          }
           const text = readText(value, i);
           const parsed = numericInput(text);
           if (parsed === "22P02") syntaxError("numeric", text, "22P02");
@@ -628,7 +711,7 @@ class TextInputCast implements Compiled {
             anySpecial = true;
             scales[i] = 0;
             safe[i] = 0;
-            wide[i] = 0n;
+            if (anyWide) wide[i] = 0n;
             continue;
           }
           let coeff = parsed.coefficient;
@@ -640,12 +723,13 @@ class TextInputCast implements Compiled {
             scale = type.scale === null ? scale : Math.max(0, type.scale);
           }
           scales[i] = scale;
-          wide[i] = coeff;
           if (coeff >= -SAFE_BIG && coeff <= SAFE_BIG) safe[i] = Number(coeff);
-          else {
+          else if (!anyWide) {
+            widen(safe, wide, k);
             anyWide = true;
             this.#decWideDirty = true;
           }
+          if (anyWide) wide[i] = coeff;
         }
         const uniform = type.scale === null ? null : Math.max(0, type.scale);
         return {

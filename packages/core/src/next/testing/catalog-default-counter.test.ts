@@ -1,9 +1,7 @@
-/** Adopting/removing an owned counter clears ordinary-default source metadata. */
+/** Adopting/removing an owned counter clears ordinary-default source metadata (engine/schema.ts). */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { column, schema, table } from "../../engine/schema.js";
-import { MinnowDatabase } from "../../engine/database.js";
-import { MemoryBlockStore } from "../../storage/index.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_DEFAULT_COUNTER_REACH, createReach } from "../../testing/reach.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
@@ -19,23 +17,29 @@ for (const seed of seedsFor("next-catalog-default-counter", [0xb7f0, 0xb7f1]))
         fc.integer({ min: 1, max: 50 }),
         async (floating, expression, n) => {
           reach.beginHistory();
-          const core = await new StorageCore().open(),
-            old = new MinnowDatabase(new MemoryBlockStore());
+          const core = await new StorageCore().open();
           const base = () => (floating ? column.number().unique() : column.integer().unique());
           const initial = schema([
             table("counter", { id: expression ? base().defaultSql(String(n)) : base().default(n) }),
           ]);
           const automatic = schema([table("counter", { id: base().autoIncrement() })]);
           const plain = schema([table("counter", { id: base() })]);
+          const expectedInitialDefault = expression
+            ? { kind: "expression" as const, sql: String(n) }
+            : { kind: "literal" as const, value: n };
           const migrate = (def: Parameters<typeof migrateCatalog>[3]) =>
             migrateCatalog(core.harness.path, core.lowerer, core.harness.governor, def);
           try {
-            for (const def of [initial, automatic, plain, initial]) {
-              await old.migrate(def);
+            for (const [def, expectedDefault] of [
+              [initial, expectedInitialDefault],
+              [automatic, { kind: "autoincrement" as const }],
+              [plain, undefined],
+              [initial, expectedInitialDefault],
+            ] as const) {
               await migrate(def);
               expect(
                 inspectCatalog(core.harness.path.catalog).tables[0]?.columns[0]?.defaultValue,
-              ).toEqual((await old.introspect()).tables[0]?.columns[0]?.defaultValue);
+              ).toEqual(expectedDefault);
               if (def === automatic) {
                 expect(
                   core.harness.path.catalog.tables[0]?.columns[0]?.defaultSource,
@@ -56,7 +60,6 @@ for (const seed of seedsFor("next-catalog-default-counter", [0xb7f0, 0xb7f1]))
             reach.reach("reopen idempotent");
           } finally {
             await core.close();
-            await old.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
           reach.reach("zero resources");

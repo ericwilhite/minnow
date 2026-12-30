@@ -1,5 +1,10 @@
 /** Version-2 native FTS logical rendering; never tokenize encoded vector bytes or dictionary codes. */
-import { MAX_INDEXED_STRING_CHARACTERS, renderDocumentValue } from "../full-text.js";
+import {
+  FtsValueTooLargeError,
+  MAX_INDEXED_STRING_CHARACTERS,
+  renderDocumentValue,
+} from "../full-text.js";
+export { FtsValueTooLargeError };
 import { formatDate, formatTimestamp, unixMillisFromTimestamp } from "../temporal.js";
 import type { PhysicalType } from "../types.js";
 import { formatSqlTime as ftsTimeText } from "../temporal-text.js";
@@ -52,7 +57,7 @@ function decimalText(coefficient: bigint, scale: number): string {
 /** FTS owns this bounded scratch already; casts use the same renderer with a
  * real row workspace. The document cap belongs here, never inside array_out. */
 function arrayText(bytes: Uint8Array, element: PhysicalType): string {
-  const limit = () => new RangeError("Full-text values cannot exceed 16384 characters");
+  const limit = () => new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
   class DocumentOutput extends JsonOutput {
     override put(byte: number): void {
       if (this.position >= 4 * MAX_INDEXED_STRING_CHARACTERS) throw limit();
@@ -115,8 +120,8 @@ export function ftsValue(vector: Vector, row: number): string | undefined {
       const value = int64At(data.values, slot);
       if (vector.type.kind === "timestamp") {
         const date = new Date(unixMillisFromTimestamp(value));
-        // Common 0.x Date values keep the exact intrinsic ISO spelling. Native-only
-        // sub-ms / extended-range / infinite values retain the full native ISO value.
+        // A whole millisecond within Date's range has Date's ISO spelling; a finer, wider or
+        // infinite value has the engine's own.
         return value % 1000n === 0n && Number.isFinite(date.getTime())
           ? renderDocumentValue(date)
           : formatTimestamp(value, vector.type.zoned);
@@ -138,13 +143,12 @@ export function ftsValue(vector: Vector, row: number): string | undefined {
       if (vector.type.kind === "bytes") {
         const start = data.offsets[slot] ?? 0,
           end = data.offsets[slot + 1] ?? 0;
-        if (end - start > 8191)
-          throw new RangeError("Full-text values cannot exceed 16384 characters");
+        if (end - start > 8191) throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
         return hexText(data.bytes.subarray(start, end));
       }
       const bytes = (data.offsets[slot + 1] ?? 0) - (data.offsets[slot] ?? 0);
       if (bytes > 4 * MAX_INDEXED_STRING_CHARACTERS)
-        throw new RangeError("Full-text values cannot exceed 16384 characters");
+        throw new FtsValueTooLargeError(MAX_INDEXED_STRING_CHARACTERS);
       return decodeUtf8(data, slot);
     }
     case "interval":

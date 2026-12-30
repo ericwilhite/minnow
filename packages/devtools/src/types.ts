@@ -178,14 +178,3 @@ export interface SnapshotLoadProgress {
   readonly writtenBytes: number;
   readonly totalBytes: number;
 }
-
-export interface LegacySnapshotSummary {
-  readonly formatVersion?: number;
-  readonly version: number;
-  readonly createdAt: string;
-  readonly tableCount: number;
-  readonly rowCount?: number;
-  readonly blockCount: number;
-  readonly byteLength: number;
-  readonly payloadBytes?: number;
-}

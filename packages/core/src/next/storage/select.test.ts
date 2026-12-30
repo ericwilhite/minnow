@@ -1,6 +1,5 @@
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
-import { encodeSegment } from "../../storage/opfs/files.js";
 import { encodeStoreName } from "../store-name.js";
 import {
   LegacyDataError,
@@ -8,12 +7,14 @@ import {
   chooseBackend,
   decodeLegacySegment,
   deleteDatabase,
-  deleteLegacyDatabase,
   encodeLegacySegment,
   listDatabases,
   type StoragePlatform,
 } from "./select.js";
+import { deleteLegacyDatabase } from "./legacy-delete.js";
 import { SimLocks } from "./sim-disk.js";
+import { StoreCorruptionError } from "./contract.js";
+import { IDB_STORES } from "./idb-like.js";
 
 (globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
@@ -29,7 +30,7 @@ interface FakeDirectory {
   getFileHandle(
     name: string,
     options?: { create?: boolean },
-  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<{ size: number }> }>;
+  ): Promise<{ createSyncAccessHandle(): Promise<object>; getFile(): Promise<Blob> }>;
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries(): AsyncIterableIterator<[string, { readonly kind: "directory" | "file" }]>;
   keys(): AsyncIterableIterator<string>;
@@ -59,7 +60,7 @@ function directory(): FakeDirectory {
       }
       return {
         createSyncAccessHandle: async () => ({}),
-        getFile: async () => ({ size: fileSizes.get(name) ?? 0 }),
+        getFile: async () => new Blob([new Uint8Array(fileSizes.get(name) ?? 0)]),
       };
     },
     removeEntry: async (name) => {
@@ -80,6 +81,15 @@ function directory(): FakeDirectory {
   };
 }
 
+/** The request that counts the roots of a database that has one. */
+function oneRoot(): object {
+  const request = { result: 1, onsuccess: () => undefined };
+  queueMicrotask(() => {
+    request.onsuccess();
+  });
+  return request;
+}
+
 /** An IDBFactory whose `open` fires upgradeneeded for a missing database and honours its abort. */
 function factory(databases: Map<string, string[]>): IDBFactory {
   return {
@@ -88,7 +98,11 @@ function factory(databases: Map<string, string[]>): IDBFactory {
       queueMicrotask(() => {
         const stores = databases.get(name);
         if (stores !== undefined) {
-          request.result = { objectStoreNames: stores, close: () => undefined };
+          request.result = {
+            objectStoreNames: stores,
+            close: () => undefined,
+            transaction: () => ({ objectStore: () => ({ count: () => oneRoot() }) }),
+          };
           (request.onsuccess as () => void)();
           return;
         }
@@ -156,7 +170,7 @@ describe("backend choice", () => {
     expect(noSyncHandles).toMatchObject({ kind: "indexeddb", opfsRefused: "unsupported" });
   });
 
-  it("propagates quota and unexpected OPFS errors instead of opening an empty store (finding 2)", async () => {
+  it("propagates quota and unexpected OPFS errors instead of opening an empty store", async () => {
     for (const failure of ["QuotaExceededError", "InvalidStateError", "TypeError"])
       await expect(
         chooseBackend(
@@ -177,17 +191,18 @@ describe("backend choice", () => {
     );
   });
 
-  it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything (finding 3)", async () => {
+  it("refuses the pre-reset engine's data, in OPFS or IndexedDB, before creating anything", async () => {
     const name = "orders é/1";
+    const encodedLegacyName = "orders%20%C3%A9%2F1";
     const root = directory();
     await (
       await root.getDirectoryHandle("minnowdb", { create: true })
-    ).getDirectoryHandle(encodeSegment(name), { create: true });
+    ).getDirectoryHandle(encodedLegacyName, { create: true });
     const opfs = chooseBackend(name, withOpfs(root), new SimLocks());
     await expect(opfs).rejects.toThrow(LegacyDataError);
     await expect(opfs).rejects.toMatchObject({
       store: "opfs",
-      location: `minnowdb/${encodeSegment(name)}`,
+      location: `minnowdb/${encodedLegacyName}`,
     });
     expect([...root.children.keys()]).toEqual(["minnowdb"]);
 
@@ -199,14 +214,14 @@ describe("backend choice", () => {
       location: name,
     });
     expect([...databases.keys()]).toEqual([name]);
-    // An unrelated database of the same name is not the old engine's.
+    // An unrelated database of the same name is not a Minnow 0.x store.
     const unrelated = new Map([[name, ["notes"]]]);
     expect((await chooseBackend(name, withOpfs(directory(), unrelated), new SimLocks())).kind).toBe(
       "opfs",
     );
   });
 
-  it("never opens OPFS over this database's IndexedDB store (finding 2)", async () => {
+  it("never opens OPFS over this database's IndexedDB store", async () => {
     const databases = new Map([["minnow-core:db", ["meta", "roots", "data", "log", "spill"]]]);
     await expect(
       chooseBackend("db", withOpfs(directory(), databases), new SimLocks()),
@@ -384,7 +399,7 @@ describe("backend choice", () => {
       chooseBackend("db", { indexedDB: transientUnknownIdb }, new SimLocks()),
     ).rejects.toThrow("UnknownError");
 
-    // Conflict probe failure (after legacy probe succeeded) MUST also reject rather than assuming absent.
+    // A failure of the second probe (after the first succeeded) MUST also reject rather than assuming absent.
     let openCalls = 0;
     const flakyConflictIdb = {
       open() {
@@ -427,6 +442,15 @@ describe("backend choice", () => {
 
   it("deleteDatabase propagates failures from factory.deleteDatabase instead of silently succeeding", async () => {
     const failingDeleteIdb = {
+      // The deletion first inspects the layout (read-only): this one is a 1.0 database.
+      open() {
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.result = { objectStoreNames: [...IDB_STORES], close: () => undefined };
+          (req.onsuccess as () => void)();
+        });
+        return req;
+      },
       deleteDatabase() {
         const req: Record<string, unknown> = {};
         queueMicrotask(() => {
@@ -442,9 +466,24 @@ describe("backend choice", () => {
     );
   });
 
-  it("encodes legacy names exactly as the pre-reset engine did", () => {
-    for (const name of ["db", ".hidden", "a.b", "spaces and/slashes", "é", "日本", "x%y", "-_."])
-      expect(encodeLegacySegment(name), name).toBe(encodeSegment(name));
+  it("encodes legacy names using the frozen 0.x OPFS path encoding", () => {
+    // Frozen 0.x OPFS path encoding vectors: `[A-Za-z0-9_-]` and non-leading `.` pass through,
+    // empty string encodes as `%`, everything else as uppercase UTF-8 `%XX`.
+    const vectors: ReadonlyArray<readonly [string, string]> = [
+      ["", "%"],
+      ["db", "db"],
+      [".hidden", "%2Ehidden"],
+      ["a.b", "a.b"],
+      ["orders é/1", "orders%20%C3%A9%2F1"],
+      ["spaces and/slashes", "spaces%20and%2Fslashes"],
+      ["é", "%C3%A9"],
+      ["日本", "%E6%97%A5%E6%9C%AC"],
+      ["x%y", "x%25y"],
+      ["-_.", "-_."],
+    ];
+    for (const [name, expected] of vectors) {
+      expect(encodeLegacySegment(name), name).toBe(expected);
+    }
   });
 
   it("is memory only where neither exists (Safari Lockdown Mode)", async () => {
@@ -520,6 +559,71 @@ describe("backend choice", () => {
   });
 });
 
+describe("a transient OPFS UnknownError never hides a database", () => {
+  /** A platform whose `getDirectory` fails with `failures` in turn, then answers `root`. */
+  const flaky = (
+    root: FakeDirectory,
+    failures: string[],
+    databases = new Map<string, string[]>(),
+  ) => {
+    const calls = { count: 0 };
+    const platform: StoragePlatform = {
+      navigator: {
+        storage: {
+          getDirectory: () => {
+            const failure = failures[calls.count++];
+            return failure === undefined ? Promise.resolve(root) : Promise.reject(named(failure));
+          },
+        },
+      },
+      FileSystemFileHandle: SyncCapableHandle,
+      indexedDB: factory(databases),
+    };
+    return { platform, calls, databases };
+  };
+
+  it("retries getDirectory and opens the existing OPFS store, creating no IndexedDB store", async () => {
+    const root = directory();
+    const store = await (
+      await root.getDirectoryHandle("minnow-core", { create: true })
+    ).getDirectoryHandle(encodeStoreName("app"), { create: true });
+    store.files.add("log");
+    store.fileSizes.set("log", 4096);
+    const { platform, calls, databases } = flaky(root, ["UnknownError", "UnknownError"]);
+    const chosen = await chooseBackend("app", platform, new SimLocks());
+    expect(chosen).toMatchObject({ kind: "opfs", opfsRefused: null });
+    expect(calls.count).toBe(3);
+    expect([...databases.keys()]).toEqual([]);
+    // The next open, with OPFS answering at once, is not a StoreConflictError.
+    expect((await chooseBackend("app", withOpfs(root, databases), new SimLocks())).kind).toBe(
+      "opfs",
+    );
+  });
+
+  it("takes only a persistent UnknownError as the private mode's refusal, and retries no other", async () => {
+    const persistent = flaky(directory(), Array<string>(10).fill("UnknownError"));
+    expect(await chooseBackend("db", persistent.platform, new SimLocks())).toMatchObject({
+      kind: "indexeddb",
+      opfsRefused: "UnknownError",
+    });
+    expect(persistent.calls.count).toBe(4);
+    for (const refusal of ["SecurityError", "NotSupportedError"]) {
+      const once = flaky(directory(), [refusal, refusal]);
+      expect((await chooseBackend("db", once.platform, new SimLocks())).opfsRefused).toBe(refusal);
+      expect(once.calls.count, refusal).toBe(1);
+    }
+  });
+
+  it("deleteDatabase removes the OPFS store through a transient UnknownError", async () => {
+    const root = directory();
+    const namespace = await root.getDirectoryHandle("minnow-core", { create: true });
+    await namespace.getDirectoryHandle(encodeStoreName("orders"), { create: true });
+    const { platform } = flaky(root, ["UnknownError"]);
+    await deleteDatabase("orders", platform);
+    expect(namespace.children.has(encodeStoreName("orders"))).toBe(false);
+  });
+});
+
 async function createFakeIdb(
   idbFactory: IDBFactory,
   name: string,
@@ -561,8 +665,13 @@ describe("listDatabases and deleteLegacyDatabase", () => {
     await legacyNs.getDirectoryHandle(encodeLegacySegment("old-both"), { create: true });
 
     const idb = new IDBFactory();
-    await createFakeIdb(idb, "minnow-core:alpha", ["meta", "roots", "data", "log", "spill"]);
-    await createFakeIdb(idb, "minnow-core:beta", ["meta", "roots", "data", "log", "spill"]);
+    await createFakeIdb(idb, "minnow-core:alpha", IDB_STORES);
+    await createFakeIdb(idb, "minnow-core:beta", IDB_STORES);
+    // The prefix does not prove 1.0 ownership: a partial or foreign layout is not listed, and
+    // a 0.x layout under a `minnow-core:` name is a 0.x database with that full name.
+    await createFakeIdb(idb, "minnow-core:partial", ["meta", "roots", "data", "log", "spill"]);
+    await createFakeIdb(idb, "minnow-core:foreign", ["items"]);
+    await createFakeIdb(idb, "minnow-core:orders", ["catalog", "manifests", "blocks"]);
     await createFakeIdb(idb, "old-both", ["catalog", "manifests", "blocks"]);
     await createFakeIdb(idb, "old-idb-only", ["catalog", "manifests", "blocks", "segments"]);
     // Foreign application IndexedDB stores MUST NEVER appear.
@@ -580,6 +689,7 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       { name: "alpha", backends: { opfs: true, indexeddb: true }, legacy: false },
       { name: "alpha", backends: { opfs: true, indexeddb: false }, legacy: true },
       { name: "beta", backends: { opfs: false, indexeddb: true }, legacy: false },
+      { name: "minnow-core:orders", backends: { opfs: false, indexeddb: true }, legacy: true },
       { name: "old-both", backends: { opfs: true, indexeddb: true }, legacy: true },
       { name: "old-idb-only", backends: { opfs: false, indexeddb: true }, legacy: true },
       { name: "orders é/1", backends: { opfs: true, indexeddb: false }, legacy: false },
@@ -645,7 +755,7 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       "minnow-core:app",
     ]);
 
-    // Validates legacy name length/well-formedness, blockedTimeoutMs, and AbortSignal.
+    // Validates legacy name length/well-formedness, inUseTimeoutMs, and AbortSignal.
     // Legacy 0.x allowed empty segment "%" and names up to 256 characters (longer than 1.0's 80-byte limit).
     const longLegacyName = "é".repeat(50); // 100 UTF-8 bytes (> 80-byte 1.0 cap), 50 chars (<= 256 0.x cap)
     await legacyNs.getDirectoryHandle(encodeLegacySegment(""), { create: true });
@@ -657,7 +767,7 @@ describe("listDatabases and deleteLegacyDatabase", () => {
 
     await expect(deleteLegacyDatabase("a".repeat(257), platform)).rejects.toThrow(RangeError);
     await expect(deleteLegacyDatabase("\uD800", platform)).rejects.toThrow(TypeError);
-    await expect(deleteLegacyDatabase("app", platform, { blockedTimeoutMs: -1 })).rejects.toThrow(
+    await expect(deleteLegacyDatabase("app", platform, { inUseTimeoutMs: -1 })).rejects.toThrow(
       RangeError,
     );
     const aborted = new AbortController();
@@ -668,31 +778,45 @@ describe("listDatabases and deleteLegacyDatabase", () => {
     expect(legacyNs.children.has(encodeLegacySegment("keep-old"))).toBe(true);
   });
 
-  it("deleteLegacyDatabase honors blockedTimeoutMs when bare legacy IDB delete is blocked", async () => {
-    const blockedFactory = {
-      open() {
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          req.result = {
-            objectStoreNames: ["catalog", "manifests", "blocks"],
-            close: () => undefined,
-          };
-          (req.onsuccess as () => void)();
-        });
-        return req;
-      },
-      deleteDatabase() {
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          (req.onblocked as () => void)();
-        });
-        return req;
-      },
-    } as unknown as IDBFactory;
-
-    await expect(
-      deleteLegacyDatabase("stuck-old", { indexedDB: blockedFactory }, { blockedTimeoutMs: 15 }),
-    ).rejects.toThrow(/blocked/u);
+  it("deleteDatabase refuses a minnow-core:<name> IndexedDB database that is not 1.0 before removing the OPFS store", async () => {
+    for (const [layout, stores, refusal] of [
+      ["0.x", ["catalog", "manifests", "blocks"], LegacyDataError],
+      ["foreign", ["notes"], StoreCorruptionError],
+    ] as const) {
+      const root = directory();
+      const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+      const store = await nativeNs.getDirectoryHandle(encodeStoreName("orders"), {
+        create: true,
+      });
+      for (const file of ["log", "data", "root-0", "root-1", "epoch"])
+        await store.getFileHandle(file, { create: true });
+      const idb = new IDBFactory();
+      await createFakeIdb(idb, "minnow-core:orders", [...stores]);
+      const platform: StoragePlatform = {
+        navigator: { storage: { getDirectory: async () => root } },
+        indexedDB: idb,
+      };
+      await expect(deleteDatabase("orders", platform), layout).rejects.toBeInstanceOf(refusal);
+      // Nothing was removed from either backend.
+      expect(nativeNs.children.get(encodeStoreName("orders")), layout).toBe(store);
+      expect([...store.files].sort(), layout).toEqual(["data", "epoch", "log", "root-0", "root-1"]);
+      expect(
+        (await idb.databases()).map((entry) => entry.name),
+        layout,
+      ).toEqual(["minnow-core:orders"]);
+    }
+    // A 1.0 layout on both is deleted from both.
+    const root = directory();
+    const nativeNs = await root.getDirectoryHandle("minnow-core", { create: true });
+    await nativeNs.getDirectoryHandle(encodeStoreName("orders"), { create: true });
+    const idb = new IDBFactory();
+    await createFakeIdb(idb, "minnow-core:orders", [...IDB_STORES]);
+    await deleteDatabase("orders", {
+      navigator: { storage: { getDirectory: async () => root } },
+      indexedDB: idb,
+    });
+    expect(nativeNs.children.has(encodeStoreName("orders"))).toBe(false);
+    expect(await idb.databases()).toEqual([]);
   });
 
   it("listDatabases skips stalled foreign IDB probes and invalid minnow-core: names", async () => {
@@ -714,7 +838,9 @@ describe("listDatabases and deleteLegacyDatabase", () => {
         }
         queueMicrotask(() => {
           req.result = {
-            objectStoreNames: ["catalog", "manifests", "blocks"],
+            objectStoreNames: name.startsWith("minnow-core:")
+              ? [...IDB_STORES]
+              : ["catalog", "manifests", "blocks"],
             close: () => undefined,
           };
           (req.onsuccess as () => void)();
@@ -728,39 +854,6 @@ describe("listDatabases and deleteLegacyDatabase", () => {
       { name: "legacy-ok", backends: { opfs: false, indexeddb: true }, legacy: true },
       { name: "valid-10", backends: { opfs: false, indexeddb: true }, legacy: false },
     ]);
-  });
-
-  it("deleteLegacyDatabase with small blockedTimeoutMs still deletes an unblocked store whose open takes > blockedTimeoutMs", async () => {
-    let deletedName: string | null = null;
-    const slowOpenFactory = {
-      open() {
-        const req: Record<string, unknown> = {};
-        setTimeout(() => {
-          req.result = {
-            objectStoreNames: ["catalog", "manifests", "blocks"],
-            close: () => undefined,
-          };
-          (req.onsuccess as () => void)();
-        }, 12);
-        return req;
-      },
-      deleteDatabase(name: string) {
-        deletedName = name;
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          (req.onsuccess as () => void)();
-        });
-        return req;
-      },
-    } as unknown as IDBFactory;
-
-    const deleted = await deleteLegacyDatabase(
-      "unblocked-old",
-      { indexedDB: slowOpenFactory },
-      { blockedTimeoutMs: 1 },
-    );
-    expect(deleted).toBe(true);
-    expect(deletedName).toBe("unblocked-old");
   });
 
   it("listDatabases omits invalid legacy names (>256 chars or lone surrogates) matching deleteLegacyDatabase", async () => {

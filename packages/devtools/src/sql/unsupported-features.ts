@@ -1,5 +1,5 @@
 // Generated from packages/core/sql-feature-matrix.json by scripts/devtools-unsupported-features.mts.
-// Do not edit: run `npm run devtools:matrix` after the matrix changes.
+// Do not edit: run `pnpm run devtools:matrix` after the matrix changes.
 import type { UnsupportedFeatureRecord } from "./feature-matrix.js";
 
 /** Every feature the engine records as unsupported, with the error fragment that names it. */
@@ -26,19 +26,19 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "ddl.alter-table-rename",
     error: "ALTER TABLE RENAME TO is not supported",
     notes:
-      "ALTER TABLE RENAME TO, RENAME CONSTRAINT, ALTER COLUMN TYPE / SET DEFAULT / SET NOT NULL / DROP NOT NULL, ADD CONSTRAINT, and DROP CONSTRAINT are not supported as SQL. ALTER TABLE ADD COLUMN, RENAME COLUMN, and DROP COLUMN are. The schema DSL's migrate() widens nullability through the catalog.",
+      "ALTER TABLE RENAME TO, RENAME CONSTRAINT, ALTER COLUMN TYPE, ADD CONSTRAINT, and DROP CONSTRAINT are not supported as SQL. ALTER TABLE ADD COLUMN, RENAME COLUMN, DROP COLUMN, and ALTER COLUMN SET/DROP DEFAULT and SET/DROP NOT NULL are. The schema DSL's migrate() widens nullability through the catalog.",
   },
   {
     id: "ddl.alter-type",
     error: "Expected TABLE, found TYPE",
     notes:
-      "ALTER TYPE and DROP TYPE are not supported; CREATE TYPE … AS ENUM is, and the schema DSL widens enum values through migrate().",
+      "ALTER TYPE is not supported; CREATE TYPE … AS ENUM and DROP TYPE are, and the schema DSL widens enum values through migrate().",
   },
   {
     id: "ddl.bytea",
     error: 'type "bytea" does not exist',
     notes:
-      "BYTEA columns and bytea literals, casts, and functions (encode, decode, sha256) are not supported; store binary data as base64 or hex TEXT.",
+      "The SQL spelling of BYTEA is refused: CREATE TABLE and ALTER TABLE column types, ::bytea and CAST(... AS BYTEA), and the bytea functions (encode, decode, sha256, length, octet_length). Binary columns are supported through the TypeScript schema DSL: declare them with column.bytea() and apply with db.migrate(); they bind and return Uint8Array values.",
   },
   {
     id: "ddl.create-table-like",
@@ -126,9 +126,9 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "expression.interval-values",
-    error: "The executor does not support add(interval, interval)",
+    error: "Unsupported function: justify_days",
     notes:
-      "Interval-valued arithmetic between intervals — interval + interval, interval * number, justify_days — is not supported. timestamp - timestamp, date - date, date ± integer, and a date or timestamp ± an interval are; see expression.timestamp-minus-timestamp.",
+      "justify_days, justify_hours, justify_interval, and make_interval are not supported, and neither are SUM, AVG, MIN, and MAX over intervals: aggregate EXTRACT(EPOCH FROM ...) and multiply by INTERVAL '1 second'.",
   },
   {
     id: "expression.row-constructor-value",
@@ -168,45 +168,21 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
   },
   {
     id: "json.arrow-untyped",
-    error: "function json_get(unknown, unknown) is not unique",
+    error: "operator is not unique: unknown -> unknown",
     notes:
       "PostgreSQL requires a typed JSON or JSONB document for -> and ->>; cast text literals to JSON or JSONB first.",
   },
   {
-    id: "json.concat",
-    error: "Not supported yet (function): JSONB concatenation",
-    notes:
-      "PostgreSQL's jsonb || jsonb merges documents structurally. Minnow refuses || whenever either operand is JSONB rather than inventing a text concatenation PostgreSQL does not have.",
-  },
-  {
-    id: "json.containment-operators",
-    error: "Unsupported SQL character: @",
-    notes:
-      "The @>, <@, ?, ?|, and ?& operators are not supported; compare members with ->> or test presence with JSON_EXISTS.",
-  },
-  {
-    id: "json.inspection-functions",
-    error: "Unsupported function: jsonb_typeof",
-    notes:
-      "jsonb_typeof and jsonb_array_length are not supported; JSON_EXISTS, JSON_VALUE, and JSON_QUERY answer most of the same questions.",
-  },
-  {
     id: "json.mutation-functions",
-    error: "Unsupported function: jsonb_set",
+    error: "Unsupported function: jsonb_insert",
     notes:
-      "jsonb_set, jsonb_insert, jsonb_strip_nulls, and json_extract_path_text are not supported; rebuild the document with JSON_OBJECT / json_build_object and read members with -> and ->>.",
-  },
-  {
-    id: "json.path-operators",
-    error: "Unsupported SQL character: #",
-    notes:
-      "The #> and #>> path operators are not supported; chain -> and ->> or use JSON_VALUE with a path.",
+      "jsonb_insert, jsonb_strip_nulls, jsonb_set_lax, jsonb_pretty, and json_extract_path are not supported; use jsonb_set, ||, and - to edit a document, and #> to read a path.",
   },
   {
     id: "json.table-correlated",
     error: "JSON_TABLE currently requires a constant document",
     notes:
-      "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time.",
+      "PostgreSQL evaluates JSON_TABLE laterally against each source row's document. Minnow expands only constant documents, so a column-valued document is refused at compile time. jsonb_array_elements and the related functions read column-valued documents (see json.rows-lateral).",
   },
   {
     id: "literal.bit-string",
@@ -222,13 +198,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "mutation.returning-source-columns",
     error: "RETURNING qualifier must name the target table",
     notes:
-      "PostgreSQL's RETURNING may also read the sources UPDATE … FROM and DELETE … USING join; Minnow's RETURNING reads the target's rows only. Select the source values in a separate query.",
-  },
-  {
-    id: "mutation.update-row-value-subquery",
-    error: "UPDATE SET (columns) = (SELECT …) is not supported",
-    notes:
-      "A row-value assignment from a sub-SELECT is not supported; assign each column from its own scalar subquery, or join the source with UPDATE … FROM.",
+      "RETURNING * returns the columns of the target and then those of the sources that UPDATE … FROM and DELETE … USING join, as in PostgreSQL, and a column of a source is returned by its name alone. A name with its source, r.amount, is refused as a whole item; an expression such as r.amount + 0 may hold it.",
   },
   {
     id: "mutation.upsert-on-constraint",
@@ -240,7 +210,7 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
     id: "mutation.upsert-rekey-target",
     error: "ON CONFLICT DO UPDATE cannot reassign the conflict key",
     notes:
-      "The DO UPDATE assignments cannot change the conflict target's own columns, which PostgreSQL permits as a key change of the stored row. Change a row's key with UPDATE instead; the engine records the rekey and forwards the old key.",
+      "The DO UPDATE assignments cannot change the conflict target's own columns, which PostgreSQL permits as a key change of the stored row. Change a row's key with UPDATE instead.",
   },
   {
     id: "predicate.regex-backreferences",
@@ -287,29 +257,17 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "VACUUM, ANALYZE, COMMENT ON, LISTEN, NOTIFY, and DISCARD are server commands with no meaning here; maintenance runs automatically and is driven from the API.",
   },
   {
-    id: "subquery.array-constructor",
-    error: "Expected )",
-    notes:
-      "ARRAY(subquery) is not supported; a scalar subquery with json_agg builds the same list as a JSON document.",
-  },
-  {
     id: "transaction.isolation-level",
     error:
       "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE is not supported: the engine has one isolation level",
     notes:
-      "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted in SET TRANSACTION and BEGIN. SERIALIZABLE promises more than that and is refused rather than silently downgraded.",
+      "Every transaction reads one snapshot and commits atomically, which satisfies READ UNCOMMITTED, READ COMMITTED, and REPEATABLE READ, so those levels are accepted in SET TRANSACTION and BEGIN. The default is REPEATABLE READ, not READ COMMITTED as in PostgreSQL, and another level after the first statement of the transaction fails with 25001. SERIALIZABLE promises more than that and is refused rather than silently downgraded.",
   },
   {
     id: "transaction.lock-table",
     error: "Expected SELECT, found LOCK",
     notes:
       "LOCK TABLE is not supported; a single-session engine has no other session to lock against.",
-  },
-  {
-    id: "type.interval-arithmetic",
-    error: "The executor does not support add(interval, interval)",
-    notes:
-      "PostgreSQL adds intervals into a combined interval and scales them by numbers. Minnow produces intervals from timestamp subtraction and applies them to dates and timestamps, but an interval + interval result is refused.",
   },
   {
     id: "window.distinct-aggregate",
@@ -331,21 +289,9 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "PostgreSQL rejects a fractional numeric RANGE offset over an integer ordering key with 0A000; Minnow 1.0 refuses it the same way.",
   },
   {
-    id: "window.frame-range-interval-offset",
-    error: "Window frame offsets other than numeric literals are not supported",
-    notes:
-      "PostgreSQL measures a date or timestamp RANGE frame with an interval offset. Minnow takes only numeric literal offsets, so interval offsets are refused.",
-  },
-  {
     id: "window.frame-range-offset-double-precision",
     error: "RANGE offset is out of range for double precision",
     notes:
       "A positive RANGE offset must fit a double: one past its range (1e400) or nearer zero than it can hold (1e-400) is refused, never rounded to infinity or zero. Over a NUMERIC key PostgreSQL runs both. Over a DOUBLE PRECISION key PostgreSQL 18 raises 22003 (out of range for double precision) for both signs; Minnow raises this refusal for a positive offset and 'frame starting offset must not be negative' (22013) for a negative one.",
-  },
-  {
-    id: "window.frame-range-string-offset",
-    error: "Window frame offsets other than numeric literals are not supported",
-    notes:
-      "PostgreSQL reads a quoted offset as a value of the ORDER BY type. Write the offset as a number literal: RANGE BETWEEN 1 PRECEDING.",
   },
 ];

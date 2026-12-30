@@ -185,12 +185,11 @@ async function holdRead(core: StorageCore) {
 
 for (const capMiB of [32, 64])
   it(`never refuses a row mixing a table column and a computed parameter by its lane, beside another connection's read, at ${String(capMiB)} MiB`, async () => {
-    // Astra's review of #53: one table column (`w`) dropped the whole row's lane bound, so the
-    // 3 MB computed `v` was refused part way at 32 MiB ("result/progress … 2771048 bytes, 0
-    // available"). At 64 MiB it is written. At 32 MiB the row is beyond what the writer's idle
-    // floors leave (the 3 MiB row pinned in wide-copy-admission.test.ts, until PR 2): it may only
-    // be refused typed, writing nothing (phase 2's fixed buffers, 16.32 MB beside 15.93 MB usable,
-    // or the memtable).
+    // One table column (`w`) must not drop the whole row's lane bound and refuse the 3 MB
+    // computed `v` mid-way at 32 MiB. At 64 MiB it is written. At 32 MiB the row is beyond what
+    // the writer's idle floors leave (the 3 MiB row pinned in wide-copy-admission.test.ts): it may
+    // only be refused typed, writing nothing (phase 2's fixed buffers, 16.32 MB beside 15.93 MB
+    // usable, or the memtable).
     Governor.stallAfterMs = 5_000;
     const core = new StorageCore();
     Object.defineProperty(core.harness, "governor", { value: new Governor(capMiB * MiB) });
@@ -280,9 +279,9 @@ for (const seed of seedsFor("next-modify-row-progress", [0x5a01, 0x5a02]))
               end = null;
             }
             const written = checked(await statement, context);
-            // The fit target (statement-sizing PR 2, proposed): on an otherwise idle engine a
-            // single-row write whose row is at most a sixteenth of the cap is written. Measured
-            // before: every form written up to 2.5 MiB at 32 MiB, 6 MiB at 64 MiB.
+            // Fit target: on an otherwise idle engine a single-row write whose row is at most a
+            // sixteenth of the cap is written (every form written up to 2.5 MiB at 32 MiB, 6 MiB
+            // at 64 MiB).
             const rowBytes = row + (mixed ? tableColumn : 0);
             if (!beside && rowBytes <= (capMiB * MiB) / 16) {
               expect(written, `${context}: a row of ${String(rowBytes)} bytes fits`).toBe(true);
@@ -313,7 +312,7 @@ for (const seed of seedsFor("next-modify-row-progress", [0x5a01, 0x5a02]))
         examples: [
           [3, 1_000_000, "insert", 32, 0, false],
           [3, 1_000_000, "update", 32, 0, false],
-          // Astra's review of #53: a table column beside a computed parameter, beside a read.
+          // A table column beside a computed parameter, beside a read.
           [3, 1_000_000, "insert", 32, 1, true],
           [2, 500_000, "insert", 32, 1_000_000, true],
         ],

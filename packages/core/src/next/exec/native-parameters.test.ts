@@ -241,14 +241,7 @@ for (const seed of seedsFor("next-native-parameter-validation", [0xb653, 0xb654]
           try {
             expect(runtime.boundParameter(0)).toBe(wide ? BigInt(n) : n);
             expect(
-              runtime.bounds({
-                id: 2,
-                op: "limit",
-                input: p.root,
-                output: [],
-                limit: { kind: "param", slot: 0 },
-                offset: null,
-              }),
+              runtime.bounds({ id: 2, limit: { kind: "param", slot: 0 }, offset: null }),
             ).toEqual(n < 0 ? undefined : { limit: n, offset: 0 });
           } catch (error) {
             if (n >= 0) throw error;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { setAllValid, allocateValidity, setValid } from "../vector/validity.js";
+import { allocateValidity, setValid } from "../vector/validity.js";
 import { VarlenBuilder } from "../vector/varlen.js";
 import { allocateFlat, newDictionaryId, type FlatVector } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -30,7 +30,7 @@ describe("next-core differential adapter", () => {
   it("reads dictionary, constant and selected vectors", () => {
     const dictionary = textVector(["red", "green"]);
     const validity = allocateValidity(3);
-    setAllValid(validity, 3);
+    for (let i = 0; i < 3; i++) setValid(validity, i, true);
     setValid(validity, 1, false);
     const codes = new Int32Array([1, 0, 0]);
     const constant = int32Vector([7]);

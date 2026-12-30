@@ -1,4 +1,4 @@
-/** Wave 5 Lane 3: Portable snapshot scope completeness across all 5 newly wired capabilities:
+/** Portable snapshot scope completeness across all 5 capabilities:
  * closed-set allowedValues, managed tables/views, triggers, offline CHECK evaluation, and FTS.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access for the heap measurement.

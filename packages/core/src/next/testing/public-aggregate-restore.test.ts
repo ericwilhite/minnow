@@ -1,10 +1,8 @@
 /**
  * Through a public owner, an aggregate whose restored phase can never fit is refused (53200),
  * never left waiting on memory that only its own statement keeps, at every cap up to the one that
- * serves it. #82 round 4 review (P1): the restore waited in a window just below its boundary, 9,248
- * B wide (the retained recipe's grant, dropped from the query's holdings at the phase change), then
- * about 350 B (a flushed memtable's published pin, left out of what an older reader keeps:
- * `ReaderRegistry.exclusiveBytes`). Main waits the same way, about 500 B below its own boundary.
+ * serves it (counting the retained recipe's grant across phase changes and a flushed memtable's
+ * published pin in `ReaderRegistry.exclusiveBytes`).
  * Law: the governor's wait policy (memory/governor.ts `servableNow`: what is beyond the statement's
  * own holdings and what only its snapshots keep is refused at once) and the executor's admission
  * contract.
@@ -12,10 +10,10 @@
  * For each parameter width the boundary is bisected in fresh public owners; the governor's
  * no-progress detector marks a wait that cannot end.
  *
- * Staged flushes too (#82 round 6 review, P1): a read-only transaction holds its snapshot while
+ * Staged flushes too: a read-only transaction holds its snapshot while
  * another writer's transaction stages rows over several memtables and commits (a flush folds them,
  * releasing each staging pin) or rolls back. The aggregate's restore then counts the staging pins
- * only its snapshot keeps; uncounted (338 B each), it waited in a window as wide as they were.
+ * only its snapshot keeps (338 B each) rather than waiting on them.
  */
 import { expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";

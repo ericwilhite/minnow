@@ -1,5 +1,5 @@
 /**
- * The in-memory catalog's foreign keys (review B3-p2a-2 #2): `"primary"` and `{ unique }` name a
+ * The in-memory catalog's foreign keys: `"primary"` and `{ unique }` name a
  * key of the parent the reference names, and a missing key is refused with `CatalogChangeError`,
  * as the write path's catalog does (write/catalog.ts).
  */

@@ -39,12 +39,12 @@ declare const database: import("@minnowdb/core/client").MinnowDatabaseClient;
 `;
 }
 
-export const SETUP_SNIPPET = `import { connectNativeWorkerClient } from "@minnowdb/core/client";
+export const SETUP_SNIPPET = `import { connectWorkerClient } from "@minnowdb/core/client";
 import { createKysely } from "@minnowdb/kysely";
 import { retailDefinition } from "./schema";
 
-// minnow-worker.ts calls installNativeOwnerWorker(...) from "@minnowdb/core/worker/auto"
-const database = connectNativeWorkerClient({
+// minnow-worker.ts calls installOwnerWorker(...) from "@minnowdb/core/worker/auto"
+const database = connectWorkerClient({
   database: "${PLAYGROUND_DATABASE}",
   locks: navigator.locks,
   openBroker: null,

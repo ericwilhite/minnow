@@ -1,4 +1,4 @@
-/** A rollback must not revive a memtable whose committed prefix is being published (R16.3). */
+/** A rollback must not revive a memtable whose committed prefix is being published. */
 import { afterAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, FLUSH_ROLLBACK_REACH } from "../../testing/reach.js";

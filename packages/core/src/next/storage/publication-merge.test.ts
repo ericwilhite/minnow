@@ -1,5 +1,5 @@
 /** Publication proves exact A-B retirements and B's sealed ownership in one root merge.
- * Authority: PublishChange/ExtentSpace.publish (extents.ts), R8 and the S/W workspace contract.
+ * Authority: PublishChange/ExtentSpace.publish (extents.ts) and the S/W workspace contract.
  * The model partitions coordinates independently; a cursor-count guard rejects rescanning roots.
  */
 import fc from "fast-check";

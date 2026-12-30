@@ -1,4 +1,5 @@
 /** Canonical client Result over transferred frames. Nothing decodes until requested. */
+import { markMinnowError, type MinnowError } from "../../minnow-error.js";
 import type { ColumnView, Result, ResultColumn, Row, Value } from "./api.js";
 import { resultColumn } from "./api.js";
 import { StreamDictionaries, type FramePayload, type WireVector, type WireFlat } from "./frame.js";
@@ -8,8 +9,8 @@ import {
   type WireColumnMeta,
   type StatementSummary,
 } from "./protocol.js";
-import { decodeFlat, scalarValue, required } from "./result-values.js";
-import { columnView, materialize, valid, type Slot } from "./result-columns.js";
+import { decodeFlat, missingField, scalarValue, required } from "./result-values.js";
+import { columnView, concatFlatColumns, materialize, valid, type Slot } from "./result-columns.js";
 /** Cached public `ResultColumn` projection per shared `WireColumnMeta[]` (e.g. client column cache). */
 const cachedColumns = new WeakMap<readonly WireColumnMeta[], readonly ResultColumn[]>();
 function publicColumns(meta: readonly WireColumnMeta[]): readonly ResultColumn[] {
@@ -50,7 +51,7 @@ const NULL_SLOT: Slot = {
 };
 /** An own, enumerable data property, as an object literal would make it. Plain assignment is that
  * for every name but `__proto__`, whose assignment would set the prototype instead. */
-function setField(row: Record<string, Value>, name: string, value: Value): void {
+export function setField(row: Record<string, Value>, name: string, value: Value): void {
   if (name === "__proto__")
     Object.defineProperty(row, name, {
       value,
@@ -60,8 +61,27 @@ function setField(row: Record<string, Value>, name: string, value: Value): void 
     });
   else row[name] = value;
 }
+/** Rows wider than this start from a template (`rowTemplate`). */
+const WIDE_ROW = 16;
+/**
+ * A row with every column present and null, to copy and fill. V8 turns an object that gets more
+ * than about 16 computed names one by one into a hash table of 50 bytes a cell; a copy of the
+ * template keeps them in slots of 8. The copy has the same own properties in the same order.
+ */
+function rowTemplate(names: readonly string[]): Record<string, Value> {
+  return Object.fromEntries(names.map((name) => [name, null]));
+}
+/** Makes empty rows for `names`, to fill with `setField` in that order. */
+export function rowMaker(names: readonly string[]): () => Record<string, Value> {
+  if (names.length <= WIDE_ROW) return () => ({});
+  const template = rowTemplate(names);
+  return () => ({ ...template });
+}
 /** A duplicate label cannot select a unique positional column. Constructed locally, never owner-sent. */
-export class AmbiguousResultColumnError extends TypeError {
+export class AmbiguousResultColumnError extends TypeError implements MinnowError {
+  static {
+    markMinnowError(this);
+  }
   readonly code = "MINNOW_AMBIGUOUS_RESULT_COLUMN";
   override readonly name = "AmbiguousResultColumnError";
   constructor(readonly columnName: string) {
@@ -88,6 +108,7 @@ class NativeResult<TRow> implements Result<TRow> {
   #dictionaryViews: Map<number, WireFlat> | null = null;
   #tuples: Value[][] | null = null;
   #rowsComplete = false;
+  #template: Record<string, Value> | null = null;
   constructor(input: ResultInput) {
     this.columns = publicColumns(input.columns);
     this.#frames = input.frames;
@@ -229,16 +250,47 @@ class NativeResult<TRow> implements Result<TRow> {
     const index = this.#index(column),
       existing = this.#views?.get(index);
     if (existing) return existing;
-    const view =
-      this.#frames.length === 1
-        ? required(this.columnChunks(index)[0])
-        : columnView(
-            required(this.#meta[index]).type,
-            materialize(required(this.#meta[index]).type, this.rowCount, (row) => {
-              const at = this.#locate(row);
-              return this.#slot(required(at.frame.columns[index]), at.row);
-            }),
-          );
+    const type = required(this.#meta[index]).type;
+    let view: ColumnView;
+    if (this.#frames.length === 1) {
+      view = required(this.columnChunks(index)[0]);
+    } else {
+      let allFlat = this.#frames.length > 0;
+      const flats: Array<{ readonly flat: WireFlat; readonly rows: number }> = [];
+      for (const frame of this.#frames) {
+        const vector = required(frame.columns[index]);
+        if (vector.form !== "flat") {
+          allFlat = false;
+          break;
+        }
+        flats.push({ flat: vector, rows: frame.rowCount });
+      }
+      const fast = allFlat ? concatFlatColumns(type, this.rowCount, flats) : null;
+      if (fast !== null) {
+        view = columnView(type, fast);
+      } else {
+        let frameIndex = 0;
+        let frameStart = 0;
+        view = columnView(
+          type,
+          materialize(type, this.rowCount, (row) => {
+            if (row < frameStart) {
+              frameIndex = 0;
+              frameStart = 0;
+            }
+            while (
+              frameIndex < this.#frames.length &&
+              row >= frameStart + required(this.#frames[frameIndex]).rowCount
+            ) {
+              frameStart += required(this.#frames[frameIndex]).rowCount;
+              frameIndex++;
+            }
+            const frame = required(this.#frames[frameIndex]);
+            return this.#slot(required(frame.columns[index]), row - frameStart);
+          }),
+        );
+      }
+    }
     (this.#views ??= new Map<number, ColumnView>()).set(index, view);
     return view;
   }
@@ -339,7 +391,7 @@ class NativeResult<TRow> implements Result<TRow> {
         const codes = vector.codes;
         const validity = vector.validity;
         if (n > codes.length || (validity !== null && (n - 1) >>> 5 >= validity.length)) {
-          throw new ProtocolError("A result field is missing");
+          throw missingField();
         }
         const entryMap = (this.#entries ??= new Map<
           number,
@@ -393,8 +445,11 @@ class NativeResult<TRow> implements Result<TRow> {
   row(index: number): TRow {
     const at = this.#locate(index); // Validate even when no columns exist.
     if (Object.hasOwn(this.#rows, index)) return required(this.#rows[index]);
-    const row = {} as Record<string, Value>;
     const columns = this.columns;
+    const row: Record<string, Value> =
+      columns.length > WIDE_ROW
+        ? { ...(this.#template ??= rowTemplate(columns.map((column) => column.name))) }
+        : {};
     for (let k = 0; k < columns.length; k++)
       setField(
         row,
@@ -472,8 +527,9 @@ class NativeResult<TRow> implements Result<TRow> {
           rows[i] = row as TRow;
         }
       } else {
+        const template = width > WIDE_ROW ? (this.#template ??= rowTemplate(names)) : null;
         for (let i = 0; i < rowCount; i++) {
-          const row = {} as Record<string, Value>;
+          const row: Record<string, Value> = template === null ? {} : { ...template };
           for (let k = 0; k < width; k++)
             row[names[k] as string] = (columns[k] as Value[])[i] as Value;
           rows[i] = row as TRow;
@@ -481,9 +537,10 @@ class NativeResult<TRow> implements Result<TRow> {
       }
       /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     } else {
+      const newRow = rowMaker(names);
       for (let i = 0; i < rowCount; i++) {
         if (Object.hasOwn(rows, i)) continue;
-        const row = {} as Record<string, Value>;
+        const row = newRow();
         for (let k = 0; k < width; k++) setField(row, names[k] ?? "", columns[k]?.[i] ?? null);
         rows[i] = row as TRow;
       }

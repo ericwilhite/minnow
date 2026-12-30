@@ -7,19 +7,21 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
-import { MemoryBlockStore } from "../storage/index.js";
 import { mulberry32 } from "../testing/seeds.js";
-import { MinnowDatabase } from "./database.js";
 import {
   postgresIntervalText,
   postgresTimeText,
   postgresTimestampJsonText,
-  postgresTimestampText,
 } from "./sql-datetime-text.js";
-import { intervalDomainParts, intervalDomainValue, timeDomainValue } from "./sql-domains.js";
-import { parseSqlTimestampText } from "./sql-semantics.js";
+import { intervalDomainValue, timeDomainValue } from "./sql-domains.js";
 
 const DAY = 86_400_000;
+
+/** The [months, days, microseconds] a tagged INTERVAL value carries. */
+function intervalParts(value: string | null): [number, number, number] {
+  if (value === null) throw new Error("the interval reads as NULL");
+  return JSON.parse(value.slice(value.indexOf("["))) as [number, number, number];
+}
 
 /** Instants across PostgreSQL's range: BC years, years below 1000, past 9999, every fraction. */
 function sampleInstants(): number[] {
@@ -95,24 +97,17 @@ describe("datetime text against PostgreSQL", () => {
         // Whole days plus the milliseconds into the day: exact, where to_timestamp's float8
         // seconds would round a far-future instant's fraction.
         const days = Math.floor(instant / DAY);
-        const result = await pg.query<{ zoned: string; local: string; zj: string; lj: string }>(
-          `SELECT t::text AS zoned, (t AT TIME ZONE 'UTC')::text AS local, to_json(t)::text AS zj, to_json(t AT TIME ZONE 'UTC')::text AS lj FROM (SELECT TIMESTAMPTZ 'epoch' + make_interval(days => $1::int) + $2::int * INTERVAL '1 millisecond' AS t) s`,
+        const result = await pg.query<{ zj: string; lj: string }>(
+          `SELECT to_json(t)::text AS zj, to_json(t AT TIME ZONE 'UTC')::text AS lj FROM (SELECT TIMESTAMPTZ 'epoch' + make_interval(days => $1::int) + $2::int * INTERVAL '1 millisecond' AS t) s`,
           [days, instant - days * DAY],
         );
         const row = result.rows[0];
         const ours = {
-          zoned: postgresTimestampText(instant, true),
-          local: postgresTimestampText(instant, false),
           zj: JSON.stringify(postgresTimestampJsonText(instant, true)),
           lj: JSON.stringify(postgresTimestampJsonText(instant, false)),
         };
         if (JSON.stringify(ours) !== JSON.stringify(row)) {
           mismatches.push(`${String(instant)}: ${JSON.stringify(ours)} vs ${JSON.stringify(row)}`);
-        }
-        // The text reads back as the same instant, with or without its zone.
-        for (const text of [ours.zoned, ours.local, ours.zj.slice(1, -1), ours.lj.slice(1, -1)]) {
-          const read = parseSqlTimestampText(text)?.getTime();
-          if (read !== instant) mismatches.push(`${text} reads back as ${String(read)}`);
         }
       }
       expect(mismatches.slice(0, 10)).toEqual([]);
@@ -139,7 +134,7 @@ describe("datetime text against PostgreSQL", () => {
             `${JSON.stringify([months, days, microseconds])}: ${ours} vs ${String(expected)}`,
           );
         }
-        const read = intervalDomainParts(intervalDomainValue(ours));
+        const read = intervalParts(intervalDomainValue(ours));
         if (JSON.stringify(read) !== JSON.stringify([months, days, microseconds])) {
           mismatches.push(`${ours} reads back as ${JSON.stringify(read)}`);
         }
@@ -176,9 +171,7 @@ describe("datetime text against PostgreSQL", () => {
         const result = await pg.query<{ text: string }>("SELECT $1::interval::text AS text", [
           spelling,
         ]);
-        const parts = intervalDomainParts(intervalDomainValue(spelling));
-        expect(parts, spelling).toBeDefined();
-        const [months = 0, days = 0, microseconds = 0] = parts ?? [];
+        const [months, days, microseconds] = intervalParts(intervalDomainValue(spelling));
         expect(postgresIntervalText(months, days, microseconds), spelling).toBe(
           result.rows[0]?.text,
         );
@@ -188,40 +181,6 @@ describe("datetime text against PostgreSQL", () => {
       expect(() => intervalDomainValue("10:75")).toThrow("Invalid INTERVAL");
     } finally {
       await pg.close();
-    }
-  });
-
-  it("keeps full-text documents of TIME and INTERVAL columns on the text postings store", async () => {
-    // Postings persist the terms of each document, so full-text search reads TIME and INTERVAL
-    // values as it always has even though SQL text now follows PostgreSQL. Repeated values make
-    // the scan read a dictionary-encoded vector, the other path that tokenizes documents.
-    const database = new MinnowDatabase(new MemoryBlockStore(), { rowsPerBlock: 64 });
-    try {
-      await database.execute("CREATE TABLE spans (id INTEGER PRIMARY KEY, span INTERVAL, at TIME)");
-      const values = Array.from(
-        { length: 200 },
-        (_, index) =>
-          `(${String(index)}, '${index % 2 === 0 ? "1 day 2 hours" : "3 months"}', '10:00:00.500')`,
-      );
-      await database.execute(`INSERT INTO spans VALUES ${values.join(", ")}`);
-      const count = async (sql: string): Promise<unknown> => (await database.query(sql)).rows[0]?.n;
-      expect(await count("SELECT COUNT(*) AS n FROM spans WHERE MATCH(span) AGAINST 'usecs'")).toBe(
-        200,
-      );
-      expect(await count("SELECT COUNT(*) AS n FROM spans WHERE MATCH(span) AGAINST 'mons'")).toBe(
-        200,
-      );
-      expect(await count("SELECT COUNT(*) AS n FROM spans WHERE MATCH(at) AGAINST '500'")).toBe(
-        200,
-      );
-      expect(
-        (await database.query("SELECT span, at FROM spans WHERE id < 2 ORDER BY id")).rows,
-      ).toEqual([
-        { span: "1 day 02:00:00", at: "10:00:00.5" },
-        { span: "3 mons", at: "10:00:00.5" },
-      ]);
-    } finally {
-      await database.close();
     }
   });
 

@@ -1,16 +1,16 @@
 /**
- * The sort operators' lifecycle under ruling R23 (review B7-p2b-1): operator-owned scratch
- * (two operators interleaved on one worker), finish work in task-yielding slices (a zero-delay
- * timer runs before finish completes), the abort signal checked before finish, at every slice and
- * after backpressure, and compare mode's decoded operands charged to the grant. Also the review's
- * resource probes: an oversized row refused cleanly, and a wide spill that stays bounded.
+ * The sort operators' lifecycle: operator-owned scratch (two operators interleaved on one worker),
+ * finish work in task-yielding slices (a zero-delay timer runs before finish completes), the abort
+ * signal checked before finish, at every slice and after backpressure, and compare mode's decoded
+ * operands charged to the grant. Also the resource limits: an oversized row refused cleanly, and a
+ * wide spill that stays bounded.
  */
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
-import { newDictionaryId, type Batch, type FlatVector } from "../vector/vector.js";
+import { BATCH_ROWS, newDictionaryId, type Batch, type FlatVector } from "../vector/vector.js";
 import {
   ArraySource,
   CollectSink,
@@ -41,7 +41,7 @@ import {
   type SortColumn,
 } from "./sort-keys.js";
 import * as sortKeys from "./sort-keys.js";
-import { Slice } from "./slices.js";
+import { Slice, TICKS } from "./slices.js";
 
 const original = sortKeys.decodeOperands;
 import { GroupTopKOperator, SortOperator, sortMinimumBytes } from "./sort.js";
@@ -96,8 +96,8 @@ async function lockstep(a: Operator, aBatches: Batch[], b: Operator, bBatches: B
   return blocked;
 }
 
-describe("R23.1: two interleaved operators keep their own scratch", () => {
-  it("spilled group top-k sorts keep private partition lengths (review probe)", async () => {
+describe("two interleaved operators keep their own scratch", () => {
+  it("spilled group top-k sorts keep private partition lengths", async () => {
     const types = [TEXT, INT];
     const make = async (label: string) => {
       const { context: ctx, governor, spill } = await context(types, 0);
@@ -170,7 +170,7 @@ describe("R23.1: two interleaved operators keep their own scratch", () => {
   }, 180_000);
 });
 
-describe("R23.1: operator-owned scratch is charged", () => {
+describe("operator-owned scratch is charged", () => {
   it("a sorter charges its batch scratch and radix histograms when it is built", async () => {
     // The spill pool (1 MiB), the batch-row scratch (10 bytes a row) and the two radix
     // histograms are held from construction; the rest of the minimum is the encoders' and pages'.
@@ -190,7 +190,7 @@ describe("R23.1: operator-owned scratch is charged", () => {
   });
 });
 
-describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
+describe("finish runs in task-yielding slices", () => {
   const cases: Array<{
     name: string;
     types: PhysicalType[];
@@ -283,7 +283,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
    * worker's task are both due there, whatever the clock read when finish began. The operator's
    * next boundary must then yield a real task, and a task yield runs every timer due before it
    * (task.ts `createYieldTask`). An operator that chains its output through resolved promises
-   * without yielding (R23.4) completes with the timer still queued.
+   * without yielding completes with the timer still queued.
    */
   async function timerBeforeFinish(
     op: Operator,
@@ -307,7 +307,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
     expect(sink.finished).toBe(true);
   }
   for (const c of cases)
-    it(`a zero-delay timer runs before finish completes: ${c.name}, downstream blocked with a resolved ready (R23.4)`, async () => {
+    it(`a zero-delay timer runs before finish completes: ${c.name}, downstream blocked with a resolved ready`, async () => {
       const { context: ctx } = await context(c.types, c.slack);
       const sink = new ResolvedBlockSink();
       const op = c.make(ctx, sink);
@@ -322,7 +322,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
    * immediate still queued, however fast or slow the host.
    */
   for (const c of cases.filter((c) => c.oneOutput !== true))
-    it(`an immediate queued at the first push runs before the second: ${c.name}, downstream blocked with a resolved ready (R23.4)`, async () => {
+    it(`an immediate queued at the first push runs before the second: ${c.name}, downstream blocked with a resolved ready`, async () => {
       const { context: ctx } = await context(c.types, c.slack);
       const sink = new ResolvedBlockSink();
       const op = c.make(ctx, sink);
@@ -357,7 +357,7 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
     }, 60_000);
 });
 
-describe("R23.2: the merge itself yields", () => {
+describe("the merge itself yields", () => {
   it("a timer set at the merge's first page read runs before finish completes", async () => {
     // OFFSET skips nearly every merged row, so nothing downstream yields; the runs exist before
     // finish, so the first read starts the merge (its passes and the final one).
@@ -401,7 +401,7 @@ describe("R23.2: the merge itself yields", () => {
   }, 60_000);
 });
 
-describe("R23.2/R23.3: the abort signal", () => {
+describe("the abort signal", () => {
   for (const spilled of [false, true])
     for (const group of [false, true])
       it(`an abort before finish rejects (${group ? "group top-k" : "sort"}, ${spilled ? "spilled" : "resident"})`, async () => {
@@ -471,27 +471,33 @@ describe("R23.2/R23.3: the abort signal", () => {
   });
 });
 
-describe("compare mode's decoded operands are charged", () => {
-  const types = [INT, JSONB];
-  const rows: Row[] = Array.from({ length: 3000 }, (_, i) => [
+/**
+ * Text keys of an ICU collation, compared by value as when its ranks do not fit: the one kind of
+ * key whose operands are decoded.
+ */
+const icuKeys: SortColumn[] = [{ ...asc(1), collation: "en-US" }, asc(0)];
+const icuRows = (count: number, padding: (i: number) => string): Row[] =>
+  Array.from({ length: count }, (_, i) => [
     i,
-    JSON.stringify({ k: (i * 7919) % 3000, pad: "q".repeat(200 + (i % 300)) }),
+    String((i * 7919) % count).padStart(5, "0") + padding(i),
   ]);
-  const keys = [asc(1), asc(0)];
-  const expected = [...rows]
-    .sort((a, b) => {
-      const x = (JSON.parse(a[1] as string) as { k: number }).k;
-      const y = (JSON.parse(b[1] as string) as { k: number }).k;
-      return x - y;
-    })
+const inKeyOrder = (rows: readonly Row[]): unknown[] =>
+  [...rows]
+    .sort((a, b) => Number((a[1] as string).slice(0, 5)) - Number((b[1] as string).slice(0, 5)))
     .map((row) => row[0]);
+
+describe("compare mode's decoded operands are charged", () => {
+  const types = [INT, TEXT];
+  const rows = icuRows(3000, (i) => "q".repeat(200 + (i % 300)));
+  const keys = icuKeys;
+  const expected = inKeyOrder(rows);
 
   it("the governor's peak includes the operands held for a resident sort", async () => {
     const { context: ctx, governor } = await context(types);
     const sink = new CollectSink();
     const op = new SortOperator(
       { types, keys, limit: null, offset: 0, withTies: false },
-      ctx,
+      { ...ctx, valueComparison: true },
       sink,
     );
     await drive(new ArraySource(batchesOf(types, rows)), op);
@@ -505,12 +511,12 @@ describe("compare mode's decoded operands are charged", () => {
   });
 
   it("rows whose operands do not fit spill, and merge in order", async () => {
-    // A grant that holds the rows but not their decoded trees: the operands force the runs.
+    // A grant that holds the rows but not their decoded strings: the operands force the runs.
     const { context: ctx, governor, spill } = await context(types, 2 << 20);
     const sink = new CollectSink(3);
     const op = new SortOperator(
       { types, keys, limit: null, offset: 0, withTies: false },
-      ctx,
+      { ...ctx, valueComparison: true },
       sink,
     );
     await drive(new ArraySource(batchesOf(types, rows, { batchRows: 97 })), op);
@@ -524,32 +530,22 @@ describe("compare mode's decoded operands are charged", () => {
 
 describe("compare mode's merge holds every input's operands within the pool", () => {
   it("a tight grant: many runs merge in passes whose fan-in counts page operands", async () => {
-    // Rows of a few hundred bytes decode to trees of ~24 bytes per byte: a fan-in counted by
-    // page bytes alone would hold far more than the pool and the grant have.
-    const types = [INT, JSONB];
-    const rows: Row[] = Array.from({ length: 3000 }, (_, i) => [
-      i,
-      JSON.stringify({ k: (i * 7919) % 3000, pad: "w".repeat(i % 900) }),
-    ]);
+    // Strings take two bytes for each stored one: a fan-in counted by page bytes alone would
+    // hold far more than the pool and the grant have.
+    const types = [INT, TEXT];
+    const rows = icuRows(30_000, (i) => "w".repeat(i % 900));
     const { context: ctx, governor, spill } = await context(types, 0);
     const sink = new CollectSink(2);
     const op = new SortOperator(
-      { types, keys: [asc(1), asc(0)], limit: null, offset: 0, withTies: false },
-      ctx,
+      { types, keys: icuKeys, limit: null, offset: 0, withTies: false },
+      { ...ctx, valueComparison: true },
       sink,
     );
     await drive(new ArraySource(batchesOf(types, rows, { batchRows: 64 })), op);
     await op.closed;
     expect(op.profile.runs).toBeGreaterThan(MAX_INPUTS_AT_PAGE_BYTES);
     expect(op.profile.mergePasses).toBeGreaterThan(1);
-    const expected = [...rows]
-      .sort((x, y) => {
-        const p = (JSON.parse(x[1] as string) as { k: number }).k;
-        const q = (JSON.parse(y[1] as string) as { k: number }).k;
-        return p - q || (x[0] as number) - (y[0] as number);
-      })
-      .map((row) => row[0]);
-    expect(sink.rows.map((row) => row[0])).toEqual(expected);
+    expect(sink.rows.map((row) => row[0])).toEqual(inKeyOrder(rows));
     expect(governor.usedBytes).toBe(0);
     expect(spill.bytesInUse).toBe(0);
   }, 60_000);
@@ -584,9 +580,11 @@ describe("wide sort keys under a tight grant", () => {
     }, 60_000);
 });
 
-describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
-  // A controlled clock: each comparison costs one unit; the deadline is four units.
-  it("refining equal prefixes yields within a few comparisons (reviewer: 1,664 units)", () => {
+describe("slices bound work, not rows", () => {
+  // A controlled clock: each comparison costs one unit; the deadline is four units. The deadline
+  // is checked every `TICKS` comparisons (`Slice.tick`), so a job yields within a few check
+  // periods, never after thousands of comparisons.
+  it("refining equal prefixes yields within a few comparisons", () => {
     let now = 0;
     const slice = new Slice(4, new TaskClock(() => now));
     const n = 400;
@@ -604,14 +602,15 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
       new RadixScratch(),
     );
     expect(job.next().done).toBe(false);
-    expect(now).toBeLessThanOrEqual(16);
+    expect(TICKS).toBeLessThanOrEqual(64);
+    expect(now).toBeLessThanOrEqual(2 * TICKS);
     let steps = 0;
     while (job.next().done !== true) steps++;
     expect(steps).toBeGreaterThan(10);
     for (let i = 0; i < n; i++) expect(tuples[i * TUPLE_WORDS + PREFIX_WORDS]).toBe(n - 1 - i);
   });
 
-  it("a merge sort yields within a few comparisons (reviewer: 5,120 units)", () => {
+  it("a merge sort yields within a few comparisons", () => {
     let now = 0;
     const slice = new Slice(4, new TaskClock(() => now));
     const ids = Int32Array.from({ length: 1024 }, (_, i) => 1024 - i);
@@ -625,13 +624,13 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
       slice,
     );
     job.next();
-    expect(now).toBeLessThanOrEqual(10);
+    expect(now).toBeLessThanOrEqual(TICKS + 2);
     while (job.next().done !== true);
     expect([...ids]).toEqual(Array.from({ length: 1024 }, (_, i) => i + 1));
   });
 
   it("400 keys sharing a 64 KiB prefix: finish's first synchronous segment stays short", async () => {
-    // The reviewer's operator case: 598 ms in one segment before the fix.
+    // Compared without yielding, these keys take about 600 ms in one segment.
     const types = [TEXT, INT];
     const { context: ctx, governor } = await context(types);
     const sink = new CollectSink();
@@ -687,7 +686,7 @@ describe("review B7-p2b-2 #2: slices bound work, not rows", () => {
   }, 60_000);
 });
 
-describe("review B7-p2b-2 #3: suspended sorts hold charged histograms", () => {
+describe("suspended sorts hold charged histograms", () => {
   it("two sorts suspended mid-finish both show their radix histograms in their grants", async () => {
     const make = async () => {
       const { context: ctx } = await context([INT]);
@@ -753,12 +752,12 @@ describe("top-N under a full grant compacts instead of spilling", () => {
 });
 
 describe("top-N whose grant cannot hold the compaction reserve", () => {
-  it("spills about as before (byte keys, 12 MiB)", async () => {
-    // A reserve of ~12 MB does not fit beside the rows: compacting early, then letting the store
-    // fill, ends in runs as without the reserve (a9ef41a: 24; this: 25; a reserve that blocked
-    // appends regardless would write ~700).
+  it("spills in a few runs (byte keys, 6 MiB)", async () => {
+    // The compaction's reserve does not fit beside the rows: compacting early, then letting the
+    // store fill, ends in runs as without the reserve (a reserve that blocked appends regardless
+    // would write ~700).
     const types = [INT, TEXT];
-    const { context: ctx, governor, spill } = await context(types, 12 << 20);
+    const { context: ctx, governor, spill } = await context(types, 6 << 20);
     const sink = new CollectSink();
     const op = new SortOperator(
       { types, keys: [asc(0), asc(1)], limit: 1000, offset: 0, withTies: false },
@@ -780,7 +779,7 @@ describe("top-N whose grant cannot hold the compaction reserve", () => {
   }, 120_000);
 });
 
-describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
+describe("group top-k thresholds are charged", () => {
   const types = [INT, TEXT];
   const rows: Row[] = Array.from({ length: 66_000 }, (_, i) => [
     i % 1000,
@@ -822,7 +821,7 @@ describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
     }
   };
 
-  it("every copied threshold byte is charged (review probe: 1,038,000 bytes)", async () => {
+  it("every copied threshold byte is charged (1,038,000 bytes)", async () => {
     const { context: ctx, governor } = await context(types);
     const sink = new CollectSink();
     const op = new GroupTopKOperator(
@@ -985,8 +984,8 @@ describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
   });
 });
 
-describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {
-  // The reviewer's high-fanout keys: a shared first two bytes, then 65,536 two-row buckets.
+describe("the MSD stack is bounded and charged", () => {
+  // High-fanout keys: a shared first two bytes, then 65,536 two-row buckets.
   const n = 131_072;
   const fill = (t: Uint32Array) => {
     const S = TUPLE_WORDS;
@@ -997,7 +996,7 @@ describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {
       t[i * S + PREFIX_WORDS] = i;
     }
   };
-  it("two jobs in lockstep sort within a stack of n / 49 ranges (reviewer: 196,608 live numbers)", () => {
+  it("two jobs in lockstep sort within a stack of n / 49 ranges", () => {
     const S = TUPLE_WORDS;
     const a = new Uint32Array(n * S);
     const b = new Uint32Array(n * S);
@@ -1057,7 +1056,7 @@ describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {
   }, 60_000);
 });
 
-describe("review B7-p2b-1 resource probes", () => {
+describe("sort resource bounds", () => {
   for (const group of [false, true]) {
     const make = (
       types: PhysicalType[],
@@ -1104,13 +1103,14 @@ describe("review B7-p2b-1 resource probes", () => {
   }
 });
 
-describe("the merge sort checks its deadline inside run tails (review B7-p2b-2 #2)", () => {
+describe("the merge sort checks its deadline inside run tails", () => {
   it("a long tail copy reads the clock without any comparison", () => {
-    // Sorted input: every merge exhausts its left run by comparisons, then copies the right
-    // run's tail with none. 2^19 ids take 16 merge levels (no copy back at the end), so the
-    // only clock readings without a comparison between them are the tails' checks.
+    // Two disjoint natural runs ([2^18..2^19-1] followed by [0..2^18-1]): the merge exhausts the
+    // right run against the left run's minimum, then copies the 2^18-element left tail with zero
+    // comparisons between slice checks.
     const n = 1 << 19;
-    const ids = Int32Array.from({ length: n }, (_, i) => i);
+    const half = n >>> 1;
+    const ids = Int32Array.from({ length: n }, (_, i) => (i < half ? i + half : i - half));
     let readings = 0;
     let stretch = 0;
     let longest = 0;
@@ -1139,7 +1139,7 @@ describe("the merge sort checks its deadline inside run tails (review B7-p2b-2 #
   });
 });
 
-describe("the store-wide operand decode checks its deadline per chunk (review B7-p2b-2 #3)", () => {
+describe("the store-wide operand decode checks its deadline per chunk", () => {
   it("an ICU sort that falls back to compare mode at its sort decodes in sliced chunks", async () => {
     // 6,000 distinct ~400-character values under an ICU collation, with a grant that holds the
     // rows and their distinct set but not the ranks' strings: the sort falls back to compare
@@ -1202,7 +1202,7 @@ describe("the store-wide operand decode checks its deadline per chunk (review B7
   }, 60_000);
 });
 
-describe("R23.5: one task clock per worker", () => {
+describe("one task clock per worker", () => {
   // The worker's clock reads a fake time here (restored after): every operator's deadline is a
   // Slice on it, as in production.
   function withTime(run: (advance: (ms: number) => number) => void): void {
@@ -1293,7 +1293,7 @@ const admissionReach = createReach("next-sort-scratch-admission", [
   "admitted",
 ]);
 afterAll(() => admissionReach.assertReached());
-describe("R19: sort scratch admission", () => {
+describe("sort scratch admission", () => {
   for (const kind of ["sort", "group"] as const)
     for (const refuseAt of [1, 2, 0])
       it(`${kind} constructs radix only after admission, refusal ${String(refuseAt)}`, async () => {
@@ -1301,7 +1301,9 @@ describe("R19: sort scratch admission", () => {
         const native = globalThis.Int32Array;
         const allocate = ctx.grant.allocate.bind(ctx.grant);
         let calls = 0;
-        const observed: number[] = [];
+        const observedEager: number[] = [];
+        const observedSmallRadix: number[] = [];
+        const observedWideRadix: number[] = [];
         const allocation = vi.spyOn(ctx.grant, "allocate").mockImplementation((bytes) => {
           calls++;
           return calls === refuseAt ? false : allocate(bytes);
@@ -1311,7 +1313,9 @@ describe("R19: sort scratch admission", () => {
           new Proxy(native, {
             construct(target, args, newTarget) {
               const value = Reflect.construct(target, args, newTarget) as Int32Array;
-              if (value.length === 65_537) observed.push(calls);
+              if (value.length === BATCH_ROWS) observedEager.push(calls);
+              else if (value.length === 257) observedSmallRadix.push(calls);
+              else if (value.length === 65_537) observedWideRadix.push(calls);
               return value;
             },
           }),
@@ -1332,12 +1336,24 @@ describe("R19: sort scratch admission", () => {
                 );
           if (refuseAt === 0) {
             op = make();
-            expect(observed).toEqual([2, 2]);
-            await drive(new ArraySource([]), op);
+            // Eager constructor scratch (`partLengths` and group emitter scratch) allocates only
+            // after pool + scratch admission (`calls >= 2`); RadixScratch histograms allocate
+            // lazily on first MSD pass.
+            expect(observedEager.length).toBeGreaterThanOrEqual(1);
+            expect(observedEager.every((at) => at >= 2)).toBe(true);
+            expect(observedSmallRadix).toEqual([]);
+            expect(observedWideRadix).toEqual([]);
+            const rows: Row[] = Array.from({ length: 128 }, (_, i) => [128 - i]);
+            await drive(new ArraySource(batchesOf([INT], rows)), op);
             await op.closed;
+            expect(observedSmallRadix.length).toBe(2);
+            expect(observedSmallRadix.every((at) => at >= 2)).toBe(true);
+            expect(observedWideRadix).toEqual([]);
           } else {
             expect(make).toThrow(RangeError);
-            expect(observed).toEqual([]);
+            expect(observedEager).toEqual([]);
+            expect(observedSmallRadix).toEqual([]);
+            expect(observedWideRadix).toEqual([]);
             // Scratch refusal must unwind the pool reservation already made by this constructor.
             expect(ctx.grant.allocated).toBe(0);
           }

@@ -1,39 +1,30 @@
 /**
- * Lowering: the bridge from the existing SQL front end to the new core's typed IR (ir/ir.ts).
- * Owner: planner-lowering track (B6). Consumers: the owner (B5) calls it; the executor (B4) runs
- * what it returns and compiles `lowerTableRules`' output; nothing else.
+ * Lowering: translates compiled SQL statements into typed physical IR (`ir/ir.ts`).
+ * The owner calls it; the executor runs what it returns and compiles `lowerTableRules`' output.
  *
  * ## One call per statement text
  * `lower(text, context)` runs the whole front end and returns a `LoweredStatement`. Steps, all
- * synchronous, all over `context.catalog` (access/catalog.ts, the only catalog contract, R1):
- * 1. **Parse** under `compileWithDeclaredTypes` (engine/query.ts): `compileStatement`. The
- *    parser then records each numeric column's and CAST target's declared width (C5).
- * 2. **Catalog passes** (lower/frontend.ts), in `MinnowDatabase.#applyCatalogRewrites`' order,
- *    each catalog fact read from `CatalogView`: `foldIdentifierCase`, `expandRowReferences`,
+ * synchronous, all over `context.catalog` (access/catalog.ts, the only catalog contract):
+ * 1. **Parse**: `compileStatement` (engine/query.ts), which records each numeric column's and
+ *    CAST target's declared width.
+ * 2. **Catalog passes** (lower/frontend.ts), each catalog fact read from `CatalogView`: `foldIdentifierCase`, `expandRowReferences`,
  *    `expandViewSources` (view bodies parsed under the same scope),
  *    `extendGroupByWithKeyDependents`, `bindPendingSelectShapes`, `mergeJoinColumns`,
  *    `expandSourceColumnAliases`, `expandNaturalJoins`, then `optimizePlan` (with the
- *    decorrelator) over `qualifyCorrelatedReferences`. Not run: key forwarding (gone),
- *    domain-literal normalization and the timestamp-text / integer-division annotations (types
- *    decide them), sequence-name resolution (lowering reads `CatalogView.sequences`).
- * 3. **Shape passes**: `prepareColumnarShape` (engine/query.ts), the passes
- *    `createPreparedColumnarQuery` runs: wildcards, column aliases, grouped references,
- *    `validateGrouping`.
+ *    decorrelator) over `qualifyCorrelatedReferences`.
+ * 3. **Shape passes**: `prepareColumnarShape` (engine/query.ts): wildcards, column aliases,
+ *    grouped references, `validateGrouping`.
  * 4. **Typing.** Every expression gets its `PhysicalType` by PostgreSQL's rules: columns from the
  *    catalog, integer literals int4 → int8 → numeric by magnitude, placeholders from their
  *    position (or `context.parameterTypes`), operator and function overloads resolved against
  *    the executor's kernel signatures, implicit casts made explicit (`cast` nodes).
- * 5. **IR construction** (INVENTORY.md maps each front-end construct to its operator), join
- *    ordering by the cost model (lower/from.ts over lower/statistics.ts), access paths
- *    (lower/access-path.ts), parameter slots, init plans, mark joins, `apply`.
+ * 5. **IR construction**, join ordering by the cost model (lower/from.ts over
+ *    lower/statistics.ts), access paths (lower/access-path.ts), parameter slots, init plans, mark joins, `apply`.
  * 6. **Descriptors**: result columns (lower/result.ts), read and write sets, statistics basis.
  *
  * The front end's semantics are kept, not re-derived: where it rewrote SQL (decorrelation, view
  * expansion, NATURAL/USING, GROUP BY key dependents) lowering receives the rewritten form and
- * never undoes it. What the front end does at execution today (subquery resolution during
- * preparation, `bindPlan`, `chooseJoinOrder`, prepared templates, `resolveStatementDatetimes`,
- * `withTiesPlan`, `annotateAvgArgumentScales`, `inferResultColumnDomains`) is replaced by the IR
- * and is not called.
+ * never undoes it.
  *
  * ## Contract
  * - **Pure and synchronous.** No I/O, no awaits, no clock, no randomness: equal inputs give equal
@@ -46,7 +37,7 @@
  *   plans is the owner's to bound.
  * - **Errors.** `lower` throws only `PlanningError` (a SQL error with PostgreSQL's SQLSTATE:
  *   42601 syntax, 42P01 relation, 42703 column, 42883 function or operator, 42704 type, …) and
- *   `UnsupportedPlanError` (0A000, a construct the new core does not translate yet). Front-end
+ *   `UnsupportedPlanError` (0A000, a construct Minnow does not translate yet). Front-end
  *   failures are translated (errors.ts `frontEndError`): the original is the `cause`, and a parse
  *   error keeps its `position`. Neither leaves state behind.
  * - **Cancellation.** None: lowering is bounded and synchronous.
@@ -54,7 +45,7 @@
 import type { CatalogChange, CatalogView, TableDef } from "../access/catalog.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import type { ExecutorCosts } from "../ir/costs.js";
-import type { PhysicalPlan } from "../ir/ir.js";
+import type { PhysicalPlan, ScalarExpr } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import type { PhysicalType } from "../types.js";
 import type { NotParameterizable, ParameterizedPlan, ParameterizedText } from "./parameterize.js";
@@ -66,6 +57,8 @@ export interface LoweringContext {
   readonly catalog: CatalogView;
   readonly statistics: PlanningStatistics;
   readonly costs: ExecutorCosts;
+  /** The memory cap of the database: a plan with more operators needs more (lower/page-first.ts). */
+  readonly capBytes?: number;
   /**
    * Placeholder types fixed by the client (a typed prepare), `$1` first; a null or missing entry
    * is inferred from the placeholder's position, as PostgreSQL infers it. A placeholder whose
@@ -78,7 +71,7 @@ export interface LoweringContext {
 export type LoweredRowLocking = "none" | "keyShare" | "share" | "noKeyUpdate" | "update";
 
 interface LoweredBase {
-  /** B5 refuses a query with any non-none intent in READ ONLY (25006), before executing it. */
+  /** The owner refuses a query with any non-none intent in READ ONLY (25006), before executing it. */
   readonly rowLocking: LoweredRowLocking;
   readonly kind: StatementKind;
   readonly text: string;
@@ -117,7 +110,7 @@ export interface LoweredQuery extends LoweredPlanned {
   /**
    * The plan reads at most a few rows by key: its only data access is `keyLookup` with constant
    * or parameter keys (no scan, join, aggregate or sort; no sequence call). The owner tries
-   * `runNow` for these (ruling R6).
+   * `runNow` for these.
    */
   readonly pointRead: boolean;
 }
@@ -143,6 +136,22 @@ export interface LoweredDdl extends LoweredBase {
    * for every other DDL.
    */
   readonly followUp: string | null;
+  /**
+   * The default of the column `change` adds, still to be computed when it is not a literal: the
+   * owner stores its value as the column's `missing` before it applies `change`
+   * (owner/added-default.ts). Whoever applies `change` without it leaves existing rows NULL.
+   */
+  readonly added?: AddedDefault;
+}
+
+export interface AddedDefault {
+  /** The added column: its position in `change.table.columns`, and its name. */
+  readonly column: number;
+  readonly name: string;
+  /** Its default, assignment-cast to the column's type. Parameter slot 0 is the clock. */
+  readonly expr: ScalarExpr;
+  /** Each row needs a value of its own: only a table without rows can take it. */
+  readonly volatile: boolean;
 }
 
 export interface LoweredTransactionControl extends LoweredBase {
@@ -167,12 +176,12 @@ export interface LoweredTransactionControl extends LoweredBase {
   readonly modeItems: readonly TransactionModeItem[];
   /**
    * `modes.readOnly === true` on BEGIN / START TRANSACTION and SET TRANSACTION: the owner pins a
-   * snapshot and takes no writer slot (ruling R11.2). False otherwise, READ WRITE included.
+   * snapshot and takes no writer slot. False otherwise, READ WRITE included.
    */
   readonly readOnly: boolean;
 }
 
-/** One transaction instruction, retained in written order for B5's admission checks. */
+/** One transaction instruction, retained in written order for the owner's admission checks. */
 export type TransactionModeItem =
   | { readonly kind: "access"; readonly value: "readOnly" | "readWrite" }
   | { readonly kind: "isolation"; readonly value: NonNullable<TransactionModes["isolation"]> }
@@ -212,8 +221,8 @@ export interface Lowerer {
   /** Lowers one SQL statement (see the module comment). */
   lower(text: string, context: LoweringContext): LoweredStatement;
   /**
-   * A batch write as a `modify` plan whose input is the client's rows (IR request 3 in
-   * INVENTORY.md, an `input` relation typed as the named columns): insert fills omitted columns
+   * A batch write as a `modify` plan whose input is the client's rows (an `input`
+   * relation typed as the named columns): insert fills omitted columns
    * with their defaults and computes generated columns; upsert conflicts on the primary key and
    * updates the supplied columns; update and delete find rows by primary key, which `names` must
    * include. Cached by the owner per (shape, catalog version).
@@ -222,26 +231,21 @@ export interface Lowerer {
   /**
    * The table's CHECK conditions, generated columns and defaults (`nextval` for SERIAL and
    * IDENTITY) lowered from the catalog's SQL text, for `compileTableRules(table, catalog.version,
-   * expressions)` (exec/rules.ts, ruling R14.3). The owner caches the result per (table id,
+   * expressions)` (exec/rules.ts). The owner caches the result per (table id,
    * catalog version) with the compiled rules. Throws `PlanningError` if stored text no longer
    * types against the table (a catalog bug: DDL validated it).
    */
   lowerTableRules(table: TableDef, catalog: CatalogView): TableRuleExpressions;
-  /**
-   * A table declared through the schema DSL (`CreateTableInput`, engine/catalog-mutations.ts),
-   * as the `createTable` change SQL's CREATE TABLE would give (additive, Phase 2). The DSL names
-   * no SQL types: `column.integer()` is INTEGER and `column.number()` DOUBLE PRECISION (R17.3).
-   */
   /**
    * Literal auto-parameterization for the plan cache (lower/parameterize.ts): the statement with
    * each integer or plain string literal that is the whole operand of `=` lifted into a trailing
    * placeholder, and the cache key texts differing only in those values share; null when there
    * is nothing to lift. Pure text work, no parse: cheap enough to run on every execution.
    */
-  parameterize(text: string): ParameterizedText | null;
+  parameterize(text: string, dmlValues?: boolean): ParameterizedText | null;
   /**
    * The plan every text with `parameterized.key` shares, or a NotParameterizable marker for the
-   * key. The plan cache rule (B5):
+   * key. The plan cache rule:
    * - look the key up first; a ParameterizedPlan runs with `bindParameterized(plan,
    *   parameterized, clientParameters)`, which refuses another key's text;
    * - a NotParameterizable marker under the key means: lower this text with `lower(text)` and
@@ -257,5 +261,10 @@ export interface Lowerer {
     parameterized: ParameterizedText,
     context: LoweringContext,
   ): ParameterizedPlan | NotParameterizable;
+  /**
+   * A table declared through the schema DSL (`CreateTableInput`, engine/catalog-mutations.ts),
+   * as the `createTable` change SQL's CREATE TABLE would give. The DSL names
+   * no SQL types: `column.integer()` is INTEGER and `column.number()` DOUBLE PRECISION.
+   */
   lowerSchemaTable(input: CreateTableInput, catalog: CatalogView): CatalogChange;
 }

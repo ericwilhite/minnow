@@ -1,4 +1,4 @@
-/** R4/pg_dump: a strict pin's sequence definition retains its emitted horizon until DROP is durable. */
+/** pg_dump semantics: a strict pin's sequence definition retains its emitted horizon until DROP is durable. */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

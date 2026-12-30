@@ -1,6 +1,6 @@
 /** REL_18_STABLE numeric.c: numeric_sum, numeric_avg, numeric_larger and numeric_smaller. */
-import { PGlite, protocol } from "@electric-sql/pglite";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { protocol } from "@electric-sql/pglite";
+import { beforeEach, expect, vi } from "vitest";
 import {
   createReach,
   WINDOW_DECIMAL_BOUNDARY_REACH,
@@ -12,6 +12,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { WindowOwner, WindowPage } from "../exec/window-owner.js";
 import type { StreamHost, StreamSpec } from "../exec/window-stream.js";
 import { oracleRows } from "./differential-adapter.js";
+import { ownPglite } from "./own-pglite.test-support.js";
 import { StorageCore } from "./storage-core.js";
 
 type WindowModule = typeof import("../exec/window.js");
@@ -47,13 +48,9 @@ vi.mock("../exec/window.js", async (loadOriginal) => {
   };
 });
 
-let pg: PGlite;
-beforeAll(async () => {
-  pg = new PGlite();
-  await pg.waitReady;
-}, 60000);
-afterAll(async () => {
-  await pg.close();
+const { pg, it } = ownPglite();
+beforeEach(() => {
+  Object.assign(route, { threshold: 1, retiredGroups: 0 });
   route.operators.length = 0;
 });
 

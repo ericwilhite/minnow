@@ -3,20 +3,26 @@
  * conjunct narrowing (a later conjunct never sees a rejected row), null predicates rejected, empty
  * batches skipped, and incoming transfers held until downstream readiness.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ScalarExpr } from "../ir/ir.js";
+import type { PhysicalType } from "../types.js";
 import type { Batch, FlatVector } from "../vector/vector.js";
 import { FilterOperator, ProjectOperator, conjuncts } from "./filter.js";
+import type { SlicedEvalNode } from "./kernels/json.js";
 import { OutputArena } from "./kernels/vectors.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
+import { ensureRowExpressionHost, isRowSuspension, RowRequest } from "./row-expr-host.js";
 import {
   BOOL,
   I32,
+  TEXT,
   UNCHARGED,
   call,
   cmp,
   col,
   lit,
   numbers,
+  texts,
   valueAt,
 } from "./kernels/test-support.js";
 import {
@@ -79,12 +85,12 @@ class Collect implements Operator {
   }
 }
 
-/** A frozen task clock for runs expected to be synchronous (R23.5). */
+/** A frozen task clock for runs expected to be synchronous. */
 const FROZEN = { now: () => 0 };
 
 describe("filter and project", () => {
   // Runs expected synchronous use a frozen clock (`FROZEN`): only a real Promise can make them
-  // async, whatever the worker's task clock says (ruling R23.5).
+  // async, whatever the worker's task clock says.
   it("flattens nested ANDs into conjuncts", () => {
     const a = cmp(">", col(0, I32), int(1));
     expect(conjuncts(and(a, and(a, a)))).toHaveLength(3);
@@ -181,6 +187,64 @@ describe("filter and project", () => {
     expect(transfers.released).toBe(2);
   });
 
+  it.each([
+    [64 << 10, 10_000],
+    [16 << 10, 5_000],
+  ])(
+    "borrows for many rows at once where no memory is free (at most %i bytes)",
+    async (lendable, wide) => {
+      const rows = Array.from({ length: 300 }, (_, k) =>
+        k === 150 ? "w".repeat(wide) : `row ${String(k)} ${"x".repeat(100)}`,
+      );
+      let used = 0;
+      let room = Infinity;
+      const loans: number[] = [];
+      const seen: unknown[] = [];
+      const charge = {
+        allocate: (bytes: number) => used + bytes <= room && ((used += bytes), true),
+        free: (bytes: number) => {
+          used -= bytes;
+        },
+      };
+      const arena = new OutputArena(charge, 512);
+      const project = new ProjectOperator(
+        [call("upper", TEXT, col(0, TEXT)), call("lower", TEXT, col(0, TEXT))],
+        { arena, params: { slots: [] }, input: [TEXT] },
+        {
+          push: ({ columns: [upper, lower], selection, length }) => {
+            for (let k = 0; k < (selection?.count ?? length); k++) {
+              const row = selection?.rows[k] ?? k;
+              if (upper && lower)
+                seen.push(`${String(valueAt(upper, row))}${String(valueAt(lower, row))}`);
+            }
+            return "ready";
+          },
+          ready: () => Promise.resolve(),
+          finish: () => undefined,
+          abort: () => undefined,
+        },
+        {
+          available: () => 0,
+          signal: new AbortController().signal,
+          grow: (bytes) => {
+            if (bytes > lendable) return Promise.reject(new MemoryAdmissionError("rows", bytes, 0));
+            loans.push(bytes);
+            room += bytes;
+            return Promise.resolve({ bytes, repay: () => void (room -= bytes) });
+          },
+        },
+      );
+      // What the expressions keep is theirs; from here on there is only what is borrowed.
+      const kept = (room = used);
+      project.push({ length: rows.length, selection: null, columns: [texts(rows)] });
+      await project.ready();
+      expect(seen).toEqual(rows.map((row) => row.toUpperCase() + row.toLowerCase()));
+      expect({ used, room }).toEqual({ used: kept, room: kept });
+      // Where the large loan is refused, the rows go one by one: two loans each, one an expression.
+      expect(loans.length).toBeLessThanOrEqual(lendable === 64 << 10 ? 40 : 2 * rows.length);
+    },
+  );
+
   it("reads parameters bound after compilation", () => {
     const params = { slots: [numbers(I32, [3])] as FlatVector[] };
     const sink = new Collect();
@@ -193,5 +257,114 @@ describe("filter and project", () => {
     params.slots = [numbers(I32, [0])];
     void drive(source([[1, 5]]), filter, undefined, FROZEN);
     expect(sink.rows).toEqual([[5], [1], [5]]);
+  });
+
+  it("discards a suspended row-expression generator on retire (kills q6-suspended-job-not-discarded)", () => {
+    const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 8);
+    const host = ensureRowExpressionHost(arena);
+    let discarded = false;
+    const node: SlicedEvalNode = {
+      *run() {
+        try {
+          yield;
+          return numbers(I32, [1]);
+        } finally {
+          discarded = true;
+        }
+      },
+      reset() {
+        // No state to reset in this stub node.
+      },
+      discard(job) {
+        job.return(numbers(I32, [1]));
+      },
+    };
+    host.memory(node);
+    let caught: unknown;
+    const previous = host.beginSuspendable();
+    try {
+      host.evaluate(node, { length: 1, selection: null, columns: [] }, null);
+    } catch (error) {
+      caught = error;
+    } finally {
+      host.endSuspendable(previous);
+    }
+    expect(isRowSuspension(caught)).toBe(true);
+    expect(discarded).toBe(false);
+    host.retire();
+    expect(discarded).toBe(true);
+    arena.close();
+  });
+
+  it("stops delivery if FilterOperator is aborted before resumeAsync resolves (kills q6-filter-resume-ignores-abort)", async () => {
+    const JSONB: PhysicalType = { kind: "json", binary: true };
+    const arena = new OutputArena({ allocate: () => true, free: () => undefined }, 8);
+    const host = ensureRowExpressionHost(arena);
+    const enc = new TextEncoder();
+    const doc = enc.encode('{"a": 1}');
+    const colVec: FlatVector = {
+      form: "flat",
+      type: JSONB,
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: doc, offsets: new Int32Array([0, doc.length]) },
+    };
+    const batch = { length: 1, selection: null, columns: [colVec, colVec] };
+    let pushed = 0;
+    const sink: Operator = {
+      push: () => {
+        pushed++;
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const filter = new FilterOperator(
+      {
+        op: "call",
+        fn: "jsonb_contains",
+        args: [
+          { op: "column", index: 0, type: JSONB },
+          { op: "column", index: 1, type: JSONB },
+        ],
+        type: BOOL,
+      },
+      { arena, input: [JSONB, JSONB], params: { slots: [] } },
+      sink,
+      host,
+    );
+    const origEval = host.evaluate.bind(host);
+    let suspendedOnce = false;
+    vi.spyOn(host, "evaluate").mockImplementation((node, evalBatch, rows) => {
+      if (!suspendedOnce && host.volatileEpoch > 0 && !host.replaying) {
+        suspendedOnce = true;
+        const req = new RowRequest(node);
+        req.batch = evalBatch;
+        req.rows =
+          rows === null
+            ? null
+            : { rows: new Uint16Array(rows.rows.subarray(0, rows.count)), count: rows.count };
+        req.job = null;
+        throw req;
+      }
+      return origEval(node, evalBatch, rows);
+    });
+    const origResume = host.resumeAsync.bind(host);
+    const lateAbort = new Error("late abort after resume");
+    vi.spyOn(host, "resumeAsync").mockImplementation(async (req, fn) => {
+      const out = await origResume(req, fn);
+      filter.abort(lateAbort);
+      return out;
+    });
+    try {
+      const res = filter.push(batch);
+      expect(res).toBe("blocked");
+      await expect(filter.ready()).rejects.toThrow("late abort after resume");
+      expect(pushed).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      arena.close();
+    }
   });
 });

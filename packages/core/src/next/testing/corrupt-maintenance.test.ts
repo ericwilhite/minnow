@@ -32,7 +32,7 @@ import {
   rules,
 } from "../write/test-support.js";
 
-/** The ordinary R25 composition, with no debug full-walk audit. No storage implementation is
+/** Standard extent-list composition, with no debug full-walk audit. No storage implementation is
  * replaced. Defer initial maintenance only to make its explicit first consuming step observable. */
 async function open(
   backend: StorageBackend,

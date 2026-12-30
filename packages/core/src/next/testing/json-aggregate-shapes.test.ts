@@ -3,11 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import {
-  createReach,
-  JSON_AGGREGATE_TYPED_REACH,
-  JSON_AGGREGATE_ERROR_REACH,
-} from "../../testing/reach.js";
+import { createReach, JSON_AGGREGATE_TYPED_REACH } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 let pg: PGlite, core: StorageCore;
@@ -139,62 +135,44 @@ async function outcome(sql: string, pgSide: boolean): Promise<unknown> {
     };
   }
 }
-it.each(seedsFor("next-json-aggregate-errors", [0xb70e, 0xb70f]))(
-  "matches ordered NULL-key, duplicate and conversion precedence (seed %i)",
-  async (seed) => {
-    const reach = createReach<string>(
-      "JSON aggregate transition errors",
-      JSON_AGGREGATE_ERROR_REACH,
-    );
-    await fc.assert(
-      fc.asyncProperty(
-        fc.boolean(),
-        fc.boolean(),
-        fc.boolean(),
-        fc.integer({ min: -1, max: 4 }),
-        fc.integer({ min: -1, max: 4 }),
-        fc.boolean(),
-        fc.boolean(),
-        async (binary, unique, strict, nullAt, badAt, desc, allNull) => {
-          reach.beginHistory();
-          const fn =
-            (binary ? "jsonb_object_agg" : "json_object_agg") +
-            (unique ? "_unique" : "") +
-            (strict ? "_strict" : "");
-          const rows = Array.from(
-            { length: 5 },
-            (_, i) =>
-              `(${String(i)},${i === nullAt ? "NULL::text" : quote(String(i % 2))},${i === badAt ? quote('["\\u0000"]') + "::json" : allNull || i % 2 === 0 ? "NULL::json" : "'1'::json"})`,
-          ).join(",");
-          const sql = `SELECT ${fn}(k,v ORDER BY n ${desc ? "DESC" : "ASC"})::text j FROM(VALUES ${rows})t(n,k,v)`;
-          expect(await outcome(sql, false), sql).toEqual(await outcome(sql, true));
-          reach.reach(binary ? "JSONB" : "JSON");
-          if (unique) reach.reach("unique");
-          if (strict) reach.reach("strict");
-          if (allNull && unique && strict && badAt === -1)
-            reach.reach("duplicate omitted NULL values");
-          if (nullAt >= 0) reach.reach("NULL key");
-          if (badAt >= 0 && binary) reach.reach("value conversion");
-          reach.reach(desc ? "descending" : "ascending");
-          reach.reach("PG SQLSTATE");
-        },
-      ),
-      {
-        seed,
-        numRuns: 32,
-        examples: [
-          [false, true, true, -1, -1, false, true],
-          [true, true, true, -1, -1, false, true],
-          [true, false, false, 0, 4, false, false],
-          [true, false, false, 4, 0, false, false],
-          [true, false, false, 0, 4, true, false],
-        ],
-      },
-    );
-    reach.assertReached();
-  },
-  120000,
-);
+/** Every subset of `choices`, as a record of booleans. */
+function* switches<K extends string>(...choices: K[]): Generator<Record<K, boolean>> {
+  for (let bits = 0; bits < 1 << choices.length; bits++)
+    yield Object.fromEntries(choices.map((name, at) => [name, (bits & (1 << at)) !== 0])) as Record<
+      K,
+      boolean
+    >;
+}
+
+it("raises the error PostgreSQL meets first: NULL key, repeated key or value conversion", async () => {
+  for (const { binary, unique, strict, descending, allNull } of switches(
+    "binary",
+    "unique",
+    "strict",
+    "descending",
+    "allNull",
+  )) {
+    const fn =
+      (binary ? "jsonb_object_agg" : "json_object_agg") +
+      (unique ? "_unique" : "") +
+      (strict ? "_strict" : "");
+    for (let nullAt = -1; nullAt < 5; nullAt++)
+      for (let badAt = -1; badAt < 5; badAt++) {
+        const rows = Array.from({ length: 5 }, (_, i) => {
+          const key = i === nullAt ? "NULL::text" : quote(String(i % 2));
+          const value =
+            i === badAt
+              ? `${quote('["\\u0000"]')}::json`
+              : allNull || i % 2 === 0
+                ? "NULL::json"
+                : "'1'::json";
+          return `(${String(i)},${key},${value})`;
+        }).join(",");
+        const sql = `SELECT ${fn}(k,v ORDER BY n ${descending ? "DESC" : "ASC"})::text j FROM(VALUES ${rows})t(n,k,v)`;
+        expect(await outcome(sql, false), sql).toEqual(await outcome(sql, true));
+      }
+  }
+}, 120000);
 
 it("keeps LIMIT demand, record provenance and empty correlated defaults", async () => {
   const cases = [

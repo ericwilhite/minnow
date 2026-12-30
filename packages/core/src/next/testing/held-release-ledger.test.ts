@@ -4,10 +4,9 @@
  * staged writer's memtables and staging pins, a rollback's memtables, a dropped table's state, a
  * merge's inputs) states its bytes, and an older reader's `exclusiveBytes` adds those it alone
  * keeps: a statement waiting for memory counts them among its own holdings (GOVERNOR-WAIT-POLICY
- * point 5). Law: what the reader is told it keeps is what closing it returns, no less (#82 round 6
- * review, P1: a flush left out its memtables' staging pins, 338 B each, and a phase that could
- * never fit waited on them) and no more (P2: a rollback reported each staged memtable twice, 894 B
- * a memtable over).
+ * point 5). Law: what the reader is told it keeps is what closing it returns, no less
+ * (including a flush's memtable staging pins, 338 B each, so a phase that cannot fit does not
+ * wait on them) and no more (a rollback must not report a staged memtable twice, 894 B over).
  *
  * For each scenario, one reader older than the release is the only one left; closing it must
  * return, in the writer's actual allocations, exactly what it reported.

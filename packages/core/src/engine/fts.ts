@@ -1,33 +1,11 @@
-/** Shipped-engine representation adapter and bounded compilation cache; semantics live in the shared leaf. */
-export * from "../full-text/semantics.js";
-import * as shared from "../full-text/semantics.js";
 import { MAX_CACHEABLE_TEXT_CHARACTERS } from "./cache-limits.js";
 import { MAX_FTS_QUERY_TERMS } from "../full-text/limits.js";
-import { externalSqlDomainValue, fullTextDomainText } from "./sql-domains.js";
-import { tokenizeQuery, type FtsQueryTerm, type FtsStats } from "../full-text/semantics.js";
-
-export function renderDocumentValue(value: unknown): string | undefined {
-  const domainText = fullTextDomainText(value);
-  return domainText ?? shared.renderDocumentValue(externalSqlDomainValue(value));
-}
-export function ftsMatchTruth(
-  terms: readonly FtsQueryTerm[],
-  values: Iterable<unknown>,
-): boolean | null {
-  return shared.ftsMatchTruth(terms, values, renderDocumentValue);
-}
-export function ftsBm25Row(
-  terms: readonly FtsQueryTerm[],
-  values: Iterable<unknown>,
-  stats: FtsStats,
-): number | null {
-  return shared.ftsBm25Row(terms, values, stats, renderDocumentValue);
-}
+import { tokenizeQuery, type FtsQueryTerm } from "../full-text/semantics.js";
 
 const queryTermsCache = new Map<string, FtsQueryTerm[]>();
 
-/** Tokenized query terms with the same bounded caching scheme as the LIKE pattern cache. */
-export function cachedQueryTerms(query: string): FtsQueryTerm[] {
+/** Tokenized query terms with a bounded compilation cache. */
+function cachedQueryTerms(query: string): FtsQueryTerm[] {
   const cached = queryTermsCache.get(query);
   if (cached !== undefined) return cached;
   const terms = tokenizeQuery(query);
@@ -37,7 +15,7 @@ export function cachedQueryTerms(query: string): FtsQueryTerm[] {
   return terms;
 }
 
-/** Compile-time validation shared by the SQL parser and the DSL expression builder. */
+/** Compile-time validation shared by the SQL parser. */
 export function validateFtsQuery(query: string): void {
   if (cachedQueryTerms(query).length > MAX_FTS_QUERY_TERMS) {
     throw new TypeError(`Full-text queries support at most ${String(MAX_FTS_QUERY_TERMS)} terms`);

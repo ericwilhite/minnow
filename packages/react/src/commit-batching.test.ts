@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /**
- * One commit, one render: a live sweep delivers every changed query for a commit together,
+ * One commit, one render: the changed results of a commit come together (live-queries.mdx),
  * so a component reading several queries never renders a state where some reflect the commit
  * and others do not — the rekey case, where a form and a list would otherwise disagree on a key.
  */
@@ -8,163 +8,19 @@ import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
-import { connectNativeWorkerClient } from "@minnowdb/core/client";
+import { connectWorkerClient } from "@minnowdb/core/client";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
-import { installNativeOwnerWorker, type NativeWorkerScope } from "@minnowdb/core/worker/memory";
 import { useLiveQuery } from "./index.js";
+import { createWorkerFixture, until } from "./worker-fixture.test.fixture.js";
 
 interface Row {
   readonly id: string;
 }
 
-async function until(check: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
-    if (check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("timed out");
-}
-
-function createWorkerFixture(): {
-  createOwnerWorker: () => Worker;
-  locks: LockManager;
-} {
-  interface Held {
-    release: () => void;
-    steal: (error: Error) => void;
-  }
-  interface Waiter {
-    grant: () => void;
-    reject: (error: Error) => void;
-  }
-  const held = new Map<string, Held>();
-  const queues = new Map<string, Waiter[]>();
-  const abortError = (message: string): Error => {
-    const error = new Error(message);
-    error.name = "AbortError";
-    return error;
-  };
-  const next = (name: string): void => {
-    const queue = queues.get(name);
-    if (!queue || queue.length === 0) return;
-    const waiter = queue.shift();
-    if (!waiter) return;
-    if (queue.length === 0) queues.delete(name);
-    waiter.grant();
-  };
-  const locks = {
-    request: <T>(
-      name: string,
-      optionsOrCallback: LockOptions | LockGrantedCallback<T>,
-      maybeCallback?: LockGrantedCallback<T>,
-    ): Promise<T> => {
-      const options = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
-      const callback = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
-      if (!callback) return Promise.reject(new Error("missing callback"));
-      if (options.signal?.aborted) return Promise.reject(abortError("aborted"));
-      return new Promise<T>((resolve, reject) => {
-        const run = () => {
-          let released = false;
-          let stolen: ((error: Error) => void) | null = null;
-          const release = () => {
-            if (released) return;
-            released = true;
-            if (held.get(name)?.release === release) held.delete(name);
-            next(name);
-          };
-          held.set(name, {
-            release,
-            steal: (error) => {
-              stolen?.(error);
-              released = true;
-            },
-          });
-          stolen = (error) => reject(error);
-          Promise.resolve()
-            .then(() => callback({ name, mode: options.mode ?? "exclusive" }))
-            .then(
-              (value) => {
-                if (!released) {
-                  release();
-                  resolve(value);
-                }
-              },
-              (error: unknown) => {
-                if (!released) {
-                  release();
-                  reject(error instanceof Error ? error : new Error(String(error)));
-                }
-              },
-            );
-        };
-        const current = held.get(name);
-        if (!current) {
-          run();
-          return;
-        }
-        if (options.steal) {
-          held.delete(name);
-          current.steal(abortError("stolen"));
-          run();
-          return;
-        }
-        if (options.ifAvailable) {
-          Promise.resolve(callback(null)).then(resolve, reject);
-          return;
-        }
-        const queue = queues.get(name) ?? [];
-        const waiter: Waiter = { grant: run, reject };
-        queue.push(waiter);
-        queues.set(name, queue);
-        options.signal?.addEventListener(
-          "abort",
-          () => {
-            const idx = queue.indexOf(waiter);
-            if (idx >= 0) {
-              queue.splice(idx, 1);
-              reject(abortError("aborted"));
-            }
-          },
-          { once: true },
-        );
-      });
-    },
-    query: async () => ({
-      held: [...held.keys()].map((name) => ({ name, mode: "exclusive" as const })),
-      pending: [...queues.entries()].flatMap(([name, q]) =>
-        q.map(() => ({ name, mode: "exclusive" as const })),
-      ),
-    }),
-  } as unknown as LockManager;
-
-  const createOwnerWorker = (): Worker => {
-    let listener: ((event: { data: unknown }) => void) | null = null;
-    const scope: NativeWorkerScope = {
-      onmessage: null,
-      postMessage: (data) => queueMicrotask(() => listener?.({ data })),
-    };
-    const service = installNativeOwnerWorker(scope, () => new MemoryBackend(), {}, { locks });
-    return {
-      get onmessage() {
-        return listener;
-      },
-      set onmessage(value: typeof listener) {
-        listener = value;
-      },
-      onerror: null,
-      postMessage: (data: unknown, transfer: Transferable[] = []) => {
-        const copy = structuredClone(data, { transfer });
-        queueMicrotask(() => scope.onmessage?.({ data: copy }));
-      },
-      terminate: () => {
-        void service.close();
-      },
-    } as unknown as Worker;
-  };
-  return { createOwnerWorker, locks };
-}
-
 type Database = Pick<MinnowDatabase, "execute" | "liveQuery">;
+
+/** Results that are ready 200 ms after the first of their commit come later (live-queries.mdx). */
+const turnsWithin = (ms: number): number => 1 + Math.floor(ms / 200);
 
 async function rendersOnce(database: Database): Promise<void> {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
@@ -189,30 +45,57 @@ async function rendersOnce(database: Database): Promise<void> {
   root.render(createElement(View));
   await until(() => renders.at(-1) === "o:1|o:1,o:1");
   const before = renders.length;
+  const start = performance.now();
   await database.execute("UPDATE orders SET id = '900' WHERE id = 'o:1'");
   await until(() => renders.at(-1) === "900|900,900");
-  // Both live queries converge to the cascaded rekey automatically without manual refresh.
-  const after = renders.slice(before);
-  expect(after.at(-1)).toBe("900|900,900");
-  expect(after.length).toBeLessThanOrEqual(2);
+  expect(renders.length - before).toBeLessThanOrEqual(turnsWithin(performance.now() - start));
   root.unmount();
   await form.close();
   await list.close();
 }
 
+/** A page of many live queries: one render for each commit that changes them all. */
+async function manyRenderOnce(database: Database): Promise<void> {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+  await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)");
+  await database.execute("INSERT INTO items SELECT i, 0 FROM generate_series(1, 14) AS g(i)");
+  const queries = Array.from({ length: 14 }, (_, at) =>
+    database.liveQuery<{ n: number }>("SELECT n FROM items WHERE id = $1", [at + 1]),
+  );
+  const renders: string[] = [];
+  function View(): ReturnType<typeof createElement> {
+    const shown = queries.map((query) => useLiveQuery(query).rows[0]?.n ?? "-");
+    renders.push(shown.join(""));
+    return createElement("span");
+  }
+  const root = createRoot(document.createElement("div"));
+  root.render(createElement(View));
+  await until(() => renders.at(-1) === "0".repeat(14));
+  for (let n = 1; n <= 3; n++) {
+    renders.length = 0;
+    const start = performance.now();
+    await database.execute("UPDATE items SET n = n + 1");
+    await until(() => renders.at(-1) === String(n).repeat(14));
+    expect(renders.length).toBeLessThanOrEqual(turnsWithin(performance.now() - start));
+  }
+  root.unmount();
+  for (const query of queries) await query.close();
+}
+
 describe("commit batching", () => {
-  it("renders a rekey without inconsistent intermediate states", async () => {
+  it("renders once for a rekey, and once for fourteen queries", async () => {
     const db = await MinnowDatabase.open({ backend: new MemoryBackend() });
     try {
       await rendersOnce(db);
+      await manyRenderOnce(db);
     } finally {
       await db.close();
     }
   });
 
-  it("renders it consistently through a worker client too", async () => {
+  it("does so through a worker client too", async () => {
     const { createOwnerWorker, locks } = createWorkerFixture();
-    const client = connectNativeWorkerClient({
+    const client = connectWorkerClient({
       database: "react-commit-batching",
       locks,
       createOwnerWorker,
@@ -229,6 +112,7 @@ describe("commit batching", () => {
     try {
       await client.ready();
       await rendersOnce(client);
+      await manyRenderOnce(client);
     } finally {
       await client.close();
     }

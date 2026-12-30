@@ -1,5 +1,5 @@
 /**
- * The knot check's cache (#77 perf, `Governor.#knotInputs`): a drain that serves nothing skips the
+ * The knot check's cache (`Governor.#knotInputs`): a drain that serves nothing skips the
  * safety order when its inputs are those of the last check that found no knot. Each input the
  * order reads must be one the cache compares: here a knot forms through one input alone, nothing
  * queued or released, and the next drain must find it and refuse its youngest member (53200).
@@ -90,7 +90,7 @@ it("finds a knot formed by the permanent holdings alone", async () => {
   expect(g.usedBytes).toBe(0);
 });
 
-it("finds a knot formed by a member's retained input alone (#71 r8)", async () => {
+it("finds a knot formed by a member's retained input alone", async () => {
   const g = new Governor(20 * M);
   const A = await take(g, "A", 4 * M);
   const B = await take(g, "B", 4 * M);
@@ -205,9 +205,8 @@ it("finds a knot formed by what a queued job returns alone", async () => {
   expect(g.usedBytes).toBe(0);
 });
 
-// The #77 r4 review's finding 3: K1 (the knot cache blind to placements) is reachable through
-// the governor API, and under K1 it is a stall ("stall": no request can ever be served, and
-// production has no watchdog). Placing owners are never cached (finding 1), so it cannot recur.
+// A knot cache blind to placements is reachable through the governor API and stalls
+// (no request can ever be served, and production has no watchdog). Placing owners are never cached.
 //
 // Law: memory/README.md "Knots" (a knot no finite holder's release can untie is refused, its
 // youngest member, at once; never a wait that cannot end); `LentHoldings.retainedIn` (the bound

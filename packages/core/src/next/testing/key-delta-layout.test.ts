@@ -1,5 +1,5 @@
 /**
- * A key delta holds what it charges whatever the process did before (#70 round 14).
+ * A key delta holds what it charges whatever the process did before.
  *
  * Law: memtable rule 2 (write/memtable.ts). A staged group's delta charges its arrays
  * (`KEY_DELTA_INITIAL_BYTES`) and their objects beside them (`KEY_DELTA_OBJECT_BYTES`); the replay

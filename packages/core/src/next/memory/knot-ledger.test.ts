@@ -1,5 +1,5 @@
 /**
- * The knot check's per-member reuse (`KnotLedger`, #77 r4): a member's part is read into the
+ * The knot check's per-member reuse (`KnotLedger`): a member's part is read into the
  * totals again only when its inputs change, and every input that changes what it keeps is one of
  * them. Two waiting statements fit beside each other until one member's inputs change (its kept
  * grant, its pin set, its pin space's version, its retained input); then neither can finish while

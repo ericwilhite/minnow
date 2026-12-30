@@ -3,6 +3,7 @@
  * owns a contiguous range of mixed-radix key IDs, so at most groupsPerPass possible tuples
  * can finish in it. The retained domains and scratch stay inside one admitted fixed budget.
  */
+import { noRoom } from "../errors.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import { BATCH_ROWS, type Selection, type FlatVector, type Vector } from "../../vector/vector.js";
@@ -10,7 +11,7 @@ import { IDENTITY } from "../kernels/vectors.js";
 import { GroupTable } from "./groups.js";
 import { nullConstant } from "../column-store.js";
 
-export const MAX_AGGREGATE_PASSES = 32;
+const MAX_AGGREGATE_PASSES = 32;
 export const GROUP_PROBE_BYTES = 1 << 20;
 export interface PartitionBounds {
   readonly rows: number;
@@ -76,7 +77,7 @@ export class GroupPartitionProbe {
         this.#tables.push(new GroupTable([type], this.#budget));
         const bytes = 4 * BATCH_ROWS;
         if (!this.#budget.allocate(bytes))
-          throw new RangeError("Group probe scratch was not admitted");
+          throw noRoom("aggregate", bytes, "a probe of the groups");
         this.#scratch += bytes;
         this.#ids.push(new Int32Array(BATCH_ROWS));
       }

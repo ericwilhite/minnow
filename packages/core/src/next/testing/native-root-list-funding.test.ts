@@ -1,4 +1,4 @@
-/** R25/root parse funding: one committed list may be borrowed only from its funded root. */
+/** Root parse funding: one committed extent list may be borrowed only from its funded root. */
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";

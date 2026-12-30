@@ -4,6 +4,7 @@ import { expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { MemoryOutputNeed } from "../access/snapshot.js";
+import { PageBudgetError } from "../page/reader.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { MemoryOutputs } from "./memory-output.js";
 
@@ -121,7 +122,17 @@ it.each(seedsFor("next-native-memory-outputs", [0xc431, 0xc432]))(
             reach.reach("reused");
             const large = need(type, rows * 2, payload * 2 + 1);
             allowed = false;
-            expect(() => outputs.prepare([large])).toThrow("Admitted memory output did not fit");
+            // Law (the errors reference): a refusal for memory has SQLSTATE 53200, so that a caller
+            // can make room and try again. `bytes` is what it must make room for.
+            let refusal: unknown;
+            try {
+              outputs.prepare([large]);
+            } catch (error) {
+              refusal = error;
+            }
+            expect(refusal).toBeInstanceOf(PageBudgetError);
+            expect(refusal).toMatchObject({ sqlState: "53200" });
+            expect((refusal as PageBudgetError).bytes).toBeGreaterThanOrEqual(large.bytes);
             expect(used).toBe(charged);
             expect(outputs.prepare([first])).toBe(a);
             reach.reach("refused-before-growth");

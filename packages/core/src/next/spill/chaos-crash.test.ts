@@ -8,7 +8,7 @@
  * second process recovers against it exactly as in the browser (root, every acknowledged log byte,
  * exact audit) and must not report a corruption.
  *
- * Reach (review B1-p2g finding 2) counts storage calls issued and not yet returned at the crash,
+ * Reach counts storage calls issued and not yet returned at the crash,
  * snapshotted at the crashing step (`SimDisk` `onCrash`): a call is counted once it has run, never
  * while it waits to start. The calls run at once and their results come back a task later, so
  * other lanes run in between.
@@ -299,7 +299,7 @@ describe("the concurrent storage workload under power loss at any physical step"
   }
 });
 
-describe("the sweep's reach counts calls that ran (review B1-p2g finding 2)", () => {
+describe("the sweep's reach counts calls that ran", () => {
   it("a call is counted from the moment it runs until its result is returned, never before", async () => {
     const calls = new IssuedCalls();
     const ran: string[] = [];

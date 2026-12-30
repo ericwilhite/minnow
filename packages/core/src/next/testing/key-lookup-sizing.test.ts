@@ -73,7 +73,7 @@ function groupsOf(ids: Iterable<number>): number {
 }
 
 /**
- * Compares both engines' rows (including order when requested) and counts group roots and
+ * Compares Minnow and PostgreSQL rows (including order when requested) and counts group roots and
  * execution column-reader opens. Sizing may read a root in a different reader than the fetch.
  */
 async function run(sql: string, params: readonly number[] = []) {
@@ -259,7 +259,14 @@ it.each(["sizing", "execution"] as const)(
     });
     const controller = new AbortController();
     try {
-      const query = core.execute("SELECT id, v, s FROM t WHERE id = 777", [], controller.signal);
+      // Plain point reads reuse the sizing cursor's locators without opening a second index
+      // cursor; a deferred-key lookup whose initPlan scans the table skips sizing pre-probe so
+      // IndexAccess opens an execution cursor directly and its cancellation is exercised.
+      const sql =
+        gatedRole === "sizing"
+          ? "SELECT id, v, s FROM t WHERE id = 777"
+          : "SELECT id, v, s FROM t WHERE id = (SELECT CASE WHEN count(*) >= 0 THEN 777 ELSE 777 END FROM t) ORDER BY v";
+      const query = core.execute(sql, [], controller.signal);
       await Promise.race([
         entered,
         query.then(() => {
@@ -278,7 +285,7 @@ it.each(["sizing", "execution"] as const)(
       release?.();
       await expect(query).rejects.toThrow();
       expect([counts.sizing, counts.execution, counts.closes]).toEqual(
-        gatedRole === "sizing" ? [1, 0, 1] : [1, 1, 2],
+        gatedRole === "sizing" ? [1, 0, 1] : [0, 1, 1],
       );
       expect(core.harness.governor.usedBytes).toBe(baseline);
     } finally {

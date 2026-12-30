@@ -5,7 +5,7 @@
  * 256 KiB, and a Firefox cursor over them read each one (bulk writes fell to ~3–10 MB/s); index
  * values are 16 bytes.
  *
- * ## Who trusts what (review B1-p2d findings 1 and 2)
+ * ## Who trusts what
  * - **Writes** select overlaps from the persisted index in lazy mode, or the resident
  *   `IntervalIndex` in eager mode. Only the owning session
  *   mutates it, inside its transactions, which run one at a time in call order (indexeddb.ts); a
@@ -25,7 +25,7 @@
  *   the index's: an orphan record or an entry without its record is `StoreCorruptionError`. It
  *   reads keys and 16-byte entries, never a record.
  *
- * ## Cost (finding 4)
+ * ## Cost
  * The in-memory index is blocks of at most `INDEX_BLOCK` entries under a directory (the block
  * array, searched by each block's last end), used by explicit eager loads: insert and delete are O(log n + block), plus
  * O(n / block) for the directory splice when a block splits, empties or merges (one in about
@@ -37,17 +37,17 @@
  * frees up.
  * Ordinary data/log open reads only the last index boundary. Reads and mutations select needed
  * records from the persisted index, so no per-record index remains resident. Full physical
- * integrity scans run in bounded pages during audit and test-build open (R25.5), without building
+ * integrity scans run in bounded pages during audit and test-build open, without building
  * a resident index. Scratch retains the explicit eager mode.
  *
- * ## Clearing (finding 3)
+ * ## Clearing
  * `clear` deletes every record fully inside its range with one range delete per store, then trims
  * the at most two records straddling its ends (the only record reads on a write path): no step,
  * recursion or callback per record.
  */
-import { StoreCorruptionError } from "./contract.js";
+import { StoreCorruptionError, type AuditTurn, type RangeRead } from "./contract.js";
 import type { CacheMemory } from "./extents.js";
-import type { IdbDatabaseLike, IdbKey, IdbTransactionLike } from "./idb-like.js";
+import type { IdbDatabaseLike, IdbKey, IdbRange, IdbTransactionLike } from "./idb-like.js";
 
 /** Records are at most this long (writes are split). */
 export const IDB_RECORD_BYTES = 256 * 1024;
@@ -70,9 +70,21 @@ export const LOAD_PAGE = 4096;
 export const SERIAL_READ_PAGE = 128;
 
 /**
+ * `readMany` holds at most this many native record bytes in flight: what one 1 MiB slab read can
+ * already hold (its own records and the two that straddle its ends).
+ */
+export const READ_MANY_BYTES = 1024 * 1024 + 2 * IDB_RECORD_BYTES;
+/**
+ * `readMany` finds its records with one index request per run of ranges this close together and
+ * this long: at most 1,024 index entries each (an extent is at least 4 KiB).
+ */
+const INDEX_RUN_GAP = 1024 * 1024;
+const INDEX_RUN_SPAN = 4 * 1024 * 1024;
+
+/**
  * Runs `run(0)`, `run(1)`, … `run(count - 1)` in order, each calling `done` when finished (at once
  * or from a request callback), then `next`. Iterative: steps that finish at once loop rather than
- * recurse, so a list of any length uses a bounded stack (review B1-p2d-2 finding 1).
+ * recurse, so a list of any length uses a bounded stack.
  */
 export function inOrder(
   count: number,
@@ -390,7 +402,7 @@ export class ByteStore {
   }
 
   /**
-   * Loads and validates the index of byte space `name` (finding 2): the index store's entries and
+   * Loads and validates the index of byte space `name`: the index store's entries and
    * keys, and the record store's keys (keys only, never a record), a page of `LOAD_PAGE` at a time
    * from each, all three over the same key range, streamed into the in-memory index. Any
    * disagreement is `StoreCorruptionError`: a page of record keys must equal the page of index
@@ -411,7 +423,7 @@ export class ByteStore {
     }
   }
 
-  /** R25.5: no whole-store enumeration. Reads and mutations select persisted records lazily. */
+  /** No whole-store enumeration. Reads and mutations select persisted records lazily. */
   static async openLazy(
     db: IdbDatabaseLike,
     name: string,
@@ -428,9 +440,23 @@ export class ByteStore {
     return new ByteStore(name, IntervalIndex.builder(memory).finish(), end);
   }
 
-  /** Full physical integrity, without retaining the whole index (audit and test-build open). */
-  static async audit(db: IdbDatabaseLike, name: string, signal?: AbortSignal): Promise<void> {
-    await ByteStore.#scan(db, name, () => undefined, signal);
+  /**
+   * Full physical integrity, without retaining the whole index (audit and test-build open). Each
+   * page is a transaction of its own, so writes run between them. A page starts at the entry the
+   * one before it ended with, so two neighbours are always read together, from one state.
+   */
+  static async audit(
+    db: IdbDatabaseLike,
+    name: string,
+    signal?: AbortSignal,
+    turn: AuditTurn = (step) => step(),
+  ): Promise<void> {
+    const page = { from: null as number | null };
+    do {
+      await turn(async () => {
+        page.from = await ByteStore.#scan(db, name, () => undefined, signal, page);
+      });
+    } while (page.from !== null);
   }
 
   static async #scan(
@@ -438,10 +464,13 @@ export class ByteStore {
     name: string,
     visit: (offset: number, end: number) => void,
     signal?: AbortSignal,
-  ): Promise<void> {
+    /** One page, from the entry at `from`; returns where the next one starts, or null at the end. */
+    page?: { readonly from: number | null },
+  ): Promise<number | null> {
     signal?.throwIfAborted();
     const indexName = `${name}-index`;
-    let previousEnd = 0;
+    let previousEnd = 0,
+      next: number | null = null;
     const check = (entries: unknown[], indexKeys: IdbKey[], recordKeys: IdbKey[]) => {
       signal?.throwIfAborted();
       if (entries.length !== indexKeys.length) throw corrupt(`${indexName} changed while loading`);
@@ -469,8 +498,7 @@ export class ByteStore {
       }
     };
     await db.transaction([name, indexName], "readonly", "relaxed", (tx) => {
-      const page = (after: number | null) => {
-        const range = after === null ? {} : { lower: after, lowerOpen: true };
+      const read = (range: IdbRange) => {
         // Queue all three bulk requests before any callback. Their results describe one
         // transaction snapshot; validate only after the last callback, then enqueue a page.
         let left = 3;
@@ -481,7 +509,9 @@ export class ByteStore {
           if (--left !== 0) return;
           check(entries, indexKeys, recordKeys);
           const last = indexKeys.at(-1);
-          if (indexKeys.length >= LOAD_PAGE && typeof last === "number") page(last);
+          if (indexKeys.length < LOAD_PAGE || typeof last !== "number") return;
+          if (page === undefined) read({ lower: last, lowerOpen: true });
+          else next = last;
         };
         tx.store(indexName).getAll(
           range,
@@ -508,9 +538,10 @@ export class ByteStore {
           LOAD_PAGE,
         );
       };
-      page(null);
+      read(typeof page?.from === "number" ? { lower: page.from } : {});
     });
     signal?.throwIfAborted();
+    return next;
   }
 
   /** The end of the last record (the space's length). */
@@ -574,8 +605,76 @@ export class ByteStore {
 
   /** Removes `[start, end)`, trimming straddling records, then calls `next` (see "Clearing"). */
   clear(tx: IdbTransactionLike, start: number, end: number, next: () => void): void {
+    this.#clear(tx, start, end, next, false);
+  }
+
+  /**
+   * Removes several pairwise-disjoint ranges, in any order, in one transaction. In lazy mode,
+   * probes all ranges starting before `this.end` concurrently in one round-trip, skips empty
+   * ranges with zero deletes, and clears only non-empty ranges serially via `inOrder`.
+   */
+  clearDisjoint(
+    tx: IdbTransactionLike,
+    ranges: ReadonlyArray<{ readonly offset: number; readonly length: number }>,
+    next: () => void,
+  ): void {
+    if (ranges.length <= 1 || this.#lazyEnd === null) {
+      inOrder(
+        ranges.length,
+        (at, done) => {
+          const range = ranges[at];
+          if (range === undefined) done();
+          else this.clear(tx, range.offset, range.offset + range.length, done);
+        },
+        next,
+      );
+      return;
+    }
+    const baseEnd = this.#lazyEnd;
+    const toProbe: Array<{ readonly offset: number; readonly length: number }> = [];
+    for (const range of ranges) if (range.length > 0 && range.offset < baseEnd) toProbe.push(range);
+    if (toProbe.length === 0) {
+      next();
+      return;
+    }
+    const index = tx.store(this.indexName);
+    const nonEmpty: Array<{ readonly offset: number; readonly length: number }> = [];
+    let left = toProbe.length;
+    const doneProbing = () => {
+      if (--left !== 0) return;
+      if (nonEmpty.length === 0) {
+        next();
+        return;
+      }
+      inOrder(
+        nonEmpty.length,
+        (at, done) => {
+          const range = nonEmpty[at];
+          if (range === undefined) done();
+          else this.clear(tx, range.offset, range.offset + range.length, done);
+        },
+        next,
+      );
+    };
+    for (const range of toProbe) {
+      index.last({ upper: range.offset + range.length, upperOpen: true }, (tail) => {
+        if (tail !== undefined && !isEntry(tail))
+          throw corrupt(`${this.indexName} is malformed near ${String(range.offset)}`);
+        if (tail !== undefined && tail.offset + tail.length > range.offset) nonEmpty.push(range);
+        doneProbing();
+      });
+    }
+  }
+
+  #clear(
+    tx: IdbTransactionLike,
+    start: number,
+    end: number,
+    next: () => void,
+    keepEnd: boolean,
+  ): void {
     if (this.#lazyEnd !== null) {
-      this.#clearLazy(tx, start, end, next);
+      this.#clearLazy(tx, start, end, next, keepEnd);
       return;
     }
     const overlapping = end > start ? this.#index.overlapping(start, end) : [];
@@ -643,17 +742,20 @@ export class ByteStore {
   }
 
   /** At most two boundary records are read; interior deletion is a native range operation. */
-  #clearLazy(tx: IdbTransactionLike, start: number, end: number, next: () => void): void {
+  #clearLazy(
+    tx: IdbTransactionLike,
+    start: number,
+    end: number,
+    next: () => void,
+    keepEnd: boolean,
+  ): void {
     if (end <= start || start >= this.end) {
       next();
       return;
     }
-    const shrinks = end >= this.end;
+    const shrinks = !keepEnd && end >= this.end;
     const index = tx.store(this.indexName);
     const records = tx.store(this.name);
-    let head: unknown;
-    let tail: unknown;
-    let left = 2;
     const finish = () => {
       if (!shrinks) {
         next();
@@ -666,32 +768,18 @@ export class ByteStore {
         next();
       });
     };
-    const selected = () => {
-      if (--left !== 0) return;
-      if ((head !== undefined && !isEntry(head)) || (tail !== undefined && !isEntry(tail)))
-        throw corrupt(`${this.indexName} is malformed near ${String(start)}`);
-      const before = head;
-      const after = tail;
-      if (
-        before !== undefined &&
-        after !== undefined &&
-        before.offset !== after.offset &&
-        before.offset + before.length > after.offset
-      )
-        throw corrupt(`${this.indexName} has overlapping boundary records`);
-      const straddling: IndexEntry[] = [];
-      if (before !== undefined && before.offset + before.length > start) straddling.push(before);
-      if (after !== undefined && after.offset >= start && after.offset + after.length > end)
-        straddling.push(after);
+    const trimAndDelete = (straddling: readonly IndexEntry[], deleteInterior: boolean) => {
       let at = 0;
       const visit = () => {
         const entry = straddling[at++];
         if (entry === undefined) {
-          // New boundary parts are strictly before start or at/after end; the range delete
-          // cannot erase them. Read/trim each old boundary BEFORE deleting interior keys.
-          const range = { lower: start, upper: end, upperOpen: true };
-          records.deleteRange(range);
-          index.deleteRange(range);
+          if (deleteInterior) {
+            // New boundary parts are strictly before start or at/after end; the range delete
+            // cannot erase them. Read/trim each old boundary BEFORE deleting interior keys.
+            const range = { lower: start, upper: end, upperOpen: true };
+            records.deleteRange(range);
+            index.deleteRange(range);
+          }
           finish();
           return;
         }
@@ -712,14 +800,46 @@ export class ByteStore {
       };
       visit();
     };
-    index.last({ upper: start, upperOpen: true }, (entry) => {
-      head = entry;
-      selected();
+    // Probe the last entry starting strictly before `end` first: when `[start, end)` is empty
+    // (or only straddled by a single record before `start`), this avoids both a second cursor
+    // and unnecessary range deletes.
+    index.last({ upper: end, upperOpen: true }, (tail) => {
+      if (tail === undefined) {
+        finish();
+        return;
+      }
+      if (!isEntry(tail)) throw corrupt(`${this.indexName} is malformed near ${String(start)}`);
+      if (tail.offset < start) {
+        if (tail.offset + tail.length <= start) {
+          finish();
+          return;
+        }
+        trimAndDelete([tail], false);
+        return;
+      }
+      index.last({ upper: start, upperOpen: true }, (head) => {
+        if (head !== undefined && !isEntry(head))
+          throw corrupt(`${this.indexName} is malformed near ${String(start)}`);
+        if (head !== undefined && head.offset + head.length > tail.offset)
+          throw corrupt(`${this.indexName} has overlapping boundary records`);
+        const straddling: IndexEntry[] = [];
+        if (head !== undefined && head.offset + head.length > start) straddling.push(head);
+        if (tail.offset + tail.length > end) straddling.push(tail);
+        trimAndDelete(straddling, true);
+      });
     });
-    index.last({ upper: end, upperOpen: true }, (entry) => {
-      tail = entry;
-      selected();
-    });
+  }
+
+  #putBytes(tx: IdbTransactionLike, offset: number, bytes: Uint8Array): void {
+    // A standalone buffer of one record is stored as it is; anything else is cut into records.
+    const whole =
+      bytes.length <= IDB_RECORD_BYTES &&
+      bytes.byteOffset === 0 &&
+      bytes.byteLength === bytes.buffer.byteLength;
+    if (whole) this.#put(tx, offset, bytes.buffer as ArrayBuffer);
+    else
+      for (let done = 0; done < bytes.length; done += IDB_RECORD_BYTES)
+        this.#put(tx, offset + done, bytes.slice(done, done + IDB_RECORD_BYTES).buffer);
   }
 
   /** Writes `bytes` at `offset` (replacing what it overlaps), then calls `next`. */
@@ -728,17 +848,107 @@ export class ByteStore {
       next();
       return;
     }
-    this.clear(tx, offset, offset + bytes.length, () => {
-      // A standalone buffer of one record is stored as it is; anything else is cut into records.
-      const whole =
-        bytes.length <= IDB_RECORD_BYTES &&
-        bytes.byteOffset === 0 &&
-        bytes.byteLength === bytes.buffer.byteLength;
-      if (whole) this.#put(tx, offset, bytes.buffer as ArrayBuffer);
-      else
-        for (let done = 0; done < bytes.length; done += IDB_RECORD_BYTES)
-          this.#put(tx, offset + done, bytes.slice(done, done + IDB_RECORD_BYTES).buffer);
+    this.#clear(
+      tx,
+      offset,
+      offset + bytes.length,
+      () => {
+        this.#putBytes(tx, offset, bytes);
+        next();
+      },
+      true,
+    );
+  }
+
+  /**
+   * Writes several pairwise-disjoint ranges in one transaction. In lazy mode, probes all ranges
+   * starting before `this.end` concurrently in one round-trip, writes non-overlapping ranges at
+   * once, and falls back serially via `inOrder` only for ranges overlapping existing records.
+   */
+  writeDisjoint(
+    tx: IdbTransactionLike,
+    writes: ReadonlyArray<{ readonly offset: number; readonly bytes: Uint8Array }>,
+    next: () => void,
+  ): void {
+    if (writes.length <= 1 || this.#lazyEnd === null) {
+      inOrder(
+        writes.length,
+        (at, done) => {
+          const item = writes[at];
+          if (item === undefined) done();
+          else this.write(tx, item.offset, item.bytes, done);
+        },
+        next,
+      );
+      return;
+    }
+    const baseEnd = this.#lazyEnd;
+    const direct: Array<{ readonly offset: number; readonly bytes: Uint8Array }> = [];
+    const toProbe: Array<{ readonly offset: number; readonly bytes: Uint8Array }> = [];
+    for (const item of writes) {
+      if (item.bytes.length === 0) continue;
+      if (item.offset >= baseEnd) direct.push(item);
+      else toProbe.push(item);
+    }
+    if (toProbe.length === 0) {
+      for (const item of direct) this.#putBytes(tx, item.offset, item.bytes);
       next();
+      return;
+    }
+    const index = tx.store(this.indexName);
+    const overlapping: Array<{ readonly offset: number; readonly bytes: Uint8Array }> = [];
+    let left = toProbe.length;
+    const doneProbing = () => {
+      if (--left !== 0) return;
+      for (const item of direct) this.#putBytes(tx, item.offset, item.bytes);
+      if (overlapping.length === 0) {
+        next();
+        return;
+      }
+      inOrder(
+        overlapping.length,
+        (at, done) => {
+          const item = overlapping[at];
+          if (item === undefined) done();
+          else this.write(tx, item.offset, item.bytes, done);
+        },
+        next,
+      );
+    };
+    for (const item of toProbe) {
+      index.last({ upper: item.offset + item.bytes.length, upperOpen: true }, (tail) => {
+        if (tail !== undefined && !isEntry(tail))
+          throw corrupt(`${this.indexName} is malformed near ${String(item.offset)}`);
+        if (
+          tail === undefined ||
+          (tail.offset < item.offset && tail.offset + tail.length <= item.offset)
+        )
+          direct.push(item);
+        else overlapping.push(item);
+        doneProbing();
+      });
+    }
+  }
+
+  #readIndex(
+    index: ReturnType<IdbTransactionLike["store"]>,
+    start: number,
+    end: number,
+    then: (entries: readonly unknown[]) => void,
+  ): void {
+    let before: unknown;
+    let inside: unknown[] = [];
+    let pending = 2;
+    const done = () => {
+      if (--pending === 0) then(before === undefined ? inside : [before, ...inside]);
+    };
+    index.last({ upper: start, upperOpen: true }, (entry) => {
+      before = entry;
+      done();
+    });
+    index.getAll({ lower: start, upper: end, upperOpen: true }, (values) => {
+      inside = values;
+      done();
     });
   }
 
@@ -763,39 +973,115 @@ export class ByteStore {
       return;
     }
     const end = offset + target.length;
-    const index = tx.store(this.indexName);
-    index.last({ upper: offset, upperOpen: true }, (before) => {
-      index.getAll({ lower: offset, upper: end, upperOpen: true }, (inside) => {
-        const entries: IndexEntry[] = [];
-        let previousEnd = -1;
-        for (const entry of before === undefined ? inside : [before, ...inside]) {
-          if (!isEntry(entry) || entry.offset < previousEnd)
-            throw corrupt(`${this.indexName} is malformed near ${String(offset)}`);
-          previousEnd = entry.offset + entry.length;
-          if (previousEnd > offset) entries.push(entry);
-        }
-        let left = entries.length;
-        if (left === 0) {
-          then();
-          return;
-        }
-        const records = tx.store(this.name);
-        const issue = (entry: IndexEntry) =>
-          records.get(entry.offset, (value) => {
-            const found = value as StoredRecord | undefined;
-            if (!(found?.bytes instanceof ArrayBuffer) || found.bytes.byteLength !== entry.length)
-              throw corrupt(
-                `record ${String(entry.offset)} of ${this.name} is missing or disagrees with its entry`,
-              );
-            const from = Math.max(offset, entry.offset);
-            const to = Math.min(end, entry.offset + entry.length);
-            target.set(new Uint8Array(found.bytes, from - entry.offset, to - from), from - offset);
-            left -= 1;
-            if (left === 0) then();
-          });
-        for (const entry of entries) issue(entry);
-      });
+    this.#readIndex(tx.store(this.indexName), offset, end, (raw) => {
+      const entries: IndexEntry[] = [];
+      let previousEnd = -1;
+      for (const entry of raw) {
+        if (!isEntry(entry) || entry.offset < previousEnd)
+          throw corrupt(`${this.indexName} is malformed near ${String(offset)}`);
+        previousEnd = entry.offset + entry.length;
+        if (previousEnd > offset) entries.push(entry);
+      }
+      let left = entries.length;
+      if (left === 0) {
+        then();
+        return;
+      }
+      const records = tx.store(this.name);
+      const issue = (entry: IndexEntry) =>
+        records.get(entry.offset, (value) => {
+          const found = value as StoredRecord | undefined;
+          if (!(found?.bytes instanceof ArrayBuffer) || found.bytes.byteLength !== entry.length)
+            throw corrupt(
+              `record ${String(entry.offset)} of ${this.name} is missing or disagrees with its entry`,
+            );
+          const from = Math.max(offset, entry.offset);
+          const to = Math.min(end, entry.offset + entry.length);
+          target.set(new Uint8Array(found.bytes, from - entry.offset, to - from), from - offset);
+          left -= 1;
+          if (left === 0) then();
+        });
+      for (const entry of entries) issue(entry);
     });
+  }
+
+  /**
+   * `read` for several disjoint ranges, ascending by offset, in one transaction. Each record is
+   * read once however many ranges it holds, and at most `READ_MANY_BYTES` of records are in flight.
+   */
+  readMany(tx: IdbTransactionLike, reads: readonly RangeRead[]): void {
+    const wanted = reads.filter(({ target }) => target.length > 0);
+    let previous = 0;
+    for (const { offset, target } of wanted) {
+      if (offset < previous) throw new RangeError("Grouped reads must be ascending and disjoint");
+      previous = offset + target.length;
+      target.fill(0);
+    }
+    const index = tx.store(this.indexName),
+      records = tx.store(this.name);
+    const queue: Array<{ readonly entry: IndexEntry; readonly first: number }> = [];
+    let issued = 0,
+      inFlight = 0;
+    const pump = (): void => {
+      while (issued < queue.length) {
+        const next = queue[issued];
+        if (next === undefined) return;
+        const { entry, first } = next;
+        if (inFlight > 0 && inFlight + entry.length > READ_MANY_BYTES) return;
+        issued += 1;
+        inFlight += entry.length;
+        records.get(entry.offset, (value) => {
+          inFlight -= entry.length;
+          const found = value as StoredRecord | undefined;
+          if (!(found?.bytes instanceof ArrayBuffer) || found.bytes.byteLength !== entry.length)
+            throw corrupt(
+              `record ${String(entry.offset)} of ${this.name} is missing or disagrees with its entry`,
+            );
+          const end = entry.offset + entry.length;
+          for (let k = first; k < wanted.length; k++) {
+            const read = wanted[k];
+            if (read === undefined || read.offset >= end) break;
+            const from = Math.max(read.offset, entry.offset);
+            const to = Math.min(read.offset + read.target.length, end);
+            if (to > from)
+              read.target.set(
+                new Uint8Array(found.bytes, from - entry.offset, to - from),
+                from - read.offset,
+              );
+          }
+          pump();
+        });
+      }
+    };
+    for (let at = 0; at < wanted.length;) {
+      const start = wanted[at]?.offset ?? 0;
+      const run = at;
+      let end = start;
+      for (; at < wanted.length; at++) {
+        const read = wanted[at];
+        if (read === undefined) break;
+        const stop = read.offset + read.target.length;
+        if (at > run && (read.offset - end > INDEX_RUN_GAP || stop - start > INDEX_RUN_SPAN)) break;
+        end = stop;
+      }
+      this.#readIndex(index, start, end, (raw) => {
+        let previousEnd = -1,
+          first = run;
+        for (const entry of raw) {
+          if (!isEntry(entry) || entry.offset < previousEnd)
+            throw corrupt(`${this.indexName} is malformed near ${String(start)}`);
+          previousEnd = entry.offset + entry.length;
+          // The first range that ends past the record's start: the record holds bytes of it or none.
+          for (; first < wanted.length; first++) {
+            const read = wanted[first];
+            if (read !== undefined && read.offset + read.target.length > entry.offset) break;
+          }
+          const read = wanted[first];
+          if (read !== undefined && read.offset < previousEnd) queue.push({ entry, first });
+        }
+        pump();
+      });
+    }
   }
 
   #readSerial(tx: IdbTransactionLike, offset: number, target: Uint8Array, then: () => void): void {

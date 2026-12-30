@@ -1,5 +1,10 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
-import { hasExplicitSourceAlias, syntheticProbeBlockKind } from "../../engine/query.js";
+import {
+  hasExplicitSourceAlias,
+  readsWholeCte,
+  syntheticProbeBlockKind,
+} from "../../engine/query.js";
+import { isPreparedQuery, prepareNestedQuery, type OuterNames } from "./frontend.js";
 import { rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { isMinted, mint, NUL } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
@@ -14,7 +19,7 @@ import { viewSources } from "./view-sources.js";
  * whatever the join order; `build` remaps them to positions when the tree exists. Ids are unique
  * across the statement, so a correlated subquery's conditions can mix outer and inner columns.
  *
- * ## Join order (design-joins-agg-spill.md "Statistics and ordering", lower/statistics.ts)
+ * ## Join order (lower/statistics.ts)
  * - Inner and cross joins between two barriers (LEFT, FULL, semi and anti joins keep their
  *   place, as they do not commute) are ordered by the cost model: every left-deep connected
  *   order (a cross product only when nothing connects) up to `EXHAUSTIVE_JOIN_LIMIT` relations
@@ -30,7 +35,7 @@ import { viewSources } from "./view-sources.js";
  *
  * ## Subqueries (lower/expressions.ts `SubqueryRequest`)
  * - `x [NOT] IN (SELECT e FROM … WHERE …)` over a simple block (one select item, no grouping,
- *   ordering, limits or nested subqueries) is a **mark join** (ir.ts, R20.1 and R20.5): inner-only
+ *   ordering, limits or nested subqueries) is a **mark join** (ir.ts): inner-only
  *   WHERE conjuncts filter the build side, correlated equalities become correlation keys, other
  *   correlated conditions go in `filter`; the tested key is `x = e`. NOT IN is NOT over the mark.
  * - Any other subquery is an **apply** over the clause's rows, its correlated references bound to
@@ -39,11 +44,13 @@ import { viewSources } from "./view-sources.js";
  */
 import { FullTextScope } from "./fts.js";
 import { coefficientAt, scaleAt, specialAt } from "../vector/vector.js";
-import { seriesArgumentCount } from "../../engine/series-sources.js";
+import { isAggregateCall } from "../../engine/query.js";
 import { constantRows } from "./constant-rows.js";
+import { lowerRecursive, WORK_TABLE_ROWS } from "./recursive.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
+import { operandsOf } from "../ir/operands.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
@@ -58,23 +65,30 @@ import {
   orderOriginOf,
   rememberOrderCastTag,
   rememberOrderOrigin,
+  requireKeyType,
   rememberUnfoldedExpr,
   settle,
   unfoldedScalarExpr,
   type Typed,
 } from "./coerce.js";
-import { evalActiveScalarConst } from "./const-eval.js";
+import { evalActiveScalarConst } from "./active-const-eval.js";
 import { PlanningError, unsupported } from "./errors.js";
+import { outerRowsRefusal } from "./shared-ctes.js";
 import {
   asBool,
-  callFunction,
   lowerCondition,
   lowerPredicate,
   lowerExpression,
   type Scope,
-  type Collated,
   type SubqueryRequest,
 } from "./expressions.js";
+import {
+  collationOf,
+  columnCollation,
+  setCollation,
+  type Collated,
+  type Collating,
+} from "./collation.js";
 import {
   andOf,
   at,
@@ -91,13 +105,14 @@ import {
 } from "./plan.js";
 import { EXHAUSTIVE_JOIN_LIMIT } from "./statistics.js";
 import { lowerWindowed } from "./windows.js";
-import { aggregateResult } from "../ir/functions.js";
+import { SetChain } from "./set-chains.js";
+import { distinctRows, mixesSpellings } from "./key-spelling.js";
+import { rowsForExists, rowTest } from "./quantified.js";
+import { aggregateResult, VOLATILE_OR_SEQUENCE_FUNCTIONS } from "../ir/functions.js";
+import { byteCollation } from "../ir/join-either.js";
 import { boolLiteral, integerLiteral, nullLiteral } from "./literals.js";
-
-/** Hash keys use C8 byte equality. Locale-aware equalities remain vector comparisons. */
-function byteCollation(collation: string | null | undefined): boolean {
-  return collation == null || ["C", "POSIX", "default", "ucs_basic"].includes(collation);
-}
+import { rowsOf, takeRowsDocument, type RowsRecursion } from "../../engine/json-row-sources.js";
+import { jsonRowsColumns, jsonRowsDocument, jsonRowsOver } from "./json-rows.js";
 
 export const SOURCE_STRIDE = 1 << 16;
 /** The local index of a table source's row locator. */
@@ -119,6 +134,15 @@ export type OuterResolver = ((reference: string) => Typed | undefined) & {
   peekParts?: (parts: readonly string[]) => Typed | undefined;
 };
 
+/** The names `outer` resolves, for a block that is prepared inside its query. */
+export const outerNames = (outer: OuterResolver | undefined): OuterNames | undefined =>
+  outer === undefined
+    ? undefined
+    : {
+        column: outer.peek ?? outer,
+        ...(outer.knowsQualifier === undefined ? {} : { knowsQualifier: outer.knowsQualifier }),
+      };
+
 /** Lowers a whole block (query.ts), passed in so this module needs no import of it. */
 export type BlockLowerer = (
   block: CompiledQuery,
@@ -137,11 +161,13 @@ interface Unit {
   readonly rows: number;
   readonly sources: ReadonlySet<number>;
   readonly pointRead: boolean;
+  /** Partitioned `LATERAL_KEY_PREFIX` virtual columns not yet validated by their correlation join. */
+  readonly uncheckedLateralKeys?: ReadonlySet<number>;
 }
 
 type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 
-interface Resolved {
+interface Resolved extends Collating {
   readonly label?: string;
   readonly record?: true;
   readonly varchar?: true;
@@ -150,7 +176,6 @@ interface Resolved {
   readonly type: PhysicalType;
   readonly nullable: boolean;
   readonly big: boolean;
-  readonly collation?: string;
 }
 
 interface Entry {
@@ -173,12 +198,16 @@ interface Entry {
   indexedColumn?(local: number): boolean;
   /** Semantic ORDER BY equivalence metadata for derived/union/windowed/recursive sources. */
   readonly orderMeta?: unknown;
+  /** A JSON function whose document reads the entries to its left: it has no unit of its own. */
+  readonly rows?: RowsRecursion;
 }
 
 interface Conjunct {
   readonly typed: Typed;
   readonly sources: ReadonlySet<number>;
   readonly order: number;
+  /** From the ON of an inner join, so it is no condition on the rows a later FULL JOIN adds. */
+  readonly fromJoinOn: boolean;
   used: boolean;
 }
 
@@ -226,7 +255,7 @@ function relationEntry(
           ...(found.varchar ? { varchar: true as const } : {}),
           ...(found.orderOrigin === undefined ? {} : { orderOrigin: found.orderOrigin }),
           ...(found.record ? { record: true as const } : {}),
-          ...(found.collation === undefined ? {} : { collation: found.collation }),
+          ...columnCollation(found),
         };
   };
   return {
@@ -255,6 +284,15 @@ function relationEntry(
               predicate,
               output: inner.rel.output,
             };
+      let uncheckedLateralKeys: Set<number> | undefined;
+      if (relHasWindowOrAggregate(inner.rel)) {
+        for (let local = 0; local < columns.length; local += 1) {
+          if (columns[local]?.name.startsWith(LATERAL_KEY_PREFIX) === true) {
+            uncheckedLateralKeys ??= new Set();
+            uncheckedLateralKeys.add(virtual(source, local));
+          }
+        }
+      }
       return {
         rel,
         layout: columns.map((_, local) => virtual(source, local)),
@@ -262,6 +300,7 @@ function relationEntry(
         rows: Math.max(1, (inner.rows ?? DEFAULT_TABLE_ROWS) * selectivityOf(pushed)),
         sources: new Set([source]),
         pointRead: false,
+        ...(uncheckedLateralKeys === undefined ? {} : { uncheckedLateralKeys }),
       };
     },
     distinct: () => null,
@@ -274,6 +313,7 @@ function tableEntry(
   nullSupplied: boolean,
   table: TableDef,
   alias: string,
+  explicitAlias: boolean,
   builder: PlanBuilder,
 ): Entry {
   const read = new TableRead(table, alias);
@@ -284,10 +324,14 @@ function tableEntry(
     const decl = def.declared.declaredTypeName?.toLowerCase();
     return decl === "varchar" || decl === "character varying";
   };
+  const qualifiers =
+    !explicitAlias && alias !== table.name && alias.toLowerCase() === table.name.toLowerCase()
+      ? [alias, table.name]
+      : [alias];
   return {
     source,
     kind,
-    qualifiers: [alias, table.name],
+    qualifiers,
     nullSupplied,
     read,
     resolve: (name) => {
@@ -376,6 +420,11 @@ export interface FromClause {
   columnsOf(
     position: number,
   ): Array<{ readonly index: number; readonly name: string; readonly typed: Typed }>;
+  /**
+   * Takes the ON conditions of inner joins that read a source outside this clause: they are
+   * conditions on its rows, as in WHERE. Null when one is under an outer join, and so is not.
+   */
+  takeOuterConditions(): Typed[] | null;
   /** Builds the tree under the WHERE conjuncts (typed in `scope`). */
   build(where: readonly Typed[]): Unit;
 }
@@ -396,6 +445,10 @@ export function lowerFrom(
   builder: PlanBuilder,
   options: FromOptions,
 ): FromClause {
+  for (const join of joins) {
+    if (join.natural === true)
+      throw new PlanningError("unresolved NATURAL join reached lowering", "XX000");
+  }
   const lowerInner = options.lowerBlock;
   const fullAt = joins.reduce((last, join, index) => (join.full === true ? index : last), -1);
   const entries: Entry[] = [base, ...joins].map((source, position) => {
@@ -429,16 +482,60 @@ export function lowerFrom(
             };
       return relationEntry(id, kind, nullSupplied, qualifiers, renamed, builder);
     };
-    if (source.derived !== undefined)
-      return derived(lowerInner(source.derived, builder, options.outer));
+    const rows = rowsOf(source);
+    if (rows !== undefined) {
+      if (join !== null && takeRowsDocument(join.on).document !== undefined) {
+        const columns = jsonRowsColumns(rows, kind === "left");
+        const none: Rel = {
+          op: "values",
+          id: builder.id(),
+          rows: [],
+          output: outputColumns(columns),
+        };
+        return { ...derived({ rel: none, columns }), rows };
+      }
+      const width = jsonRowsColumns(rows, false).length;
+      const block = { ...rows.base, select: rows.base.select.slice(width) };
+      const input = lowerInner(
+        isPreparedQuery(block)
+          ? block
+          : prepareNestedQuery(block, builder.catalog, undefined, outerNames(options.outer)),
+        builder,
+        options.outer,
+      );
+      const [given] = input.columns;
+      if (given === undefined) throw new PlanningError("a JSON source without a document", "XX000");
+      const document = jsonRowsDocument(
+        rows,
+        input.pending?.[0] ?? {
+          expr: column(0, given.type),
+          nullable: given.nullable,
+          big: given.big,
+        },
+        builder,
+      );
+      const over = jsonRowsOver(rows, { ...input, columns: [], rows: 1 }, document, false, builder);
+      return derived(over);
+    }
+    if (source.derived !== undefined) {
+      const inner = lowerInner(source.derived, builder, options.outer);
+      if (readsWholeCte(source)) builder.whole.add(inner.rel.id);
+      return derived(inner);
+    }
     if (source.union !== undefined)
       return derived(lowerSetOperation(source.union, builder, lowerInner, options.outer));
     if (source.recursive !== undefined)
-      return derived(lowerRecursive(source.recursive, builder, lowerInner));
+      return derived(lowerRecursive(source.recursive, builder, lowerInner, options.outer));
     if (source.windowed !== undefined)
       return derived(lowerWindowed(source.windowed, builder, lowerInner, options.outer));
+    if (source.cte !== undefined) {
+      if (builder.ctes === undefined) throw new PlanningError("unbound shared CTE", "XX000");
+      return derived(builder.ctes.scan(source.cte, options.outer));
+    }
     if (source.workTable) {
       const work = builder.workTables.get(source.table);
+      if (!work && builder.ctes?.lowering !== undefined)
+        throw outerRowsRefusal(builder.ctes.lowering);
       if (!work) throw new PlanningError("unbound recursive work table", "XX000");
       return derived({
         rel: {
@@ -447,7 +544,11 @@ export function lowerFrom(
           workTable: work.id,
           output: outputColumns(work.columns),
         },
-        columns: work.columns,
+        columns: work.columns.map((col, index) => {
+          const name = source.workColumns?.[index];
+          return name === undefined ? col : { ...col, name, label: name };
+        }),
+        rows: WORK_TABLE_ROWS,
       });
     }
     if (source.noFrom === true)
@@ -461,7 +562,15 @@ export function lowerFrom(
       viewSources(builder.catalog).tables.get(source.table);
     if (table === undefined)
       throw new PlanningError(`relation "${source.table}" does not exist`, "42P01");
-    return tableEntry(id, kind, nullSupplied, table, source.alias, builder);
+    return tableEntry(
+      id,
+      kind,
+      nullSupplied,
+      table,
+      source.alias,
+      hasExplicitSourceAlias(source),
+      builder,
+    );
   });
   const typedOf = (entry: Entry, found: Resolved): Typed => {
     const expr = column(virtual(entry.source, found.local), found.type);
@@ -472,7 +581,7 @@ export function lowerFrom(
       big: found.big,
       ...(found.varchar ? { varchar: true as const } : {}),
       ...(found.record ? { record: true as const } : {}),
-      ...(found.collation === undefined ? {} : { collation: found.collation }),
+      ...columnCollation(found),
     };
   };
   const attachments: Attachment[] = [];
@@ -492,7 +601,7 @@ export function lowerFrom(
             return typedOf(entry, found);
           }),
       ),
-    base.derived === undefined && base.union === undefined,
+    base.derived === undefined && base.union === undefined && base.cte === undefined,
   );
   const makeScope = (subset: readonly Entry[]): Scope => {
     const subsetByQualifier = (qualifier: string) =>
@@ -584,6 +693,7 @@ export function lowerFrom(
 
   /** A subquery attached to this clause's rows (see the module comment). */
   function attachSubquery(request: SubqueryRequest, activeScope: Scope = scope): Typed {
+    if (request.kind === "rows") return rowMark(request);
     const mark = request.kind === "quantified" ? markJoin(request) : null;
     if (mark !== null) return mark;
     const bindings: Array<{ readonly slot: number; readonly typed: Typed }> = [];
@@ -682,7 +792,10 @@ export function lowerFrom(
     const state = builder.state;
     const wasVolatile = state.volatile;
     state.volatile = false;
-    const inner = lowerInner(request.block, builder, resolver);
+    const block = isPreparedQuery(request.block)
+      ? request.block
+      : prepareNestedQuery(request.block, builder.catalog, builder.ctes, activeScope);
+    const inner = lowerInner(block, builder, resolver);
     const innerVolatile = state.volatile;
     state.volatile ||= wasVolatile;
     if (request.kind !== "exists" && inner.columns.length !== 1)
@@ -699,15 +812,16 @@ export function lowerFrom(
     }
     const id = builder.source();
     const innerColumn = inner.columns[0];
-    let innerRel = inner.rel;
+    let innerRel = request.kind === "exists" ? rowsForExists(inner.rel, block, builder) : inner.rel;
     let quantified: Extract<Rel, { op: "apply" }>["quantified"] = null;
     if (request.kind === "quantified") {
       if (innerColumn === undefined)
         throw new PlanningError("subquery must return only one column", "42601");
-      const innerTyped: Typed = {
+      const innerTyped: Collated = {
         expr: column(0, innerColumn.type),
         nullable: innerColumn.nullable,
         big: innerColumn.big,
+        ...columnCollation(innerColumn),
       };
       const type = baseType(
         comparisonType(
@@ -732,7 +846,7 @@ export function lowerFrom(
         test: test.expr,
         cmp: request.cmp,
         quantifier: request.quantifier,
-        collation: request.test.collation ?? null,
+        collation: collationOf([request.test, innerTyped], "string comparison"),
       };
     }
     const result: RelColumn =
@@ -743,6 +857,7 @@ export function lowerFrom(
             nullable: true,
             big: innerColumn?.big ?? false,
             ...(innerColumn?.varchar ? { varchar: true as const } : {}),
+            ...columnCollation(innerColumn ?? {}),
           }
         : {
             name: mint("subquery"),
@@ -1053,10 +1168,37 @@ export function lowerFrom(
       nullable: result.nullable,
       big: result.big,
       ...(result.varchar ? { varchar: true as const } : {}),
+      ...columnCollation(result),
     };
   }
 
-  /** `x [NOT] IN (simple subquery)` as a mark join (R20.5), or null when the block is not simple. */
+  /** `(a, b) op ANY|ALL (subquery)` as a mark join over the subquery's rows. */
+  function rowMark(request: Extract<SubqueryRequest, { kind: "rows" }>): Typed {
+    const block = isPreparedQuery(request.block)
+      ? request.block
+      : prepareNestedQuery(request.block, builder.catalog, undefined, scope);
+    const test = rowTest(request, lowerInner(block, builder), builder);
+    const id = builder.source();
+    const mark: RelColumn = {
+      name: mint("mark"),
+      type: { kind: "bool" },
+      nullable: true,
+      big: false,
+    };
+    attachments.push({
+      source: id,
+      column: mark,
+      attach: (acc, position) => test.join(acc, position, mark),
+    });
+    const found: ScalarExpr = column(virtual(id, 0), mark.type);
+    return {
+      expr: test.negated ? { op: "not", arg: found, type: mark.type } : found,
+      nullable: true,
+      big: false,
+    };
+  }
+
+  /** `x [NOT] IN (simple subquery)` as a mark join, or null when the block is not simple. */
   function markJoin(request: Extract<SubqueryRequest, { kind: "quantified" }>): Typed | null {
     const block = request.block;
     const simple =
@@ -1081,9 +1223,14 @@ export function lowerFrom(
       lowerBlock: lowerInner,
     });
     const state = builder.state;
-    const where = block.predicates.map((predicate) =>
-      asBool(lowerPredicate(predicate, inner.scope, state), state),
-    );
+    const conditions = inner.takeOuterConditions();
+    if (conditions === null) return null;
+    const where = [
+      ...conditions,
+      ...block.predicates.map((predicate) =>
+        asBool(lowerPredicate(predicate, inner.scope, state), state),
+      ),
+    ];
     const selected = block.select[0];
     if (selected === undefined) return null;
     const tested = settle(
@@ -1100,7 +1247,7 @@ export function lowerFrom(
     );
     const probeKey = coerce(request.test, type, "implicit", builder.parameters);
     const buildKey = coerce(tested, type, "implicit", builder.parameters);
-    const collation = request.test.collation ?? (tested as Collated).collation ?? null;
+    const collation = collationOf([request.test, tested], "string comparison");
     const hashedTest = byteCollation(collation);
     const correlated: Array<{ probe: ScalarExpr; build: ScalarExpr }> = [];
     const filter: ScalarExpr[] = [];
@@ -1275,9 +1422,28 @@ export function lowerFrom(
 
   // Join conditions, typed once every entry exists.
   const joinConditions = new Map<number, Typed[]>();
-  for (const [position, join] of joins.entries()) {
+  /** For each FULL JOIN, how many attachments the conditions of the joins before it have made. */
+  const attachedBefore = new Map<number, number>();
+  const documents = new Map<number, Typed>();
+  for (const [position, given] of joins.entries()) {
     const entry = entries[position + 1];
     if (entry === undefined) continue;
+    let join = given;
+    if (entry.rows !== undefined) {
+      const { on, ...rest } = given;
+      const taken = takeRowsDocument(on);
+      if (taken.document === undefined)
+        throw new PlanningError("a JSON source without a document", "XX000");
+      join = taken.on === undefined ? rest : { ...rest, on: taken.on };
+      // As an outer join's ON below: a correlated subquery would need its apply before this join.
+      const left: Scope = { ...makeScope(entries.slice(0, position + 1)) };
+      delete left.subquery;
+      documents.set(
+        entry.source,
+        jsonRowsDocument(entry.rows, lowerExpression(taken.document, left, builder.state), builder),
+      );
+    }
+    if (entry.kind === "full") attachedBefore.set(entry.source, attachments.length);
     const conditions: Typed[] = [];
     if (!isCrossJoinPlan(join)) {
       const keyed = !(
@@ -1383,17 +1549,31 @@ export function lowerFrom(
             return expression;
           }),
         ),
+    takeOuterConditions: () => {
+      const own = new Set(sources);
+      const taken: Typed[] = [];
+      for (const [source, conditions] of joinConditions) {
+        const kept = conditions.filter(({ expr }) => subset(sourcesOf(expr), own));
+        if (kept.length === conditions.length) continue;
+        const entry = entries.find((candidate) => candidate.source === source);
+        if (entry?.kind !== "inner" || fullAt !== -1) return null;
+        for (const condition of conditions) if (!kept.includes(condition)) taken.push(condition);
+        joinConditions.set(source, kept);
+      }
+      return taken;
+    },
     build: (where) => {
       const fullTextWhere = fullText.used ? where : [];
       if (fullText.used) where = [];
       const pool: Conjunct[] = [];
       let nextOrder = 0;
-      const add = (typed: Typed) => {
+      const add = (typed: Typed, fromJoinOn = false) => {
         for (const part of conjunctsOf(typed))
           pool.push({
             typed: part,
             sources: sourcesOf(part.expr),
             order: nextOrder++,
+            fromJoinOn,
             used: false,
           });
       };
@@ -1454,7 +1634,13 @@ export function lowerFrom(
       const initialInitSlots =
         builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
       promoteZeroSourceErrors(pool, initialInitSlots);
-      const derivedEquivalences = deriveSameSourceEquivalences(entries, pool, joinConditions);
+      const equivalences = deriveSameSourceEquivalences(
+        entries,
+        pool,
+        joinConditions,
+        initialInitSlots,
+      );
+      const derivedEquivalences = equivalences.bySource;
       const unitOf = (entry: Entry, extra: readonly Typed[]): Unit => {
         const initSlots =
           builder.initPlans.length === 0
@@ -1631,14 +1817,72 @@ export function lowerFrom(
           },
         };
       };
+      let attached = 0;
+      /** `unit` with the columns of the first `count` attachments. */
+      const attach = (unit: Unit, count: number): Unit => {
+        let current = unit;
+        for (; attached < count; attached++) {
+          const attachment = at(attachments, attached);
+          current = {
+            rel: attachment.attach(current, positionIn(current.layout)),
+            layout: [...current.layout, virtual(attachment.source, 0)],
+            columns: [...current.columns, attachment.column],
+            rows: current.rows,
+            sources: new Set([...current.sources, attachment.source]),
+            pointRead: false,
+          };
+        }
+        return current;
+      };
       let acc: Unit | null = null;
       let group: Unit[] = [];
       for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
         const entry = at(entries, entryIndex);
+        const document = documents.get(entry.source);
+        if (entry.rows !== undefined && document !== undefined) {
+          const conditions = joinConditions.get(entry.source) ?? [];
+          const keepEmpty = entry.kind === "left";
+          if (!keepEmpty) for (const typed of conditions) add(typed, true);
+          else if (!conditions.every((typed) => analyzeZeroSourceBool(typed.expr).value === true))
+            throw unsupported(
+              "lateral",
+              "LEFT JOIN to a JSON function of the row before it, with a condition other than TRUE",
+            );
+          const input = orderInner(
+            acc === null ? group : [acc, ...group],
+            pool,
+            builder,
+            entries,
+            !entries.slice(entryIndex).some((item) => item.kind === "full"),
+          );
+          group = [];
+          const position = positionIn(input.layout);
+          const over = jsonRowsOver(
+            entry.rows,
+            input,
+            { ...document, expr: mapColumns(document.expr, position) },
+            keepEmpty,
+            builder,
+          );
+          acc = {
+            rel: over.rel,
+            layout: [
+              ...input.layout,
+              ...over.columns
+                .slice(input.columns.length)
+                .map((_, local) => virtual(entry.source, local)),
+            ],
+            columns: over.columns,
+            rows: over.rows ?? input.rows,
+            sources: new Set([...input.sources, entry.source]),
+            pointRead: false,
+          };
+          continue;
+        }
         if (entry.kind === "base" || entry.kind === "inner") {
           // An INNER ON belongs to this group. A later one-sided condition must not filter
           // the input of an earlier FULL/LEFT join before that join supplies its NULL rows.
-          for (const typed of joinConditions.get(entry.source) ?? []) add(typed);
+          for (const typed of joinConditions.get(entry.source) ?? []) add(typed, true);
           group.push(unitOf(entry, []));
           continue;
         }
@@ -1651,28 +1895,39 @@ export function lowerFrom(
           !hasLaterFullJoin,
         );
         group = [];
+        if (entry.kind === "full") {
+          const unread = pool.filter((conjunct) => conjunct.fromJoinOn && !conjunct.used);
+          for (const conjunct of unread) conjunct.used = true;
+          acc = filterUnit(
+            attach(acc, attachedBefore.get(entry.source) ?? 0),
+            unread.map(({ typed }) => typed),
+            builder,
+          );
+        }
         const conditions = joinConditions.get(entry.source) ?? [];
-        const own = conditions.filter(
-          (typed) =>
-            entry.kind !== "full" && subset(sourcesOf(typed.expr), new Set([entry.source])),
-        );
-        const unit = unitOf(entry, own);
+        const own = conditions.filter((typed) => {
+          if (entry.kind === "full") return false;
+          const srcs = sourcesOf(typed.expr);
+          return (
+            srcs.size === 1 &&
+            srcs.has(entry.source) &&
+            !exprMayBeVolatile(typed.expr) &&
+            !exprUsesInitPlan(typed.expr, initialInitSlots)
+          );
+        });
+        // For LEFT and SEMI joins, unmatched RHS rows never affect the output, so constant /
+        // range / IN predicates known on preserved-side equi-join keys (including transitively
+        // through equivalence classes) can safely prune the RHS scan / enable RHS index access.
+        const propagatedRhs =
+          entry.kind === "left" || entry.kind === "semi"
+            ? equivalences.forOuterJoinRhs(entry.source, acc.sources, conditions)
+            : [];
+        const unit = unitOf(entry, propagatedRhs.length === 0 ? own : [...own, ...propagatedRhs]);
         const rest = conditions.filter((typed) => !own.includes(typed));
         acc = outerJoin(acc, unit, entry.kind, rest, builder);
       }
       acc = orderInner(acc === null ? group : [acc, ...group], pool, builder, entries, true);
-      for (const attachment of attachments) {
-        const current: Unit = acc;
-        const position = positionIn(current.layout);
-        acc = {
-          rel: attachment.attach(current, position),
-          layout: [...current.layout, virtual(attachment.source, 0)],
-          columns: [...current.columns, attachment.column],
-          rows: current.rows,
-          sources: new Set([...current.sources, attachment.source]),
-          pointRead: false,
-        };
-      }
+      acc = attach(acc, attachments.length);
       const remaining = pool.filter((conjunct) => !conjunct.used);
       for (const conjunct of remaining) conjunct.used = true;
       const deferredConstErr: Array<{ readonly typed: Typed; readonly order: number }> = [];
@@ -1704,10 +1959,7 @@ function hasSubqueryOrAggregate(block: CompiledQuery): boolean {
       case "window":
         return true;
       case "call":
-        return (
-          ["COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG"].includes(expression.name) ||
-          expression.arguments.some(walk)
-        );
+        return isAggregateCall(expression) || expression.arguments.some(walk);
       case "binary":
       case "condition":
       case "logical":
@@ -1733,7 +1985,8 @@ function hasSubqueryOrAggregate(block: CompiledQuery): boolean {
         source.derived !== undefined ||
         source.union !== undefined ||
         source.recursive !== undefined ||
-        source.windowed !== undefined,
+        source.windowed !== undefined ||
+        source.cte !== undefined,
     )
   );
 }
@@ -1775,81 +2028,26 @@ function hasTrailingLikeEscape(expr: ScalarExpr): boolean {
   return slashes % 2 === 1;
 }
 
-function scanScalarDeps(expr: ScalarExpr): {
+interface ScalarDeps {
   readonly hasCol: boolean;
   readonly hasVolatile: boolean;
-} {
-  switch (expr.op) {
-    case "literal":
-      return { hasCol: false, hasVolatile: false };
-    case "param":
-    case "column":
-      return { hasCol: true, hasVolatile: false };
-    case "call": {
-      let hasCol = false;
-      let hasVolatile = VOLATILE_LOWER_FNS.has(expr.fn);
-      for (const arg of expr.args) {
-        const d = scanScalarDeps(arg);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
-    case "not":
-    case "isNull":
-      return scanScalarDeps(expr.arg);
-    case "cast":
-      return scanScalarDeps(expr.input);
-    case "and":
-    case "or": {
-      let hasCol = false;
-      let hasVolatile = false;
-      for (const arg of expr.args) {
-        const d = scanScalarDeps(arg);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
-    case "compare":
-    case "distinctFrom": {
-      const l = scanScalarDeps(expr.left);
-      const r = scanScalarDeps(expr.right);
-      return { hasCol: l.hasCol || r.hasCol, hasVolatile: l.hasVolatile || r.hasVolatile };
-    }
-    case "case": {
-      let hasCol = false;
-      let hasVolatile = false;
-      for (const branch of expr.branches) {
-        const w = scanScalarDeps(branch.when);
-        const t = scanScalarDeps(branch.then);
-        hasCol ||= w.hasCol || t.hasCol;
-        hasVolatile ||= w.hasVolatile || t.hasVolatile;
-      }
-      if (expr.otherwise !== null) {
-        const o = scanScalarDeps(expr.otherwise);
-        hasCol ||= o.hasCol;
-        hasVolatile ||= o.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
-    case "like": {
-      const a = scanScalarDeps(expr.arg);
-      const p = scanScalarDeps(expr.pattern);
-      return { hasCol: a.hasCol || p.hasCol, hasVolatile: a.hasVolatile || p.hasVolatile };
-    }
-    case "inList": {
-      const a = scanScalarDeps(expr.arg);
-      let hasCol = a.hasCol;
-      let hasVolatile = a.hasVolatile;
-      for (const item of expr.list) {
-        const d = scanScalarDeps(item);
-        hasCol ||= d.hasCol;
-        hasVolatile ||= d.hasVolatile;
-      }
-      return { hasCol, hasVolatile };
-    }
+}
+/** What `scanScalarDeps` found, so that a deep expression is walked once. */
+const scalarDeps = new WeakMap<ScalarExpr, ScalarDeps>();
+
+function scanScalarDeps(expr: ScalarExpr): ScalarDeps {
+  let deps = scalarDeps.get(expr);
+  if (deps === undefined) {
+    const operands = operandsOf(expr).map(scanScalarDeps);
+    deps = {
+      hasCol: expr.op === "param" || expr.op === "column" || operands.some((one) => one.hasCol),
+      hasVolatile:
+        (expr.op === "call" && VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn)) ||
+        operands.some((one) => one.hasVolatile),
+    };
+    scalarDeps.set(expr, deps);
   }
+  return deps;
 }
 
 /**
@@ -1936,7 +2134,7 @@ function analyzeZeroSourceBool(expr: ScalarExpr): ZeroSourceBoolAnalysis {
       }
       let hasCol = false;
       let hasConstError = false;
-      let hasVolatile = VOLATILE_LOWER_FNS.has(expr.fn);
+      let hasVolatile = VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn);
       for (const arg of expr.args) {
         const a = analyzeZeroSourceBool(arg);
         hasCol ||= a.hasCol;
@@ -2190,18 +2388,141 @@ function isConstantFalseExpr(expr: ScalarExpr): boolean {
  * PostgreSQL's EquivalenceClass closure. Skipped if any conjunct in the group has a constant error
  * so derived row filters cannot suppress plan-time constant errors.
  */
+type ConstantColumnFact =
+  | {
+      readonly kind: "compare";
+      readonly cmp: "=" | "<" | "<=" | ">" | ">=";
+      readonly value: ScalarExpr;
+      readonly type: PhysicalType;
+      readonly key: string;
+    }
+  | {
+      readonly kind: "inList";
+      readonly list: readonly ScalarExpr[];
+      readonly type: PhysicalType;
+      readonly key: string;
+    };
+
+function isPurePropagatableConstant(
+  expr: ScalarExpr,
+  initSlots: ReadonlySet<number> | null,
+): boolean {
+  if (expr.op === "literal") return expr.value.validity === null;
+  if (expr.op === "param") return !initSlots?.has(expr.slot);
+  return false;
+}
+
+const MAX_CONSTANT_VARLEN_KEY_BYTES = 128;
+
+function bytesToHexKey(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function constantExprKey(expr: ScalarExpr): string | null {
+  if (expr.op === "param") return `p:${String(expr.slot)}`;
+  if (expr.op === "literal") {
+    const data = expr.value.data;
+    switch (data.layout) {
+      case "bool":
+      case "i32":
+      case "f32":
+      case "f64":
+        return `${data.layout}:${String(data.values[0])}`;
+      case "int64":
+        return `i64:${String(data.values.values[0])}`;
+      case "varlen": {
+        const start = data.offsets[0] ?? 0;
+        const end = data.offsets[1] ?? 0;
+        if (end - start > MAX_CONSTANT_VARLEN_KEY_BYTES) return null;
+        return `v:${bytesToHexKey(data.bytes.subarray(start, end))}`;
+      }
+      case "fixed16":
+        return `u:${bytesToHexKey(data.bytes.subarray(0, 16))}`;
+      case "decimal": {
+        const coeffKey =
+          data.coefficients.repr === "int128"
+            ? `${String(data.coefficients.limbs[0])},${String(data.coefficients.limbs[1])},${String(data.coefficients.limbs[2])},${String(data.coefficients.limbs[3])}`
+            : String(data.coefficients.values[0]);
+        return `d:${String(data.scale ?? data.scales?.[0] ?? 0)}:${coeffKey}:${String(data.specials?.[0] ?? 0)}`;
+      }
+      case "interval":
+        return `iv:${String(data.months[0])}:${String(data.days[0])}:${String(data.micros.values[0])}`;
+      default: {
+        const _: never = data;
+        return _;
+      }
+    }
+  }
+  return null;
+}
+
+function materializeConstantFact(
+  col: Extract<ScalarExpr, { op: "column" }>,
+  fact: ConstantColumnFact,
+): Typed {
+  if (fact.kind === "compare") {
+    return {
+      expr: {
+        op: "compare",
+        cmp: fact.cmp,
+        left: col,
+        right: fact.value,
+        collation: null,
+        type: { kind: "bool" },
+      },
+      nullable: true,
+      big: false,
+    };
+  }
+  return {
+    expr: {
+      op: "inList",
+      arg: col,
+      list: fact.list,
+      negated: false,
+      collation: null,
+      type: { kind: "bool" },
+    },
+    nullable: true,
+    big: false,
+  };
+}
+
+interface EquivalencePropagation {
+  readonly bySource: Map<number, Typed[]>;
+  readonly forOuterJoinRhs: (
+    rhsSource: number,
+    accSources: ReadonlySet<number>,
+    joinConds: readonly Typed[],
+  ) => Typed[];
+}
+
+const FLIP_RANGE_CMP = {
+  "=": "=",
+  "<": ">",
+  "<=": ">=",
+  ">": "<",
+  ">=": "<=",
+} as const;
+
 function deriveSameSourceEquivalences(
   entries: readonly Entry[],
   pool: readonly Conjunct[],
   joinConditions: ReadonlyMap<number, readonly Typed[]>,
-): Map<number, Typed[]> {
-  const result = new Map<number, Typed[]>();
+  initSlots: ReadonlySet<number> | null,
+): EquivalencePropagation {
+  const bySource = new Map<number, Typed[]>();
+  const empty: EquivalencePropagation = { bySource, forOuterJoinRhs: () => [] };
   const nonNullSources = new Set(
     entries
       .filter((e) => !e.nullSupplied && (e.kind === "base" || e.kind === "inner"))
       .map((e) => e.source),
   );
-  if (nonNullSources.size < 2) return result;
+  if (nonNullSources.size === 0) return empty;
   const all: Typed[] = [];
   for (const c of pool) {
     if (!c.used) all.push(c.typed);
@@ -2209,11 +2530,13 @@ function deriveSameSourceEquivalences(
   for (const source of nonNullSources) {
     for (const c of joinConditions.get(source) ?? []) all.push(c);
   }
-  if (all.some((c) => analyzeZeroSourceBool(c.expr).hasConstError)) return result;
+  if (all.some((c) => analyzeZeroSourceBool(c.expr).hasConstError)) return empty;
 
   const parent = new Map<number, number>();
   const colExpr = new Map<number, Extract<ScalarExpr, { op: "column" }>>();
   const existingPairs = new Set<string>();
+  const factsByCol = new Map<number, ConstantColumnFact[]>();
+  const factKeysByCol = new Map<number, Set<string>>();
   const find = (x: number): number => {
     let r = x;
     while (parent.get(r) !== r) r = parent.get(r) ?? r;
@@ -2225,36 +2548,124 @@ function deriveSameSourceEquivalences(
     }
     return r;
   };
+  const registerCol = (col: Extract<ScalarExpr, { op: "column" }>): void => {
+    if (!parent.has(col.index)) {
+      parent.set(col.index, col.index);
+      colExpr.set(col.index, col);
+    }
+  };
+  const recordFact = (
+    col: Extract<ScalarExpr, { op: "column" }>,
+    fact: ConstantColumnFact,
+  ): void => {
+    registerCol(col);
+    let keys = factKeysByCol.get(col.index);
+    if (keys === undefined) {
+      keys = new Set<string>();
+      factKeysByCol.set(col.index, keys);
+    }
+    if (keys.has(fact.key)) return;
+    keys.add(fact.key);
+    let list = factsByCol.get(col.index);
+    if (list === undefined) {
+      list = [];
+      factsByCol.set(col.index, list);
+    }
+    list.push(fact);
+  };
+
   for (const c of all) {
     const e = c.expr;
-    if (
-      e.op === "compare" &&
-      e.cmp === "=" &&
+    if (exprMayBeVolatile(e) || exprUsesInitPlan(e, initSlots)) continue;
+    if (e.op === "compare" && byteCollation(e.collation)) {
+      if (
+        e.cmp === "=" &&
+        e.left.op === "column" &&
+        e.right.op === "column" &&
+        e.left.index !== e.right.index &&
+        samePhysicalType(e.left.type, e.right.type) &&
+        nonNullSources.has(sourceOf(e.left.index)) &&
+        nonNullSources.has(sourceOf(e.right.index))
+      ) {
+        const lo = Math.min(e.left.index, e.right.index);
+        const hi = Math.max(e.left.index, e.right.index);
+        existingPairs.add(`${String(lo)}:${String(hi)}`);
+        registerCol(e.left);
+        registerCol(e.right);
+        const ra = find(e.left.index);
+        const rb = find(e.right.index);
+        if (ra !== rb) parent.set(ra, rb);
+        continue;
+      }
+      if (e.cmp !== "<>") {
+        if (
+          e.left.op === "column" &&
+          nonNullSources.has(sourceOf(e.left.index)) &&
+          isPurePropagatableConstant(e.right, initSlots) &&
+          samePhysicalType(e.left.type, e.right.type)
+        ) {
+          const valKey = constantExprKey(e.right);
+          if (valKey !== null) {
+            recordFact(e.left, {
+              kind: "compare",
+              cmp: e.cmp,
+              value: e.right,
+              type: e.left.type,
+              key: `cmp:${e.cmp}:${valKey}`,
+            });
+          }
+        } else if (
+          e.right.op === "column" &&
+          nonNullSources.has(sourceOf(e.right.index)) &&
+          isPurePropagatableConstant(e.left, initSlots) &&
+          samePhysicalType(e.right.type, e.left.type)
+        ) {
+          const valKey = constantExprKey(e.left);
+          if (valKey !== null) {
+            const cmp = FLIP_RANGE_CMP[e.cmp];
+            recordFact(e.right, {
+              kind: "compare",
+              cmp,
+              value: e.left,
+              type: e.right.type,
+              key: `cmp:${cmp}:${valKey}`,
+            });
+          }
+        }
+      }
+    } else if (
+      e.op === "inList" &&
+      !e.negated &&
       byteCollation(e.collation) &&
-      e.left.op === "column" &&
-      e.right.op === "column" &&
-      e.left.index !== e.right.index &&
-      samePhysicalType(e.left.type, e.right.type) &&
-      nonNullSources.has(sourceOf(e.left.index)) &&
-      nonNullSources.has(sourceOf(e.right.index))
+      e.arg.op === "column" &&
+      nonNullSources.has(sourceOf(e.arg.index)) &&
+      e.list.length > 0 &&
+      e.list.every(
+        (item) =>
+          isPurePropagatableConstant(item, initSlots) && samePhysicalType(item.type, e.arg.type),
+      )
     ) {
-      const lo = Math.min(e.left.index, e.right.index);
-      const hi = Math.max(e.left.index, e.right.index);
-      existingPairs.add(`${String(lo)}:${String(hi)}`);
-      if (!parent.has(e.left.index)) {
-        parent.set(e.left.index, e.left.index);
-        colExpr.set(e.left.index, e.left);
+      const itemKeys: string[] = [];
+      let allKeyed = true;
+      for (const item of e.list) {
+        const itemKey = constantExprKey(item);
+        if (itemKey === null) {
+          allKeyed = false;
+          break;
+        }
+        itemKeys.push(itemKey);
       }
-      if (!parent.has(e.right.index)) {
-        parent.set(e.right.index, e.right.index);
-        colExpr.set(e.right.index, e.right);
+      if (allKeyed) {
+        recordFact(e.arg, {
+          kind: "inList",
+          list: e.list,
+          type: e.arg.type,
+          key: `in:${itemKeys.join("|")}`,
+        });
       }
-      const ra = find(e.left.index);
-      const rb = find(e.right.index);
-      if (ra !== rb) parent.set(ra, rb);
     }
   }
-  if (parent.size === 0) return result;
+  if (parent.size === 0) return empty;
 
   const classes = new Map<number, number[]>();
   for (const idx of parent.keys()) {
@@ -2263,43 +2674,123 @@ function deriveSameSourceEquivalences(
     if (list === undefined) classes.set(root, [idx]);
     else list.push(idx);
   }
-  for (const members of classes.values()) {
-    const bySource = new Map<number, number[]>();
+  const classFacts = new Map<number, ConstantColumnFact[]>();
+  for (const [root, members] of classes) {
+    // 1. Same-source column-to-column equalities (existing closure).
+    const bySrc = new Map<number, number[]>();
+    const combinedFacts: ConstantColumnFact[] = [];
+    const combinedKeys = new Set<string>();
     for (const idx of members) {
       const src = sourceOf(idx);
-      const list = bySource.get(src);
-      if (list === undefined) bySource.set(src, [idx]);
+      const list = bySrc.get(src);
+      if (list === undefined) bySrc.set(src, [idx]);
       else list.push(idx);
-    }
-    for (const [src, cols] of bySource) {
-      if (cols.length < 2) continue;
-      cols.sort((a, b) => a - b);
-      const firstIdx = at(cols, 0);
-      const first = colExpr.get(firstIdx);
-      if (first === undefined) continue;
-      const derived = result.get(src) ?? [];
-      for (let i = 1; i < cols.length; i++) {
-        const otherIdx = at(cols, i);
-        if (existingPairs.has(`${String(firstIdx)}:${String(otherIdx)}`)) continue;
-        const other = colExpr.get(otherIdx);
-        if (other === undefined || !samePhysicalType(first.type, other.type)) continue;
-        derived.push({
-          expr: {
-            op: "compare",
-            cmp: "=",
-            left: first,
-            right: other,
-            collation: null,
-            type: { kind: "bool" },
-          },
-          nullable: true,
-          big: false,
-        });
+      for (const fact of factsByCol.get(idx) ?? []) {
+        if (combinedKeys.has(fact.key)) continue;
+        combinedKeys.add(fact.key);
+        combinedFacts.push(fact);
       }
-      if (derived.length > 0) result.set(src, derived);
+    }
+    if (combinedFacts.length > 0) classFacts.set(root, combinedFacts);
+    for (const [src, cols] of bySrc) {
+      if (cols.length >= 2) {
+        cols.sort((a, b) => a - b);
+        const firstIdx = at(cols, 0);
+        const first = colExpr.get(firstIdx);
+        if (first !== undefined) {
+          const derived = bySource.get(src) ?? [];
+          for (let i = 1; i < cols.length; i += 1) {
+            const otherIdx = at(cols, i);
+            if (existingPairs.has(`${String(firstIdx)}:${String(otherIdx)}`)) continue;
+            const other = colExpr.get(otherIdx);
+            if (other === undefined || !samePhysicalType(first.type, other.type)) continue;
+            derived.push({
+              expr: {
+                op: "compare",
+                cmp: "=",
+                left: first,
+                right: other,
+                collation: null,
+                type: { kind: "bool" },
+              },
+              nullable: true,
+              big: false,
+            });
+          }
+          if (derived.length > 0) bySource.set(src, derived);
+        }
+      }
+    }
+    // 2. Transitive constant / range / IN propagation across every member of the equivalence class.
+    if (combinedFacts.length > 0 && members.length >= 2) {
+      for (const idx of members) {
+        const targetCol = colExpr.get(idx);
+        if (targetCol === undefined) continue;
+        const already = factKeysByCol.get(idx);
+        const src = sourceOf(idx);
+        let derived = bySource.get(src);
+        for (const fact of combinedFacts) {
+          if (already?.has(fact.key) === true) continue;
+          if (!samePhysicalType(targetCol.type, fact.type)) continue;
+          if (derived === undefined) {
+            derived = [];
+            bySource.set(src, derived);
+          }
+          derived.push(materializeConstantFact(targetCol, fact));
+        }
+      }
     }
   }
-  return result;
+
+  const forOuterJoinRhs = (
+    rhsSource: number,
+    accSources: ReadonlySet<number>,
+    joinConds: readonly Typed[],
+  ): Typed[] => {
+    const out: Typed[] = [];
+    const seen = new Set<string>();
+    for (const c of joinConds) {
+      const e = c.expr;
+      if (
+        e.op !== "compare" ||
+        e.cmp !== "=" ||
+        !byteCollation(e.collation) ||
+        e.left.op !== "column" ||
+        e.right.op !== "column" ||
+        !samePhysicalType(e.left.type, e.right.type)
+      ) {
+        continue;
+      }
+      const leftSrc = sourceOf(e.left.index);
+      const rightSrc = sourceOf(e.right.index);
+      let lhsCol: Extract<ScalarExpr, { op: "column" }> | null = null;
+      let rhsCol: Extract<ScalarExpr, { op: "column" }> | null = null;
+      if (rightSrc === rhsSource && accSources.has(leftSrc) && nonNullSources.has(leftSrc)) {
+        lhsCol = e.left;
+        rhsCol = e.right;
+      } else if (
+        leftSrc === rhsSource &&
+        accSources.has(rightSrc) &&
+        nonNullSources.has(rightSrc)
+      ) {
+        lhsCol = e.right;
+        rhsCol = e.left;
+      }
+      if (lhsCol === null || rhsCol === null || !parent.has(lhsCol.index)) continue;
+      const facts = classFacts.get(find(lhsCol.index));
+      if (facts === undefined) continue;
+      for (const fact of facts) {
+        if (!samePhysicalType(rhsCol.type, fact.type)) continue;
+        const dedupeKey = `${String(rhsCol.index)}:${fact.key}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        out.push(materializeConstantFact(rhsCol, fact));
+      }
+    }
+    return out;
+  };
+
+  return { bySource, forOuterJoinRhs };
 }
 
 /**
@@ -2364,17 +2855,6 @@ function promoteZeroSourceErrors(pool: Conjunct[], initSlots: ReadonlySet<number
   for (const c of rest) pool.push(c);
 }
 
-const VOLATILE_LOWER_FNS = new Set([
-  "nextval",
-  "currval",
-  "lastval",
-  "setval",
-  "random",
-  "gen_random_uuid",
-  "clock_timestamp",
-  "timeofday",
-]);
-
 function exprMayBeVolatile(expr: ScalarExpr): boolean {
   switch (expr.op) {
     case "literal":
@@ -2393,7 +2873,7 @@ function exprMayBeVolatile(expr: ScalarExpr): boolean {
     case "or":
       return expr.args.some(exprMayBeVolatile);
     case "call":
-      return VOLATILE_LOWER_FNS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
+      return VOLATILE_OR_SEQUENCE_FUNCTIONS.has(expr.fn) || expr.args.some(exprMayBeVolatile);
     case "case":
       return (
         expr.branches.some((b) => exprMayBeVolatile(b.when) || exprMayBeVolatile(b.then)) ||
@@ -2477,25 +2957,46 @@ function filterUnit(unit: Unit, conjuncts: readonly Typed[], builder: PlanBuilde
   };
 }
 
+/** One equality between a join's sides; `nullSafe` is IS NOT DISTINCT FROM. */
+interface JoinKey {
+  readonly left: ScalarExpr;
+  readonly right: ScalarExpr;
+  readonly nullSafe: boolean;
+}
+
+/** Whether a hash join can key on both operands (exec/join-keys.ts). */
+function hashableKeys(expr: { readonly left: ScalarExpr; readonly right: ScalarExpr }): boolean {
+  const left = expr.left.type;
+  return (
+    left.kind === expr.right.type.kind &&
+    left.kind !== "locator" &&
+    (left.kind !== "json" || left.binary)
+  );
+}
+
 /** Equality conditions between `left` and `right` (as key pairs) and the rest. */
 function splitConditions(
   conditions: readonly Typed[],
   left: ReadonlySet<number>,
   right: ReadonlySet<number>,
-): { keys: Array<{ left: ScalarExpr; right: ScalarExpr }>; rest: Typed[] } {
-  const keys: Array<{ left: ScalarExpr; right: ScalarExpr }> = [];
+): { keys: JoinKey[]; rest: Typed[] } {
+  const keys: JoinKey[] = [];
   const rest: Typed[] = [];
   for (const typed of conditions) {
     const expr = typed.expr;
-    if (expr.op === "compare" && expr.cmp === "=" && byteCollation(expr.collation)) {
+    const nullSafe = expr.op === "distinctFrom" && expr.negated;
+    if (
+      (nullSafe || (expr.op === "compare" && expr.cmp === "=" && byteCollation(expr.collation))) &&
+      hashableKeys(expr)
+    ) {
       const l = sourcesOf(expr.left);
       const r = sourcesOf(expr.right);
       if (l.size > 0 && r.size > 0 && subset(l, left) && subset(r, right)) {
-        keys.push({ left: expr.left, right: expr.right });
+        keys.push({ left: expr.left, right: expr.right, nullSafe });
         continue;
       }
       if (l.size > 0 && r.size > 0 && subset(l, right) && subset(r, left)) {
-        keys.push({ left: expr.right, right: expr.left });
+        keys.push({ left: expr.right, right: expr.left, nullSafe });
         continue;
       }
     }
@@ -3068,6 +3569,7 @@ function relHasWindowOrAggregate(rel: Rel): boolean {
     case "distinct":
     case "fetch":
     case "series":
+    case "jsonRows":
       return relHasWindowOrAggregate(rel.input);
     case "join":
       return relHasWindowOrAggregate(rel.left) || relHasWindowOrAggregate(rel.right);
@@ -3105,25 +3607,22 @@ function assertSafeLateralCorrelationKeys(
   left: Unit,
   right: Unit,
   conditions: readonly Typed[],
-): void {
-  const partitionedKeys = new Set<number>();
-  for (const unit of [left, right]) {
-    if (!relHasWindowOrAggregate(unit.rel)) continue;
-    for (let i = 0; i < unit.columns.length; i += 1) {
-      const col = unit.columns[i];
-      const v = unit.layout[i];
-      if (col !== undefined && v !== undefined && col.name.startsWith(LATERAL_KEY_PREFIX)) {
-        partitionedKeys.add(v);
-      }
-    }
+): ReadonlySet<number> | undefined {
+  const unchecked = new Set<number>();
+  if (left.uncheckedLateralKeys !== undefined) {
+    for (const v of left.uncheckedLateralKeys) unchecked.add(v);
   }
-  if (partitionedKeys.size === 0) return;
+  if (right.uncheckedLateralKeys !== undefined) {
+    for (const v of right.uncheckedLateralKeys) unchecked.add(v);
+  }
+  if (unchecked.size === 0) return undefined;
+  const satisfied = new Set<number>();
   for (const typed of conditions) {
     let touchesKey = false;
     for (const v of columnsIn(typed.expr)) {
-      if (partitionedKeys.has(v)) {
+      if (unchecked.has(v)) {
         touchesKey = true;
-        break;
+        satisfied.add(v);
       }
     }
     if (!touchesKey) continue;
@@ -3143,6 +3642,8 @@ function assertSafeLateralCorrelationKeys(
       );
     }
   }
+  for (const v of satisfied) unchecked.delete(v);
+  return unchecked.size === 0 ? undefined : unchecked;
 }
 
 function joinUnits(
@@ -3153,20 +3654,25 @@ function joinUnits(
   rows: number,
   builder: PlanBuilder,
 ): Unit {
-  assertSafeLateralCorrelationKeys(left, right, conditions);
+  const keep = kind === "semi" || kind === "anti";
+  const uncheckedLateralKeys = assertSafeLateralCorrelationKeys(left, right, conditions);
   // Every join node lists every column of its inputs (layouts, position maps, output schema),
   // so a left-deep chain's plan grows with joins x columns. Under a preparation meter
   // (engine/copy-meter.ts) charge this join's per-column share before building it.
   chargeExactBytes(JOIN_COLUMN_BYTES * (left.layout.length + right.layout.length) + 1024);
   const { keys, rest } = splitConditions(conditions, left.sources, right.sources);
-  const leftPosition = positionIn(left.layout);
-  const rightPosition = positionIn(right.layout);
-  const bothLayout = [...left.layout, ...right.layout];
-  const both = positionIn(bothLayout);
-  const residual = andOf(rest.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, both) })));
-  const keep = kind === "semi" || kind === "anti";
+  const leftPosition = keys.length > 0 ? positionIn(left.layout) : null;
+  const rightPosition = keys.length > 0 ? positionIn(right.layout) : null;
+  const bothLayout = keep && rest.length === 0 ? left.layout : [...left.layout, ...right.layout];
+  const residual =
+    rest.length === 0
+      ? null
+      : (() => {
+          const both = positionIn(bothLayout);
+          return andOf(rest.map((typed) => ({ ...typed, expr: mapColumns(typed.expr, both) })));
+        })();
   const nullable = (columns: readonly RelColumn[], extended: boolean) =>
-    extended ? columns.map((col) => ({ ...col, nullable: true })) : columns;
+    extended ? columns.map((col) => (col.nullable ? col : { ...col, nullable: true })) : columns;
   const columns = keep
     ? left.columns
     : [
@@ -3175,8 +3681,10 @@ function joinUnits(
       ];
   const initSlots =
     builder.initPlans.length === 0 ? null : new Set(builder.initPlans.map((item) => item.slot));
-  const leftKeys = keys.map((key) => mapColumns(key.left, leftPosition));
-  const rightKeys = keys.map((key) => mapColumns(key.right, rightPosition));
+  const leftKeys =
+    leftPosition === null ? [] : keys.map((key) => mapColumns(key.left, leftPosition));
+  const rightKeys =
+    rightPosition === null ? [] : keys.map((key) => mapColumns(key.right, rightPosition));
   const skipEmptyProbe =
     (kind === "inner" || kind === "semi") &&
     ((keys.length > 0 && isSimpleSafeProbeRel(left.rel, initSlots)) ||
@@ -3195,7 +3703,7 @@ function joinUnits(
       right: right.rel,
       leftKeys,
       rightKeys,
-      nullSafe: keys.map(() => false),
+      nullSafe: keys.map((key) => key.nullSafe),
       ...(skipEmptyProbe ? { skipEmptyProbe: true as const } : {}),
       residual,
       publishes: [],
@@ -3206,6 +3714,7 @@ function joinUnits(
     rows: Math.max(1, rows),
     sources: keep ? left.sources : new Set([...left.sources, ...right.sources]),
     pointRead: false,
+    ...(uncheckedLateralKeys === undefined ? {} : { uncheckedLateralKeys }),
   };
 }
 
@@ -3457,6 +3966,15 @@ function orderInner(
   const open: Array<{ readonly conjunct: Conjunct; readonly position: number; units: number[] }> =
     [];
   const openAt: number[][] = Array.from({ length: n }, () => []);
+  let unusedGuard: boolean | undefined;
+  const hasUnusedNonVolatileGuard = (): boolean =>
+    (unusedGuard ??= pool.some(
+      (c) =>
+        !c.used &&
+        !c.fromJoinOn &&
+        !exprMayBeVolatile(c.typed.expr) &&
+        (c.sources.size === 0 || unitsOf(c.sources) !== null),
+    ));
   let priorZeroBarrierOpen = false;
   for (const [position, conjunct] of pool.entries()) {
     if (conjunct.used) continue;
@@ -3473,12 +3991,14 @@ function orderInner(
     }
     if (priorZeroBarrierOpen) {
       const expr = conjunct.typed.expr;
-      const isSimpleColEq =
-        expr.op === "compare" &&
-        expr.cmp === "=" &&
-        expr.left.op === "column" &&
-        expr.right.op === "column";
-      if (!isSimpleColEq) continue;
+      const analysis = analyzeZeroSourceBool(expr);
+      // Correlation and JOIN ON predicates belong to FROM and must join before a volatile WHERE
+      // filter runs; non-fallible, non-volatile join predicates also never change error semantics.
+      // A fallible JOIN ON must not jump ahead of an unused non-volatile WHERE guard.
+      const safeToJoin =
+        (!analysis.mayError && !exprMayBeVolatile(expr)) ||
+        (conjunct.fromJoinOn && !exprMayBeVolatile(expr) && !hasUnusedNonVolatileGuard());
+      if (!safeToJoin) continue;
     }
     const units = unitsOf(conjunct.sources);
     if (units === null) continue;
@@ -3487,7 +4007,9 @@ function orderInner(
       open.push({ conjunct, position, units });
     }
     const expr = conjunct.typed.expr;
-    const equality = expr.op === "compare" && expr.cmp === "=";
+    // `IS NOT DISTINCT FROM` is a hash key as `=` is, and what a rewritten LATERAL joins by.
+    const equality =
+      (expr.op === "compare" && expr.cmp === "=") || (expr.op === "distinctFrom" && expr.negated);
     planned.push({
       units,
       selectivity: equality
@@ -3620,8 +4142,8 @@ function exhaustiveOrder(
   const outside: number[] = [];
   const connected: number[] = [];
   for (let mask = 1; mask <= full; mask += 1) {
+    if (at(last, mask) === -1) continue;
     const current = at(cost, mask);
-    if (current === Infinity) continue;
     outside.length = 0;
     connected.length = 0;
     for (let index = 0; index < n; index += 1) {
@@ -3635,7 +4157,8 @@ function exhaustiveOrder(
       const next = mask | (1 << index);
       const total =
         current + stepCost(at(rows, mask), at(ready, index).rows, at(rows, next), keyed, costs);
-      if (total < at(cost, next)) {
+      // An estimate over deep joins or CTE chains can overflow to Infinity; keep the first valid step.
+      if (at(last, next) === -1 || total < at(cost, next)) {
         cost[next] = total;
         last[next] = index;
       }
@@ -3715,7 +4238,8 @@ function greedyOrder(
       const cost =
         stepCost(rows, at(ready, index).rows, out, keyed, costs) +
         (keyed ? 0 : Number.MAX_SAFE_INTEGER / 4);
-      if (cost < choiceCost) {
+      // The estimate of a long enough cross product is infinite.
+      if (choice === -1 || cost < choiceCost) {
         choice = index;
         choiceCost = cost;
         choiceRows = out;
@@ -3743,6 +4267,31 @@ export function lowerSetOperation(
   const values = union.values === true;
   if (first === undefined) throw new PlanningError("empty set operation", "XX000");
   let acc: LoweredRel = first;
+  const chain = new SetChain(() => builder.id());
+  // PostgreSQL resolves each pair of a set operation: an unknown-typed constant (NULL, a
+  // string literal) of one side takes the other side's type, and two unknowns are text. So an
+  // arm's unknowns are resolved here, against its partner, never settled first.
+  const side = (rel: LoweredRel, position: number): Typed => {
+    const col = at(rel.columns, position);
+    return (
+      rel.pending?.[position] ?? {
+        expr: column(position, col.type),
+        nullable: col.nullable,
+        big: col.big,
+      }
+    );
+  };
+  // The rows of VALUES are typed together instead: unknowns above a typed value take its type.
+  const members = [first, ...rest];
+  const valueTypes =
+    values && rest.every(({ columns }) => columns.length === first.columns.length)
+      ? first.columns.map((_, position) =>
+          commonType(
+            members.map((member) => side(member, position)),
+            "VALUES",
+          ),
+        )
+      : null;
   for (const [index, next] of rest.entries()) {
     const op = union.ops[index] ?? "union";
     if (next.columns.length !== acc.columns.length)
@@ -3750,19 +4299,6 @@ export function lowerSetOperation(
         `each ${op.toUpperCase()} query must have the same number of columns`,
         "42601",
       );
-    // PostgreSQL resolves each pair of a set operation: an unknown-typed constant (NULL, a
-    // string literal) of one side takes the other side's type, and two unknowns are text. So an
-    // arm's unknowns are resolved here, against its partner, never settled first.
-    const side = (rel: LoweredRel, position: number): Typed => {
-      const col = at(rel.columns, position);
-      return (
-        rel.pending?.[position] ?? {
-          expr: column(position, col.type),
-          nullable: col.nullable,
-          big: col.big,
-        }
-      );
-    };
     if (
       op.startsWith("except") &&
       [...acc.columns, ...next.columns].some(
@@ -3771,9 +4307,11 @@ export function lowerSetOperation(
     )
       throw unsupported("setOp", "EXCEPT blank-padded CHAR equality");
     const context = values ? "VALUES" : (op.split(" ")[0] ?? op).toUpperCase();
-    const types = acc.columns.map((_, position) =>
-      commonType([side(acc, position), side(next, position)], context),
-    );
+    const types =
+      valueTypes ??
+      acc.columns.map((_, position) =>
+        commonType([side(acc, position), side(next, position)], context),
+      );
     const conform = (input: LoweredRel): LoweredRel => {
       const casts = input.columns.map((_, position) =>
         coerce(side(input, position), at(types, position), "implicit", builder.parameters),
@@ -3811,32 +4349,34 @@ export function lowerSetOperation(
         unifiedType.kind === "text" &&
         unifiedType.fixed !== true &&
         (unifiedType.maxLength !== undefined || firstKnown?.varchar === true);
-      const { varchar: _ignored, ...baseCol } = col;
-      void _ignored;
+      const collation = setCollation(col, right.columns[position] ?? {}, op !== "union all");
       return {
-        ...baseCol,
+        name: col.name,
+        ...(col.label === undefined ? {} : { label: col.label }),
+        ...(col.record ? { record: true as const } : {}),
+        ...(col.orderOrigin === undefined ? {} : { orderOrigin: col.orderOrigin }),
         type: unifiedType,
         nullable: col.nullable || (right.columns[position]?.nullable ?? true),
         big: col.big || (right.columns[position]?.big ?? false),
         ...(isVarchar ? { varchar: true as const } : {}),
+        // All the rows of VALUES are of one query; another set operation's column is a new one.
+        ...(values ? collation : columnCollation(collation)),
       };
     });
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
-    if (
-      !(kind === "union" && all === "all") &&
-      types.some((type) => type.kind === "json" && !type.binary)
-    )
-      throw new PlanningError("could not identify an equality operator for type json", "42883");
+    if (!(kind === "union" && all === "all"))
+      for (const type of types) requireKeyType(type, "equality");
+    const respelled = kind === "union" && all !== "all" && mixesSpellings(types);
     acc = {
-      rel: {
-        op: "setOp",
-        id: builder.id(),
+      rel: chain.apply(
         kind,
-        all: all === "all",
-        inputs: [left.rel, right.rel],
-        output: outputColumns(columns),
-      },
+        all === "all",
+        left.rel,
+        right.rel,
+        outputColumns(columns),
+        respelled ? (rel) => distinctRows({ rel, columns }, builder) : undefined,
+      ),
       columns,
       rows:
         (left.rows ?? DEFAULT_TABLE_ROWS) +
@@ -3855,98 +4395,4 @@ export function lowerSetOperation(
         rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) },
         orderMeta,
       };
-}
-
-/** WITH RECURSIVE (and GENERATE_SERIES): base, then the step over the work table, to a fixpoint. */
-export function lowerRecursive(
-  recursive: NonNullable<TableSource["recursive"]>,
-  builder: PlanBuilder,
-  lowerInner: BlockLowerer,
-): LoweredRel {
-  if (recursive.series !== undefined) {
-    // Bind the original SRF arguments before unknowns/parameters settle in a SELECT list.
-    const arity = seriesArgumentCount(recursive);
-    if (arity !== 2 && arity !== 3)
-      throw unsupported("function", "GENERATE_SERIES without original-arity provenance");
-    const args = recursive.base.select.map((item) =>
-      lowerExpression(item.expression, { column: () => undefined }, builder.state),
-    );
-    const call = callFunction("generate_series", args.slice(0, arity), builder.state);
-    if (call.expr.op !== "call") throw new TypeError("Expected series overload");
-    if (call.expr.type.kind === "decimal") throw unsupported("function", "numeric GENERATE_SERIES");
-    const expressions = [...call.expr.args];
-    if (arity === 2) {
-      const step = args[2];
-      if (step === undefined) throw new TypeError("Missing default series step");
-      expressions.push(coerce(step, call.expr.type, "implicit", builder.parameters).expr);
-    }
-    const columns = expressions.map((expr, index) => ({
-      name: recursive.base.select[index]?.alias ?? "argument",
-      type: expr.type,
-      nullable: args[index]?.nullable ?? true,
-      big: expr.type.kind === "int64" && call.big,
-    }));
-    const input: Rel = {
-      op: "values",
-      id: builder.id(),
-      rows: [expressions],
-      output: outputColumns(columns),
-    };
-    return {
-      columns,
-      rel: {
-        op: "series",
-        id: builder.id(),
-        kind: recursive.series,
-        input,
-        output: outputColumns(columns),
-      },
-    };
-  }
-  const base = lowerInner(recursive.base, builder);
-  const workTable = builder.workTable();
-  // The work table's columns are the base's, nullable (a step may produce NULLs).
-  const columns = base.columns.map((col) => ({ ...col, nullable: true }));
-  builder.workTables.set(recursive.reference, { id: workTable, columns });
-  const step = lowerInner(recursive.step, builder);
-  builder.workTables.delete(recursive.reference);
-  if (step.columns.length !== columns.length)
-    throw new PlanningError(
-      "the recursive term must return as many columns as the non-recursive term",
-      "42601",
-    );
-  const casts = step.columns.map((col, position) =>
-    coerce(
-      { expr: column(position, col.type), nullable: col.nullable, big: col.big },
-      columns[position]?.type ?? col.type,
-      "implicit",
-      builder.parameters,
-    ),
-  );
-  const stepRel: Rel = casts.every((cast) => cast.expr.op === "column")
-    ? step.rel
-    : {
-        op: "project",
-        id: builder.id(),
-        input: step.rel,
-        exprs: casts.map((cast) => cast.expr),
-        output: outputColumns(columns),
-      };
-  return {
-    rel: {
-      op: "recursive",
-      id: builder.id(),
-      workTable,
-      all: recursive.all,
-      base: base.rel,
-      step: stepRel,
-      output: outputColumns(columns),
-    },
-    columns,
-    orderMeta: {
-      __recursive: recursive.all,
-      base: base.orderMeta ?? base.orderExprs,
-      step: step.orderMeta ?? step.orderExprs,
-    },
-  };
 }

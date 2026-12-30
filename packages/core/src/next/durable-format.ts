@@ -8,7 +8,7 @@
  * checksummed slot is not an empty/torn slot. Reserved masks enumerate every permitted bit;
  * writers emit zero for the remainder, readers refuse it. Scratch/transport are not durable.
  *
- * PC2: compatibility belongs to the outer gates, not lazy nested decoders. A writer adding a
+ * Compatibility belongs to the outer gates, not lazy nested decoders. A writer adding a
  * nested tag/encoding must raise minimum reader, and minimum writer if an older writer cannot
  * fully rewrite it, durably BEFORE feature bytes enter WAL/data. Under supported gates an
  * unknown nested tag is corruption: refuse before consuming it or publishing derived state.
@@ -16,14 +16,14 @@
  * The native vocabulary/profile guard below catches an unassigned vocabulary extension.
  * The independent native writer ledger also guards read-optional fields before acquisition.
  */
-/** Shared reference-table envelope; the manifest also carries its logical format version18. */
+/** Shared reference-table envelope; the manifest also carries its logical format version19. */
 export const METADATA_ENVELOPE_VERSION = 1;
 /** Root reader capability; incompatible nested bytes advance this or the exact manifest barrier. */
-export const DURABLE_READER_VERSION = 15;
-export const MANIFEST_FORMAT_VERSION = 18;
+export const DURABLE_READER_VERSION = 17;
+export const MANIFEST_FORMAT_VERSION = 19;
 export const ROOT_SLOT_HEADER_BYTES = 16;
-/** Profile8 escape: two independently checked u32 capability selectors precede the manifest. */
-export const DURABLE_WRITER_VERSION = 15;
+/** Two independently checked u32 capability selectors precede the manifest. */
+export const DURABLE_WRITER_VERSION = 17;
 export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;
 export const ROOT_SLOT_PAYLOAD_OFFSET = ROOT_SLOT_HEADER_BYTES + ROOT_SLOT_CAPABILITY_BYTES;
@@ -41,66 +41,24 @@ export const DATABASE_IDENTITY_CODEC = Object.freeze({
 } as const);
 
 import { DurableFormatError } from "./errors.js";
-export { DurableFormatError };
-export type FormatErrorType = new (message: string) => Error & { readonly code: string };
-export interface FormatField {
-  readonly name: string;
-  readonly offset: number;
-  readonly width: 1 | 2 | 4;
-  readonly values?: readonly number[];
-  /** Permitted bits; every other bit is reserved-zero. */
-  readonly mask?: number;
-}
-/** Header selectors can name an outer envelope (manifest envelope1) plus its logical version13. */
-interface Format {
-  readonly magic: number | null;
-  readonly version: number;
-  readonly parent?: string;
-  readonly versionIn: "header" | "magic" | "parent" | "platform";
-  readonly fields: readonly FormatField[];
-  /** Canonical refusals on already assigned lanes; no new accepted vocabulary. */
-  readonly canonicalFields?: readonly FormatField[];
-  readonly paddingZero?: number;
-  readonly decoder: string;
-  readonly state: "implemented" | "design";
-}
-const magic = (value: number): FormatField => ({
-  name: "magic",
-  offset: 0,
-  width: 4,
-  values: [value],
-});
-const version = (offset: number, width: 1 | 2 | 4 = 1): FormatField => ({
-  name: "version",
-  offset,
-  width,
-  values: [1],
-});
-const zero = (offset: number, width: 1 | 2 | 4): FormatField => ({
-  name: "reserved",
-  offset,
-  width,
-  mask: 0,
-});
-const envelope = (value: number, decoder: string) =>
-  ({
-    magic: value,
-    version: 1,
-    versionIn: "header",
-    fields: [magic(value), version(4)],
-    decoder,
-    state: "implemented",
-  }) as const satisfies Format;
-const inherited = (parent: string, decoder: string, fields: readonly FormatField[] = []) =>
-  ({
-    magic: null,
-    version: 1,
-    versionIn: "parent",
-    parent,
-    fields,
-    decoder,
-    state: "implemented",
-  }) as const satisfies Format;
+import { CATALOG_NATIVE_GRAMMAR } from "./catalog-grammar.js";
+import {
+  VALUE_CODECS,
+  VALUE_FORMATS,
+  envelope,
+  inherited,
+  magic,
+  requireBits,
+  requireFields,
+  requireTag,
+  version,
+  zero,
+  type Format,
+  type FormatErrorType,
+  type FormatField,
+} from "./durable-value-format.js";
+export { CATALOG_NATIVE_GRAMMAR, DurableFormatError, requireBits, requireTag };
+export type { FormatErrorType, FormatField };
 
 export const DURABLE_CODECS = {
   groupAggregate: {
@@ -163,6 +121,17 @@ export const DURABLE_CODECS = {
     large: 128,
   },
   frame: { commit: 1 },
+  /** The table of retired keys (access/key-forwards.ts), which no catalog record describes. */
+  keyForwards: {
+    tableId: 0x7fff_ff00,
+    schemaVersion: 1,
+    columns: ["ordinal", "fromRef", "fromValues", "toRef", "toValues", "noticedTo", "expiresAt"],
+    /** A ref: the table's id (u32, big-endian), its kind, and what the kind says. */
+    refKind: { key: 0, digest: 1, spent: 2 },
+    inlineKeyBytes: 200,
+    digest: "SHA-256",
+    ledgerOrdinal: 0,
+  },
   legacySnapshotPrefix: [0x4d, 0x49, 0x4e, 0x53, 0x4e, 0x41, 0x50, 0x31],
   snapshotValue: { null: 0, define: 1, reference: 2 },
   snapshot: {
@@ -187,39 +156,12 @@ export const DURABLE_CODECS = {
     fts: 8,
     ftsMutation: 9,
   },
-  column: {
-    bool: 1,
-    i32: 2,
-    f64: 3,
-    f32: 4,
-    int64: 5,
-    decimal: 6,
-    varlen: 7,
-    fixed16: 8,
-    interval: 9,
-  },
-  arrayElement: {
-    bool: 1,
-    int16: 2,
-    int32: 3,
-    int64: 4,
-    float32: 5,
-    float64: 6,
-    decimal: 7,
-    date: 8,
-    time: 9,
-    timestamp: 10,
-    timestamptz: 11,
-    interval: 12,
-    text: 13,
-    bytes: 14,
-    uuid: 15,
-    enum: 16,
-  },
+  column: VALUE_CODECS.column,
+  arrayElement: VALUE_CODECS.arrayElement,
   columnLayout: ["bool", "i32", "f64", "f32", "int64", "decimal", "varlen", "fixed16", "interval"],
   sketchPrecision: 10,
-  arrayDimensions: 6,
-  decimalSpecialTag: { finite: 0, nan: 1, positiveInfinity: 2, negativeInfinity: 3 },
+  arrayDimensions: VALUE_CODECS.arrayDimensions,
+  decimalSpecialTag: VALUE_CODECS.decimalSpecialTag,
   key: { nullFirst: 0, value: 1, nullLast: 2, escape: 255, terminator: 1 },
   decimalKey: {
     negativeInfinity: 1,
@@ -248,15 +190,15 @@ export const DURABLE_CODECS = {
     "array",
   ],
   statistic: [0, 1, 2, 3, 4, 5],
-  boolean: [0, 1],
+  boolean: VALUE_CODECS.boolean,
   jsonBoolean: [false, true],
   presentFlag: [true],
   int32Bits: [16, 32],
   simpleSql: ["boolean", "number", "string", "datetime"],
   sqlDomain: ["numeric", "json", "jsonb", "uuid", "date", "time", "interval", "array", "enum"],
-  decimalSpecial: [0, 1, 2, 3],
-  integerRepr: [0, 1],
-  decimalRepr: [0, 1, 2],
+  decimalSpecial: VALUE_CODECS.decimalSpecial,
+  integerRepr: VALUE_CODECS.integerRepr,
+  decimalRepr: VALUE_CODECS.decimalRepr,
   rowIds: [0, 1],
   sketchForm: [0, 1],
   catalogOperation: [
@@ -298,21 +240,6 @@ export const DURABLE_CODECS = {
  * All known fields are semantic: ! requires understanding even when presence is conditional.
  * Family21/config26 implement portable FTS definitions; family20 remains trigger-owned.
  * Do not reorder: append fields/families under the catalog reader capability gate. */
-/** Lead-confirmed catalog1 allocation; selectors are isolated at stage1 integration. */
-export const CATALOG_NATIVE_GRAMMAR = {
-  version: 1,
-  recordVersion: 1,
-  expressionDialect: 1,
-  rootMagic: 0x5452434d,
-  pageMagic: 0x4750434d,
-  streamMagic: 0x5441434d,
-  changeMagic: 0x4748434d,
-  pageBytes: 256 * 1024,
-  fanOut: 64,
-  maximumDepth: 8,
-  maximumEnumLabels: 65536,
-  maximumEnumLabelBytes: 63,
-} as const;
 
 /** Physical page limits; long dictionaries/lists use trees, never a total-document limit. */
 export const FTS_NATIVE_GRAMMAR = {
@@ -820,9 +747,7 @@ export const DURABLE_FORMATS = {
     decoder: "decodeBody",
     state: "implemented",
   },
-  column: inherited("commitBody", "decodeColumn", [
-    { name: "layout", offset: 0, width: 1, values: [1, 2, 3, 4, 5, 6, 7, 8, 9] },
-  ]),
+  column: VALUE_FORMATS.column,
   catalogRoot: {
     ...envelope(CATALOG_NATIVE_GRAMMAR.rootMagic, "decodeCatalogRoot"),
     fields: [magic(CATALOG_NATIVE_GRAMMAR.rootMagic), version(4), zero(5, 1), zero(6, 2)],
@@ -877,24 +802,7 @@ export const DURABLE_FORMATS = {
   runBloom: inherited("manifest", "RunReader.open:bloom", [
     { name: "xxHash32 double-hash probes", offset: 4, width: 1, values: [7] },
   ]),
-  arrayValue: {
-    magic: null,
-    version: 1,
-    versionIn: "header",
-    fields: [
-      version(0),
-      {
-        name: "element",
-        offset: 1,
-        width: 1,
-        values: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-      },
-      { name: "dimensions", offset: 2, width: 1, values: [0, 1, 2, 3, 4, 5, 6] },
-      { name: "flags", offset: 3, width: 1, mask: 1 },
-    ],
-    decoder: "decodeArrayValue",
-    state: "implemented",
-  },
+  arrayValue: VALUE_FORMATS.arrayValue,
   // Portable snapshot1 is independent of native storage layouts.
   snapshot: {
     magic: 0x4e534e4d,
@@ -970,13 +878,6 @@ export const DURABLE_FORMATS = {
 } as const satisfies Readonly<Record<string, Format>>;
 export type DurableFormatName = keyof typeof DURABLE_FORMATS;
 
-/** Persisted hints/scratch are swept/rebuilt, never recovery authorities or supported formats. */
-export const PRIVATE_FORMATS = {
-  metadataJournal: 0x504d4e4d,
-  simulatedIdbWal: 0x4c41574d,
-  spillPage: 0x50534e4d,
-  scratchRanges: 0x524e534d,
-} as const;
 /** Canonical run v1 flags, full-key Bloom recipe and dictionary gzip bit. */
 export const RESERVED_MASKS = {
   directoryFlags: 7,
@@ -1027,22 +928,6 @@ export const RUN_CODEC = {
   seed2: 0x9747b28c,
 } as const;
 
-export function requireTag<T extends number | string | boolean>(
-  value: T,
-  allowed: readonly T[],
-  what: string,
-  ErrorType: FormatErrorType = DurableFormatError,
-): void {
-  if (!allowed.includes(value)) throw new ErrorType(`Unknown ${what}: ${String(value)}`);
-}
-export function requireBits(
-  value: number,
-  mask: number,
-  what: string,
-  ErrorType: FormatErrorType = DurableFormatError,
-): void {
-  if ((value & ~mask) !== 0) throw new ErrorType(`Nonzero reserved bits in ${what}`);
-}
 /** Refusal-only constraints on existing lanes: no new accepted native vocabulary/profile.
  * Dynamic padding runs from28+bodyLength through the final checksum (exclusive).
  */
@@ -1064,31 +949,15 @@ export function requireHeader(
   bytes: Uint8Array,
   ErrorType: FormatErrorType = DurableFormatError,
 ): void {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const fields = durableFields(format);
-  for (const field of fields) {
-    if (field.offset + field.width > bytes.length)
-      throw new ErrorType(`Truncated ${format} ${field.name}`);
-    const value =
-      field.width === 1
-        ? view.getUint8(field.offset)
-        : field.width === 2
-          ? view.getUint16(field.offset, true)
-          : view.getUint32(field.offset, true);
-    if (field.values !== undefined)
-      requireTag(value, field.values, `${format} ${field.name}`, ErrorType);
-    if (field.mask !== undefined)
-      requireBits(value, field.mask, `${format} ${field.name}`, ErrorType);
-  }
+  requireFields(format, durableFields(format), bytes, ErrorType);
 }
-function freeze(value: object): void {
+function freezeDeep(value: object): void {
   for (const child of Object.values(value) as unknown[])
-    if (typeof child === "object" && child !== null) freeze(child);
+    if (typeof child === "object" && child !== null) freezeDeep(child);
   Object.freeze(value);
 }
-freeze(DURABLE_FORMATS);
-freeze(DURABLE_CODECS);
-freeze(PRIVATE_FORMATS);
+freezeDeep(DURABLE_FORMATS);
+freezeDeep(DURABLE_CODECS);
 Object.freeze(RUN_CODEC);
 Object.freeze(RESERVED_MASKS);
 Object.freeze(CONDITIONAL_FORMAT);
@@ -1104,6 +973,10 @@ Object.freeze(LARGE_CODEC);
  * profile14 records whether a committed request returned rows, in its commit body10 request and
  * its manifest17 ledger outcome.
  * profile15 records optional index `managed` ownership and `nulls` placement in index catalog records.
+ * profile16 persists `decodedBytes` in `GroupRoot` (MGR1) so compaction planning agrees with the
+ * writer across sessions and reopens regardless of dictionary or gzip compression.
+ * profile17 stores retired primary keys in a table that no catalog record describes
+ * (`DURABLE_CODECS.keyForwards`): an earlier build would drop or misread its rows.
  * older development bindings are not supported predecessors (AGENTS.md).
  */
 export const NATIVE_READER_PROFILES: Readonly<
@@ -1124,6 +997,8 @@ export const NATIVE_READER_PROFILES: Readonly<
   13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
   14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
   15: Object.freeze({ manifest: 18, vocabulary: 1626587138 }),
+  16: Object.freeze({ manifest: 19, vocabulary: 514166712 }),
+  17: Object.freeze({ manifest: 19, vocabulary: 4201901159 }),
 });
 
 /** Required rewrite capability includes even fields that are optional for reading.
@@ -1137,6 +1012,8 @@ export const NATIVE_WRITER_PROFILES: typeof NATIVE_READER_PROFILES = Object.free
   13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
   14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
   15: Object.freeze({ manifest: 18, vocabulary: 1626587138 }),
+  16: Object.freeze({ manifest: 19, vocabulary: 514166712 }),
+  17: Object.freeze({ manifest: 19, vocabulary: 4201901159 }),
 });
 
 function canonicalVocabulary(value: unknown): string {
@@ -1151,7 +1028,7 @@ function canonicalVocabulary(value: unknown): string {
 
 /** FNV-1a is a source-vocabulary guard, NOT an on-disk checksum or an integrity boundary.
  * Required catalog field IDs/codecs participate. Read-optional fields need only a writer gate;
- * their source property names are not durable tags. B6 owns their capability classification. */
+ * their source property names are not durable tags. Lowering owns their capability classification. */
 export function nativeVocabularyFingerprint(
   schemas: Readonly<Record<string, readonly string[]>> = CATALOG_RECORD_SCHEMAS,
   features: ReadonlyArray<{

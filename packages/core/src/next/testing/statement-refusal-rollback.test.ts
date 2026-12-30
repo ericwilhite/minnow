@@ -33,6 +33,24 @@ for (const command of ["DELETE FROM t", "UPDATE t SET v = v + 100"])
         if (args[5] && ++attempted === 2) throw new MemtableMemoryError(256);
         return add.apply(this, args);
       });
+      // A batch of tombstones is refused at its second key too, with its first one added.
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+      const addBatch = KeyDelta.prototype.addBatch;
+      const batchRefusal = vi.spyOn(KeyDelta.prototype, "addBatch").mockImplementation(function (
+        this: KeyDelta,
+        ...args: Parameters<typeof addBatch>
+      ) {
+        const [bytes, offsets, count, rowIds, rowOffset, seq, tombstone, skip] = args;
+        const before = 2 - attempted;
+        if (!tombstone || count < before) {
+          if (tombstone) attempted += count;
+          addBatch.apply(this, args);
+          return;
+        }
+        addBatch.call(this, bytes, offsets, before - 1, rowIds, rowOffset, seq, tombstone, skip);
+        attempted = 2;
+        throw new MemtableMemoryError(256);
+      });
       try {
         await expect(core.execute(command)).rejects.toMatchObject({
           name: "MemoryAdmissionError",
@@ -41,6 +59,7 @@ for (const command of ["DELETE FROM t", "UPDATE t SET v = v + 100"])
         expect(attempted).toBe(2);
       } finally {
         refusal.mockRestore();
+        batchRefusal.mockRestore();
       }
       const rows = await core.execute("SELECT id, v FROM t ORDER BY id");
       if (!("batches" in rows)) throw new Error("Expected SELECT rows");

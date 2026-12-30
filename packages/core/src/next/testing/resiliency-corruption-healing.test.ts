@@ -158,6 +158,7 @@ describe("oversized torn root slot fallback and refusal", () => {
       shim.writeFileBytes(`db/${badSlot}`, oversized);
       shim.writeFileBytes(`db/${goodSlot}`, valid);
       shim.writeFileBytes("db/epoch", encodeEpochSlot(1));
+      shim.writeFileBytes("db/log", new Uint8Array(LOG_HEADER_SLOT_BYTES * 2));
       const dir = await shim.root.getDirectoryHandle("db");
       const backend = createOpfsBackend({ name: "db", directory: dir, locks: new SimLocks() });
       const lease = await backend.acquire();
@@ -1219,7 +1220,7 @@ describe("automatic unclaimed-staging cleanup on idle reopen", () => {
     const reopened = await harness.crash();
     expect(reopened.maintenance.stagingDropped).toBe(1);
 
-    // Wait for automatic idle publishes to drop unclaimed staging and release R8 waitingBytes.
+    // Wait for automatic idle publishes to drop unclaimed staging and release waitingBytes.
     const deadline = Date.now() + 5_000;
     while (
       Date.now() < deadline &&
@@ -1253,9 +1254,11 @@ describe("MinnowDatabaseClient checkIntegrity() and memoryStats()", () => {
       expect(integrity).toEqual({
         ok: true,
         storageOk: true,
+        storageChecked: true,
         storageError: null,
         invalidIndexes: [],
         corruptIndexes: [],
+        brokenKeyForwards: [],
         issues: [],
         checkedTables: 1,
         checkedIndexes: 2,
@@ -1681,7 +1684,8 @@ describe("checkIntegrity() detects corrupted non-indexed table data blobs (OPFS 
     const factory = new IDBFactory();
     const dbName = "audit-once-idb";
     let auditCalls = 0;
-    let seenSignal: AbortSignal | undefined;
+    const seen: Array<AbortSignal | undefined> = [];
+    let duringAudit: (() => void) | null = null;
     const rawBackend = createIndexedDbBackend({
       name: dbName,
       locks: new SimLocks(),
@@ -1698,7 +1702,8 @@ describe("checkIntegrity() detects corrupted non-indexed table data blobs (OPFS 
           signal?: AbortSignal,
         ) => {
           auditCalls++;
-          seenSignal = signal;
+          seen.push(signal);
+          duringAudit?.();
           await origAudit?.(signal);
         };
         return session;
@@ -1709,15 +1714,25 @@ describe("checkIntegrity() detects corrupted non-indexed table data blobs (OPFS 
     const p = await h.open();
     try {
       auditCalls = 0;
-      seenSignal = undefined;
       const controller = new AbortController();
       const report = await p.checkIntegrity({ signal: controller.signal, verifyIndexes: false });
       expect(report.ok).toBe(true);
       expect(auditCalls).toBe(1);
-      expect(seenSignal).toBe(controller.signal);
+      expect(seen.at(-1)?.aborted).toBe(false);
+
+      // The audit's signal is its own, which ends with the caller's (and with the path's close).
+      auditCalls = 0;
+      const reason = new Error("stop integrity check");
+      duringAudit = () => {
+        controller.abort(reason);
+      };
+      await expect(
+        p.checkIntegrity({ signal: controller.signal, verifyIndexes: false }),
+      ).rejects.toBe(reason);
+      expect(auditCalls).toBe(1);
+      expect(seen.at(-1)?.reason).toBe(reason);
 
       auditCalls = 0;
-      controller.abort(new Error("stop integrity check"));
       await expect(
         p.checkIntegrity({ signal: controller.signal, verifyIndexes: false }),
       ).rejects.toThrow("stop integrity check");

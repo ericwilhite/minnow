@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NativeLiveStore } from "../owner/live-store.js";
+import { LiveStore } from "../owner/live-store.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
 
 describe("live query scheduling latency and unkeyed suppression", () => {
@@ -10,7 +10,7 @@ describe("live query scheduling latency and unkeyed suppression", () => {
       await client.query("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
       await client.query("INSERT INTO t VALUES (1, 10)");
 
-      const store = new NativeLiveStore<{ id: number; v: number }>(
+      const store = new LiveStore<{ id: number; v: number }>(
         client,
         "SELECT id, v FROM t ORDER BY id",
         [],
@@ -67,7 +67,7 @@ describe("live query scheduling latency and unkeyed suppression", () => {
       await client.query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, hidden INTEGER)");
       await client.query("INSERT INTO items VALUES (1, 'a', 1), (2, 'b', 1)");
 
-      const store = new NativeLiveStore<{ id: number; label: string }>(
+      const store = new LiveStore<{ id: number; label: string }>(
         client,
         "SELECT id, label, hidden FROM items ORDER BY id",
         [],
@@ -93,10 +93,8 @@ describe("live query scheduling latency and unkeyed suppression", () => {
         ]);
         const notificationsAfterInit = notifications;
 
-        // Updating `hidden` advances the committed version while unkeyed `decode` projects
-        // identical rows: the store publishes a new snapshot with the advanced `version` (so
-        // callers tracking `version` observe commit progression) while reusing the exact frozen
-        // `rows` array reference (`snapshot.rows === initialSnap.rows`).
+        // The query selects `hidden`, so its result changes and the store publishes a new `version`
+        // and `result`. `decode` leaves `hidden` out: the rows stay the same array.
         await client.query("UPDATE items SET hidden = 2 WHERE id = 1");
         await publicationTurn();
         await until(() => {
@@ -144,7 +142,7 @@ describe("live query scheduling latency and unkeyed suppression", () => {
         subscribeCalls += 1;
         return origSubscribe(...args);
       };
-      const store = new NativeLiveStore<{ id: number; label: string }>(
+      const store = new LiveStore<{ id: number; label: string }>(
         client,
         "SELECT id, label FROM items ORDER BY id",
         [],

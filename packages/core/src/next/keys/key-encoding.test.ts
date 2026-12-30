@@ -8,14 +8,18 @@ import { INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN, type PhysicalType } from ".
 import { setValid, allocateValidity } from "../vector/validity.js";
 import { setInt128 } from "../vector/int128.js";
 import { VarlenBuilder } from "../vector/varlen.js";
+import { encodeArrayValue, type ArrayElement } from "../vector/array-value.js";
 import { newDictionaryId, type FlatVector, type Vector } from "../vector/vector.js";
+import { ArrayWalk } from "./array-walk.js";
 import {
   KeyBatch,
   KeyWriter,
   UnindexableTypeError,
   encodeEqualityKey,
   encodeKeyBatch,
+  encodeOneKey,
   encodeSortKey,
+  equalityKeyRoom,
   indexKeyKind,
   type DecimalKey,
   type IntervalKey,
@@ -351,7 +355,7 @@ describe("key encoding consistency (generated)", () => {
   });
 });
 
-describe("what may be a persisted key (lead ruling, review A1-2 finding 3)", () => {
+describe("what may be a persisted key", () => {
   it("refuses arrays and JSON at DDL and makes enum indexes equality-only", () => {
     expect(() => indexKeyKind({ kind: "array", element: { kind: "int32", bits: 32 } })).toThrow(
       UnindexableTypeError,
@@ -363,7 +367,7 @@ describe("what may be a persisted key (lead ruling, review A1-2 finding 3)", () 
     expect(indexKeyKind({ kind: "interval" })).toBe("ordered");
   });
 
-  it("never encodes JSON bytes as a key (review probe: '2' vs '10', '1' vs '1.0')", () => {
+  it("never encodes JSON bytes as a key ('2' vs '10', '1' vs '1.0')", () => {
     const json: PhysicalType = { kind: "json", binary: true };
     for (const text of ["2", "10", "1", "1.0"])
       expect(() => encodeEqualityKey([{ type: json, value: utf8(text) }])).toThrow(
@@ -490,7 +494,92 @@ const batchCase = fc.array(columnArb, { minLength: 1, maxLength: 3 }).chain((col
   ),
 );
 
+/** Row `row`'s key made alone, in one buffer of the size asked for up front, is `key`. */
+function expectOneKey(vectors: readonly Vector[], row: number, key: Uint8Array): void {
+  let held = 0;
+  const charge = {
+    allocate: (bytes: number) => {
+      held += bytes;
+      return true;
+    },
+    free: (bytes: number) => {
+      held -= bytes;
+    },
+  };
+  const out = new KeyBatch(charge, 64, 1);
+  const before = held;
+  let taken = false;
+  charge.allocate = (bytes) => {
+    // The buffer is taken once: any growth after it would be a second step.
+    if (taken || bytes > equalityKeyRoom(vectors, row)) return false;
+    taken = true;
+    held += bytes;
+    return true;
+  };
+  expect(encodeOneKey(vectors, row, out)).toBe(true);
+  expect(hex(out.key(0))).toBe(hex(key));
+  expect(key.length).toBeLessThanOrEqual(equalityKeyRoom(vectors, row));
+  out.shrink();
+  expect(held).toBe(before);
+  out.close();
+  expect(held).toBe(0);
+}
+
 describe("batched key encoding", () => {
+  it.each(SEEDS)("one array's key fits the room asked for it (seed %i)", (seed) => {
+    const out = new KeyBatch(unlimited);
+    const elements: Record<"int32" | "float32" | "decimal" | "text", fc.Arbitrary<ArrayElement>> = {
+      int32: fc.integer(),
+      float32: fc.float({ noNaN: true }).map((value) => Math.fround(value)),
+      decimal: fc.record({
+        coefficient: fc.oneof(
+          fc.bigInt({ min: -99n, max: 99n }),
+          fc.bigInt({ min: -(10n ** 90n), max: 10n ** 90n }),
+        ),
+        scale: fc.integer({ min: 0, max: 40 }),
+      }),
+      text: smallBytes,
+    };
+    const arrays = fc
+      .constantFrom("int32" as const, "float32" as const, "decimal" as const, "text" as const)
+      .chain((kind) =>
+        fc.tuple(
+          fc.constant(kind),
+          fc.array(fc.array(fc.option(elements[kind], { freq: 6 }), { maxLength: 40 }), {
+            minLength: 1,
+            maxLength: 4,
+          }),
+        ),
+      );
+    fc.assert(
+      fc.property(arrays, ([kind, rows]) => {
+        const element = TYPES[kind];
+        const builder = new VarlenBuilder(rows.length, unlimited);
+        for (const values of rows)
+          builder.appendBytes(
+            encodeArrayValue(element, {
+              dimensions: values.length === 0 ? [] : [values.length],
+              lowerBounds: values.length === 0 ? [] : [1],
+              elements: values,
+            }),
+          );
+        const vector: FlatVector = {
+          form: "flat",
+          type: { kind: "array", element },
+          length: rows.length,
+          validity: null,
+          data: builder.data(),
+        };
+        const columns = [{ vector, direction: "asc" as const, nulls: "last" as const }];
+        encodeKeyBatch("equality", columns, { length: rows.length, selection: null }, out);
+        rows.forEach((_, row) => {
+          expectOneKey([vector], row, out.key(row));
+        });
+      }),
+      { seed, numRuns: 500 },
+    );
+  });
+
   it.each(SEEDS)("encodes vectors exactly as the scalar reference (seed %i)", (seed) => {
     const out = new KeyBatch(unlimited);
     fc.assert(
@@ -538,6 +627,9 @@ describe("batched key encoding", () => {
         active.forEach((row, k) => {
           expect(hex(out.key(k))).toBe(hex(equalityKey(columns, effective(row))));
         });
+        active.forEach((row, k) => {
+          expectOneKey(vectors, row, out.key(k));
+        });
       }),
       { seed, numRuns: 1500 },
     );
@@ -561,7 +653,7 @@ describe("batched key encoding", () => {
   });
 });
 
-describe("batched key memory (review A1-3 finding 4)", () => {
+describe("batched key memory", () => {
   const MiB = 1 << 20;
   const textVector = (values: Uint8Array[]): FlatVector => {
     const builder = new VarlenBuilder(values.length, unlimited);
@@ -578,7 +670,7 @@ describe("batched key memory (review A1-3 finding 4)", () => {
     { vector, direction: "asc" as const, nulls: "last" as const },
   ];
 
-  it("holds one oversized key alone at its exact size, charged, and shrinks on reset (review probe)", async () => {
+  it("holds one oversized key alone at its exact size, charged, and shrinks on reset", async () => {
     const governor = new Governor(64 * MiB);
     const grant = await governor.admit({ label: "keys", minimumBytes: 64 * 1024, spillable: true });
     const out = new KeyBatch(grant);
@@ -676,8 +768,8 @@ describe("batched key memory (review A1-3 finding 4)", () => {
   });
 });
 
-describe("key batch construction (review A1-4 follow-up)", () => {
-  it("holds nothing when its minimum cannot be admitted (review probe)", async () => {
+describe("key batch construction", () => {
+  it("holds nothing when its minimum cannot be admitted", async () => {
     const governor = new Governor(16 << 20);
     const grant = await governor.admit({ label: "keys", minimumBytes: 4096, spillable: false });
     expect(() => new KeyBatch(grant)).toThrow(RangeError);
@@ -688,9 +780,8 @@ describe("key batch construction (review A1-4 follow-up)", () => {
 });
 
 /**
- * A charged key writer builds no buffer before its charge has admitted it (#124 review P3-1: each
- * writer built a 32-byte digit buffer first, so a refused one still made it). Decimal digits now
- * use one shared buffer, or a bigint's own text.
+ * A charged key writer builds no buffer before its charge has admitted it: decimal
+ * digits use one shared buffer, or a bigint's own text, not a new digit buffer for each writer.
  */
 it("builds no buffer before its charge refuses it", () => {
   const events: string[] = [];
@@ -795,4 +886,74 @@ it("KeyWriter.escaped matches byte-for-byte across short, long, zero-containing 
   expect(maxScanned).toBeLessThanOrEqual(32);
   expect(hex(writer.view())).toBe(hex(reference(padded.subarray(4, 36))));
   writer.close();
+});
+
+it("writeArrayKey releases the cached ArrayWalk buffer when KeyWriterStop aborts encoding mid-array", () => {
+  const element: PhysicalType = { kind: "float64" };
+  const encoded = encodeArrayValue(element, {
+    dimensions: [32],
+    lowerBounds: [1],
+    elements: Array.from({ length: 32 }, (_, i) => i + 0.5),
+  });
+  const vector: FlatVector = {
+    form: "flat",
+    type: { kind: "array", element },
+    length: 2,
+    validity: null,
+    data: {
+      layout: "varlen",
+      bytes: new Uint8Array([...encoded, ...encoded]),
+      offsets: new Int32Array([0, encoded.length, encoded.length * 2]),
+    },
+  };
+  const columns = [{ vector, direction: "asc" as const, nulls: "last" as const }];
+  const opened: ArrayWalk[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const origOpen = ArrayWalk.prototype.open;
+  const spyOpen = vi.spyOn(ArrayWalk.prototype, "open").mockImplementation(function (
+    this: ArrayWalk,
+    bytes: Uint8Array,
+    start: number,
+  ) {
+    opened.push(this);
+    return origOpen.call(this, bytes, start);
+  });
+  try {
+    // 1. KeyWriterStop("denied"): charge denies growth mid-array.
+    let allow = true;
+    const deniedCharge = {
+      allocate: () => allow,
+      free: () => undefined,
+    };
+    const deniedBatch = new KeyBatch(deniedCharge, 64, 2);
+    allow = false;
+    const deniedResult = encodeKeyBatch(
+      "equality",
+      columns,
+      { length: 2, selection: null },
+      deniedBatch,
+    );
+    expect(deniedResult.done).toBe(false);
+    expect(!deniedResult.done && deniedResult.reason).toBe("denied");
+    expect(opened.length).toBeGreaterThan(0);
+    for (const walk of opened) expect(walk.bytes.length).toBe(0);
+    deniedBatch.close();
+
+    // 2. KeyWriterStop("full"): targetBytes fills mid-second-row.
+    opened.length = 0;
+    const fullBatch = new KeyBatch(unlimited, encoded.length + 16, 64);
+    const fullResult = encodeKeyBatch(
+      "equality",
+      columns,
+      { length: 2, selection: null },
+      fullBatch,
+    );
+    expect(fullResult.done).toBe(false);
+    expect(!fullResult.done && fullResult.reason).toBe("full");
+    expect(opened.length).toBeGreaterThan(0);
+    for (const walk of opened) expect(walk.bytes.length).toBe(0);
+    fullBatch.close();
+  } finally {
+    spyOpen.mockRestore();
+  }
 });

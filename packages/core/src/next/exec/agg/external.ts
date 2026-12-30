@@ -1,6 +1,7 @@
 /** Bounded external aggregation: sort group keys plus a total input ordinal,
  * then finish one group's transitions. No transition states are merged.
  */
+import { noRoom } from "../errors.js";
 import { ownedController, ownedOrNone } from "../../signals.js";
 import type { Rel } from "../../ir/ir.js";
 import type { Grant } from "../../memory/governor.js";
@@ -210,7 +211,7 @@ export class ExternalAggregateOperator implements Operator {
     else this.#pool.free(needed);
     this.check();
     if (this.#pool.withStep(() => this.#keys.append(keys, null, row, 1)) !== 1)
-      throw new Error("External group key was not admitted");
+      throw noRoom("aggregate", needed, "a group's key");
   }
   async #groups(batch: Batch): Promise<void> {
     const keys = this.rel.groupBy.map((i) => at(batch.columns, i)),

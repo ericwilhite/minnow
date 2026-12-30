@@ -7,7 +7,6 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, GENERAL_MODIFY_REACH } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { StorageCore } from "./storage-core.js";
 import { ChunkReader } from "../page/reader.js";
 import { rowsOf, rules } from "../write/test-support.js";
@@ -17,14 +16,12 @@ it.each(seedsFor("next-general-modify", [0xb5b1, 0xb5b2]))(
   "executes snapshot modifications atomically against PostgreSQL and shipped (seed %i)",
   async (seed) => {
     const core = await new StorageCore().open(),
-      pg = new PGlite(),
-      shipped = await currentEngine("memory");
+      pg = new PGlite();
     await pg.waitReady;
     const reach = createReach("general modify", GENERAL_MODIFY_REACH);
     const all = async (sql: string) => {
       await core.execute(sql);
       await pg.exec(sql);
-      await shipped.run({ kind: "sql", sql });
     };
     const compare = async () => {
       const sql = "SELECT * FROM dml ORDER BY id";
@@ -32,8 +29,6 @@ it.each(seedsFor("next-general-modify", [0xb5b1, 0xb5b2]))(
       if (next.kind !== "rows" || !("batches" in next)) throw new Error("rows");
       const rows = oracleRows(next);
       expect(rows).toEqual((await pg.query(sql)).rows);
-      const old = await shipped.run({ kind: "sql", sql });
-      expect(old.rows).toEqual(rows);
     };
     try {
       await all("CREATE TABLE dml (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)");
@@ -112,7 +107,6 @@ it.each(seedsFor("next-general-modify", [0xb5b1, 0xb5b2]))(
       reach.assertReached();
     } finally {
       await core.close();
-      await shipped.close();
       await pg.close();
     }
   },

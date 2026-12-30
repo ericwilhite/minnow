@@ -10,7 +10,7 @@
  * Sufficient buffers are reused; the enclosing source closes them only after a pending read
  * drains. The legacy borrow behavior below remains for direct operator fixtures.
  *
- * ## One borrowed chunk at a time (ruling R16.3)
+ * ## One borrowed chunk at a time
  * - A memory segment lends one chunk index at a time: the vectors `chunk()` returned for that
  *   index (every column) stay valid until `chunk()` is called on that segment with another index,
  *   or the snapshot's release (access/snapshot.ts "Borrow"). The scan reads every column of chunk
@@ -49,7 +49,9 @@ import { allocateSelection } from "../vector/validity.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
 import { expressionDataError } from "./expression-errors.js";
+import { ExpressionMemoryError } from "./kernels/vectors.js";
 import { isPromise, type BatchSource, type SourceItem } from "./pipeline.js";
+import { ColumnStore } from "./column-store.js";
 import { MemoryOutputs } from "./memory-output.js";
 
 function endMemoryBorrow(segment: MemorySegment): void {
@@ -84,6 +86,9 @@ export class MemorySegmentScan implements BatchSource {
   #prefilteredChunk = -1;
   readonly #filterColumns: readonly number[] | undefined;
   readonly #probeVectors: Vector[] | null;
+  readonly #compactSparse: boolean;
+  readonly #sparseVectors: Vector[] | null;
+  #sparseStore: ColumnStore | null = null;
   #preciseOut: Uint16Array | null = null;
   #singleRow: Uint16Array | null = null;
 
@@ -102,6 +107,8 @@ export class MemorySegmentScan implements BatchSource {
     readonly bounded?: { readonly context: MemoryReadContext; readonly targetBytes: number },
     /** Positions in `columnIds` referenced by `selectRows`, enabling zero-copy chunk pre-filtering. */
     filterColumns?: readonly number[],
+    /** Compact-copy sparse resident selections when caller does not need slot-relative locators. */
+    compactSparse = false,
   ) {
     if (out.length !== columnIds.length) throw new RangeError("One output per column");
     if (selection !== undefined && selection.rows.length < MEMORY_CHUNK_ROWS)
@@ -128,6 +135,8 @@ export class MemorySegmentScan implements BatchSource {
         : undefined;
     this.#probeVectors =
       this.#filterColumns !== undefined ? new Array<Vector>(columnIds.length) : null;
+    this.#compactSparse = compactSparse && bounded !== undefined;
+    this.#sparseVectors = this.#compactSparse ? new Array<Vector>(columnIds.length) : null;
   }
 
   /** Cap active rows after selection, keeping the unconsumed suffix of the borrowed chunk. */
@@ -181,6 +190,77 @@ export class MemorySegmentScan implements BatchSource {
         // rows' own widths (page/read-bounds.ts `ReadSource.locators`).
         this.#start = this.#selection.rows[0] ?? 0;
         this.#liveEnd = (this.#selection.rows[this.#selection.count - 1] ?? length - 1) + 1;
+        // For sparse live selections (such as late-fetch `SelectedMemory` picking a few rows out
+        // of a 2,048-row resident memtable chunk), copy only the live positions directly from the
+        // resident vectors into a compact grant-charged store instead of copying the whole span.
+        const liveCount = this.#selection.count;
+        const span = this.#liveEnd - this.#start;
+        if (
+          this.#compactSparse &&
+          this.bounded !== undefined &&
+          this.selectRows === undefined &&
+          this.#columnIds.length > 0 &&
+          this.#sparseVectors !== null &&
+          segment.portableChunk !== undefined &&
+          liveCount > 0 &&
+          liveCount <= maxRows &&
+          liveCount * 4 < span
+        ) {
+          const chunkFirst = this.#chunk * MEMORY_CHUNK_ROWS;
+          const alreadyBorrowing =
+            (segment as MemorySegment & { readonly borrowing?: boolean }).borrowing === true;
+          let borrowed = false;
+          let allResident = true;
+          try {
+            for (let c = 0; c < this.#columnIds.length; c++) {
+              const pChunk = segment.portableChunk(this.#columnIds[c] ?? -1, this.#chunk);
+              if (isPromise(pChunk)) {
+                pChunk.catch(() => undefined);
+                allResident = false;
+                break;
+              }
+              if (pChunk.kind !== "resident" || pChunk.firstRow !== chunkFirst) {
+                allResident = false;
+                break;
+              }
+              borrowed = true;
+              this.#sparseVectors[c] = pChunk.vector;
+            }
+            if (allResident) {
+              let chunkRows = 16;
+              while (chunkRows < liveCount && chunkRows < MEMORY_CHUNK_ROWS) chunkRows <<= 1;
+              let store = this.#sparseStore;
+              if (store === null || store.chunkRows < liveCount) {
+                store?.close();
+                store = new ColumnStore(
+                  this.#out.map((o) => o.flat.type),
+                  this.bounded.context.budget,
+                  { chunkRows, varlenBytes: 256 },
+                );
+                this.#sparseStore = store;
+              } else {
+                store.reset();
+              }
+              if (
+                store.append(this.#sparseVectors, this.#selection.rows, 0, liveCount) ===
+                  liveCount &&
+                (liveCount === 1 || store.retainedBytes <= this.bounded.targetBytes)
+              ) {
+                this.#lastSegment = segment.index;
+                this.#lastStart = chunkFirst;
+                this.#chunk += 1;
+                this.#start = 0;
+                this.#liveEnd = MEMORY_CHUNK_ROWS;
+                this.#prefilteredChunk = -1;
+                return { batch: { length: liveCount, columns: store.vectors(), selection: null } };
+              }
+              store.close();
+              this.#sparseStore = null;
+            }
+          } finally {
+            if (borrowed && !alreadyBorrowing) endMemoryBorrow(segment);
+          }
+        }
       }
       // Zero-copy resident chunk pre-filter: evaluate `selectRows` on only the filter columns
       // while the memtable chunk is resident. Skips non-matching chunks with zero copies and
@@ -223,19 +303,27 @@ export class MemorySegmentScan implements BatchSource {
               Math.min(length, this.#liveEnd) - this.#start,
               length,
             );
-            const matched = this.selectRows({
-              length,
-              columns: this.#probeVectors,
-              selection: liveSel,
-            });
-            if (matched.count === 0) {
-              this.#chunk += 1;
-              this.#start = 0;
-              this.#liveEnd = MEMORY_CHUNK_ROWS;
-              continue;
+            let matched: Selection | null = null;
+            try {
+              matched = this.selectRows({
+                length,
+                columns: this.#probeVectors,
+                selection: liveSel,
+              });
+            } catch (error) {
+              if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError))
+                throw error;
             }
-            this.#start = matched.rows[0] ?? this.#start;
-            this.#liveEnd = (matched.rows[matched.count - 1] ?? length - 1) + 1;
+            if (matched !== null) {
+              if (matched.count === 0) {
+                this.#chunk += 1;
+                this.#start = 0;
+                this.#liveEnd = MEMORY_CHUNK_ROWS;
+                continue;
+              }
+              this.#start = matched.rows[0] ?? this.#start;
+              this.#liveEnd = (matched.rows[matched.count - 1] ?? length - 1) + 1;
+            }
           } else {
             this.#prefilteredChunk = this.#chunk;
           }
@@ -245,6 +333,7 @@ export class MemorySegmentScan implements BatchSource {
       }
       // The previous batch's borrow has ended: its varlen bytes may be reused.
       for (const out of this.#out) out.varlen?.reset();
+      this.#sparseStore?.reset(true);
       if (this.bounded !== undefined && this.#columnIds.length > 0) {
         this.#vectors.length = 0;
         this.#vectors.length = this.#columnIds.length;
@@ -341,7 +430,7 @@ export class MemorySegmentScan implements BatchSource {
       try {
         selection = this.selectRows({ length: end - firstRow, columns: this.#vectors, selection });
       } catch (error) {
-        if (!expressionDataError(error)) throw error;
+        if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError)) throw error;
         const precise = this.#selectPrecise(end - firstRow, selection);
         selection = precise.selection;
         if (precise.stoppedAt >= 0) preciseEnd = firstRow + precise.stoppedAt;
@@ -452,6 +541,8 @@ export class MemorySegmentScan implements BatchSource {
     this.#vectors.length = 0;
     this.#results.fill(undefined);
     this.#hint = null;
+    this.#sparseStore?.close();
+    this.#sparseStore = null;
     this.#owned?.close();
   }
 }

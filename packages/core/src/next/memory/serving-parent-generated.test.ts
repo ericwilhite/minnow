@@ -2,8 +2,7 @@
  * The serving-order property (memory/serving-orders-generated.test.ts: its model, oracle and
  * `leftWaiting`, copied unchanged) with a finite holder F2 whose bytes return to R's own grant when
  * it ends: carved from it, or adopted by it (`Governor.carve`, `adopt`), or independent; closing
- * before or after the other finite holder (#71 r11 review P2, the reviewer's extension, kept in the
- * suite at the lead's ruling).
+ * before or after the other finite holder.
  *
  * Law (GOVERNOR-WAIT-POLICY point 5; `NativeGrantGroupOptions.holdings`: "a group above its bound
  * is refused with 53200 wherever it sits in its queue, never left waiting"): once every finite
@@ -85,7 +84,7 @@ function exactBound(c: Case, waiter: "R" | "S"): number {
 
 /**
  * Why requests are left waiting once every finite holder has finished, or null when that is a
- * knot (R*, #77): the first one waiting (holders first, FIFO) waits for room that comes back only
+ * knot (R*): the first one waiting (holders first, FIFO) waits for room that comes back only
  * when another one waiting ends: it fits once they end (`exactBound`, or a holder's own bound),
  * and does not fit beside what they keep. With figures that are not exact, a statement's bound is
  * not checked.

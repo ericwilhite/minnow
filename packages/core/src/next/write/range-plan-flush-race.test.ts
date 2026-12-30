@@ -1,5 +1,5 @@
 /**
- * Regression tests for the `planIndexRange` concurrent multi-piece flush & staging race.
+ * `planIndexRange` beside a concurrent multi-piece flush and staging.
  *
  * Law (`write/range-plan.ts`):
  *   "Publication-wide minimum: planning references only the snapshot's existing metadata."
@@ -10,6 +10,7 @@
  *   without throwing `MemoryAdmissionError` when publication completes mid-execution.
  */
 import { expect, it } from "vitest";
+import { deferred } from "../async.test-support.js";
 import { encodeEqualityKey } from "../keys/key-encoding.js";
 import { Governor } from "../memory/governor.js";
 import { StepLoans } from "../memory/step-loans.js";
@@ -34,14 +35,6 @@ const PAD_2K = "k".repeat(1994);
 const key2k = (id: number): string => String(900_000 - id) + PAD_2K;
 const encodeTextKey = (s: string): Uint8Array =>
   encodeEqualityKey([{ type: TEXT, value: new TextEncoder().encode(s) }]);
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 
 it("planIndexRange.minimumBytes is monotonic across a multi-piece 2 KB inline flush", async () => {
   const entered = deferred();
@@ -474,9 +467,9 @@ it("admitted StepLoans point probe and range scan survive a mid-admission multi-
 }, 60_000);
 
 it("live-memtable secondary index stays tight and monotonic across 25,000 concurrent inserts", async () => {
-  // Regression for R1 B1 & B2: on an INT secondary index with a live memtable, concurrent inserts
-  // (and tombstones/updates) must never grow `planRange().minimumBytes` on a pinned snapshot, and
-  // the minimum must stay tight (no multi-megabyte slot bloat).
+  // On an INT secondary index with a live memtable, concurrent inserts (and tombstones/updates)
+  // must never grow `planRange().minimumBytes` on a pinned snapshot, and the minimum must stay
+  // tight (no multi-megabyte slot bloat).
   const h = new Harness("strict", "memory");
   const path = await h.open();
   let pin: ReturnType<typeof path.pin> | undefined;
@@ -563,11 +556,11 @@ it("live-memtable secondary index stays tight and monotonic across 25,000 concur
 }, 60_000);
 
 it("statement view stays monotonic from live -> frozen -> multi-piece wide-overflow staging and scans across pieces", async () => {
-  // Regression for R2 statement-view blocker: statement 1 inserts rows into an uncommitted live
-  // memtable, statement 2 admits on its statement view while live, then statement 2's own writes
-  // push that memtable through frozen -> multi-piece encoding-2 staging. Both `asc` and `desc`
-  // plans must stay monotonic (`staged <= frozen <= live`), borrow from StepLoans without
-  // MemoryAdmissionError, and scan all visible rows in exact key order across continuation pieces.
+  // Statement 1 inserts rows into an uncommitted live memtable, statement 2 admits on its statement
+  // view while live, then statement 2's own writes push that memtable through frozen -> multi-piece
+  // encoding-2 staging. Both `asc` and `desc` plans must stay monotonic (`staged <= frozen <=
+  // live`), borrow from StepLoans without MemoryAdmissionError, and scan all visible rows in exact
+  // key order across continuation pieces.
   const h = new Harness("strict", "memory", 2048, undefined, { merges: { mode: "off" } });
   const path = await h.open();
   try {

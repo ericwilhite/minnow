@@ -1,6 +1,6 @@
 /**
- * R23.5: short cached walks share the worker task budget, including work before the first walk.
- * Derived from review 3's many-tables-clock-probe. Real timers; shared task time charges each observed group root 0.25 ms. The device clock is
+ * Short cached walks share the worker task budget, including work before the first walk.
+ * Real timers; shared task time charges each observed group root 0.25 ms. The device clock is
  * fixed, so a private deadline cannot silently replace the injected shared clock. Each table stays below one 4 ms slice.
  * The first publication after recovery must yield during cumulative retirement work.
  */
@@ -91,7 +91,7 @@ it.each([0, 10])(
         return bytes;
       };
       reach.beginHistory();
-      // As in the review probe: the second commit frees the live tail for the first publication.
+      // The second commit frees the live tail for the first publication.
       await autocommit(q, (s) =>
         s.table(t).insert(batch(ints(Array.from({ length: 40 }, (_, k) => k))), null),
       );

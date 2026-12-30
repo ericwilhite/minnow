@@ -15,6 +15,9 @@ import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
 import type { ParameterBinding } from "./parameters.js";
 const BYTES: PhysicalType = { kind: "bytes" };
 const FRAGMENT = 65536;
+/** The buffers that read the parameters back, for pages of at most `FRAGMENT` and for others. */
+const LEAST_RESTORE_IO_BYTES = 512 << 10;
+const RESTORE_IO_BYTES = 2 << 20;
 interface Slot {
   readonly type: PhysicalType;
   readonly bytes: number | null;
@@ -23,7 +26,8 @@ interface Slot {
   readonly tape: HashTape;
 }
 export class ParameterCheckpoint {
-  readonly #slots: Slot[] = [];
+  /** One entry for each slot; null where nothing was bound yet. */
+  readonly #slots: Array<Slot | null> = [];
   #saved = false;
   #bytes = 0;
   #largestSlot = 0;
@@ -33,7 +37,11 @@ export class ParameterCheckpoint {
     this.#files = directory.io.files;
     this.#queryId = directory.io.context.queryId;
   }
-  async save(owned: readonly FlatVector[]): Promise<void> {
+  /**
+   * `owned` may have empty slots: a slot of the plan's own (the key of an index lookup inside a
+   * recursive CTE) is bound when its operator first runs, which can be in a later phase.
+   */
+  async save(owned: ReadonlyArray<FlatVector | undefined>): Promise<void> {
     if (this.#saved) throw new Error("Parameters already checkpointed");
     this.#saved = true;
     const io = this.directory.io;
@@ -42,6 +50,10 @@ export class ParameterCheckpoint {
       const offsets = new Int32Array(2);
       for (const slot of owned) {
         io.checkAborted();
+        if (slot === undefined) {
+          this.#slots.push(null);
+          continue;
+        }
         if (slot.length !== 1) throw new Error("Parameter slot must contain one value");
         const data = slot.data,
           tape = new HashTape(this.directory),
@@ -122,6 +134,10 @@ export class ParameterCheckpoint {
     try {
       for (const slot of this.#slots) {
         this.directory.io.checkAborted();
+        if (slot === null) {
+          slots.length += 1;
+          continue;
+        }
         if (!charge.allocate(slot.retained))
           throw new Error("Owned parameter restore was not admitted");
         bytes += slot.retained;
@@ -178,16 +194,18 @@ export class ParameterCheckpoint {
       bytes: this.#bytes,
       logicalBytes: this.#bytes,
       largestSlot: this.#largestSlot,
-      slotBytes: this.#slots.map((slot) => slot.retained),
+      slotBytes: this.#slots.map((slot) => slot?.retained ?? 0),
       bind: async (charge) => ({ slots: (await this.restore(charge)).slots }),
     };
   }
   /** Restoring parameters precedes operator construction. Its temporary I/O lane
    * is part of the SAME atomic phase admission and leaves before any operator runs. */
   phaseBinding(signal: AbortSignal): ParameterBinding {
-    const ioBytes = 2 << 20;
     const binding = this.binding();
     if (this.#slots.length === 0) return binding;
+    const ioBytes = this.#slots.some((slot) => slot?.bytes === null && slot.retained > FRAGMENT)
+      ? RESTORE_IO_BYTES
+      : LEAST_RESTORE_IO_BYTES;
     return {
       bytes: binding.bytes + ioBytes,
       logicalBytes: this.#bytes,
@@ -228,7 +246,9 @@ export class ParameterCheckpoint {
     };
   }
   async close(): Promise<void> {
-    const results = await Promise.allSettled(this.#slots.map((slot) => slot.tape.release()));
+    const results = await Promise.allSettled(
+      this.#slots.flatMap((slot) => (slot === null ? [] : [slot.tape.release()])),
+    );
     this.#slots.length = 0;
     const errors = results
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")

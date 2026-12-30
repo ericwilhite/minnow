@@ -1,5 +1,5 @@
 /** GroupWriter abort drains started I/O, but cannot start a new summary pack after it.
- * Authority: GroupWriter.ensureOpen's continuation/lifetime contract and R23.5.
+ * Authority: GroupWriter.ensureOpen's continuation/lifetime contract and cooperative yielding.
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";

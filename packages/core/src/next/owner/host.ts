@@ -1,12 +1,20 @@
 import { onProgress } from "../task.js";
 import { followAbort } from "../signals.js";
+import {
+  failedForSpace,
+  forRequest,
+  quotaRefusal,
+  type StoreQuotaError,
+} from "../storage-errors.js";
+import { silenceTiming } from "../silence.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The owner runtime: what runs inside the owner worker (a dedicated worker a page started, or a
  * dedicated worker hosting in place). It takes the fence, opens the engine, serves clients and
  * steps down (election.ts).
  *
- * ## Startup (rulings R13, R16.6)
+ * ## Startup
+ * 0. The owner's own lock (`ownerAliveLockName`): the others wait for the end of this one.
  * 1. `acquireFenced`: the fence lock `minnow:<db>`, then the engine's sync handles with bounded
  *    retry (the lock frees before a dead owner's handles).
  * 2. `factory.open(fence)`: store session → extent space → write path (one log scan and replay)
@@ -14,7 +22,8 @@ import { validateStoreName } from "../store-name.js";
  * 3. The host lock, stolen from the page that won the election: from now on the owner holds it.
  * 4. The protocol server; the host page's own client connects on `clientPort`.
  * 5. Arm registration with the broker (its instance announcement starts the acknowledged retry
- *    loop); answer on the skew channel, and send an `owner` announcement there,
+ *    loop); answer on the skew channel, serve the clients that share no broker with it and ask there
+ *    (`connect`), and send an `owner` announcement there,
  *    so clients of a previous owner reconnect at once. The registration is repeated whenever the
  *    broker port announces an instance id other than the last one seen (a replaced broker starts
  *    empty, election.ts "Reaching the owner"), but only while this owner holds both its locks and
@@ -30,21 +39,38 @@ import { validateStoreName } from "../store-name.js";
  *
  * ## Stepping down
  * Deliberate shutdown (freeze, pagehide, replacement, close, mobile hidden) refuses new work,
- * drains active tasks and closes their sessions/engine within STEP_DOWN_DRAIN_MS, then awaits
- * closeFence (the lease.release adapter). Only then may the page terminate the worker.
- * Release failure or a drain timeout is logged and reported as SessionLostError(effect unknown)
- * with a reload suggestion. A stolen fence forces release immediately. Hidden on desktop only
- * flushes. Abrupt page destruction can still kill the worker before this protocol finishes.
-
+ * drains active tasks within STEP_DOWN_DRAIN_MS, closes their sessions/engine within
+ * STEP_DOWN_CLOSE_MS, then awaits closeFence (the lease.release adapter). Only then may the page
+ * terminate the worker.
+ * Release failure or a drain timeout is logged and reported as SessionLostError(effect unknown).
+ * A stolen fence forces release immediately. Hidden on desktop only flushes. Abrupt page
+ * destruction can still kill the worker before this protocol finishes.
+ *
+ * Relaxed durability: commits acknowledged and not yet durable are flushed as the engine closes,
+ * for as long as storage takes; storage that stops answering ends the flush (silence.ts).
+ * Meanwhile `minnow:closing` tells the page that this owner goes on, and when nothing is owed any
+ * more. An owner that ends owing commits says so (`commitsLost`).
+ *
+ * Full storage: commits acknowledged under relaxed durability may then be in this owner's memory
+ * only. Its last act is one more try to store them; if storage still refuses, they are lost, which
+ * is reported as such (`COMMITS_LOST_CONTEXT`, `commitsLost`), not as `unsettled`: the release
+ * itself was clean. A mobile owner does not step down for being hidden while it holds
+ * such commits. It must for a freeze, a pagehide, a close or a lost fence.
  */
 import { OwnershipLostError, type OwnerLease } from "../storage/contract.js";
 import { acquireFenced, type HeldLock } from "../storage/fence.js";
 import {
   BROKER_PROTOCOL,
+  MIN_BROKER_PROTOCOL,
+  brokerMismatchReason,
+  brokerVersionSupported,
   BROKER_REQUEST_TIMEOUT_MS,
   BROKER_REQUEST_BOUND_MS,
   STEP_DOWN_DRAIN_MS,
+  MAKES_WAY_NOTICE_MS,
+  STEP_DOWN_CLOSE_MS,
   hostLockName,
+  ownerAliveLockName,
   lifecycleAction,
   openChannel,
   ownerLockName,
@@ -52,14 +78,24 @@ import {
   skewChannelName,
   type BrokerMessage,
   type LifecycleEvent,
+  type LinkAnswer,
   type Platform,
   type SkewSignal,
 } from "./election.js";
+import { ChannelPort } from "./channel-port.js";
+import { ENGINE_VERSION } from "./engine-version.js";
 import type { OwnerEngine } from "./engine.js";
 import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
-import { PROTOCOL_VERSION, type StepDown } from "./protocol.js";
+import {
+  COMMITS_LOST_CONTEXT,
+  MIN_PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
+  type StepDown,
+  type Successor,
+} from "./protocol.js";
 import { OwnerServer } from "./server.js";
-import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
+import { watchLock } from "./web-locks.js";
+import { webLocks, type WebLockManager } from "../web-locks.js";
 
 /** The first message a page posts to the owner worker. */
 export interface OwnerHostInit {
@@ -74,26 +110,51 @@ export interface OwnerHostInit {
   readonly settings: Readonly<Record<string, unknown>>;
 }
 
+/** What an owner tells its host while the origin's storage is full. */
+export interface StorageFullWatch {
+  /** Storage became full: writes are refused from now on, reads go on. */
+  full(refusal: StoreQuotaError): void;
+  /** There is room again: an owner started now can write. */
+  room(): void;
+}
+
 /** Messages the host posts to its page. */
 export type OwnerHostStatus =
-  | { readonly t: "minnow:ready"; readonly ownerId: string }
+  | {
+      readonly t: "minnow:ready";
+      readonly ownerId: string;
+      readonly durability: OwnerEngine["durability"];
+    }
   /** Startup reached `phase`: the page bounds startup by progress, not by its total time. */
   | { readonly t: "minnow:progress"; readonly phase: string }
+  /** Requests a fresh broker port from the host page after a SharedWorker replacement (WebKit 26.6). */
+  | { readonly t: "minnow:reattachBroker"; readonly instance: string }
   | { readonly t: "minnow:failed"; readonly error: ReturnType<typeof toWireError> }
+  /**
+   * This owner steps down and goes on doing so. Repeated until `owes` is false: from then on,
+   * nothing it acknowledged can be lost.
+   */
+  | { readonly t: "minnow:closing"; readonly owes: boolean }
   | {
       readonly t: "minnow:stopped";
       readonly reason: StepDown["reason"];
       /** From the start of the step-down to the fence released (measurement). */
       readonly stepDownMs: number;
-      /** Release did not settle cleanly: the page should reload before continuing. */
-      readonly reloadSuggested?: boolean;
+      /** Release did not settle cleanly. */
+      readonly unsettled?: boolean;
+      /** Relaxed commits were lost, or may be: storage did not take them before the owner ended. */
+      readonly commitsLost?: ReturnType<typeof toWireError>;
     };
 
 /** Messages the page posts to its owner worker after `minnow:host`. */
 export type OwnerHostCommand =
   | { readonly t: "minnow:lifecycle"; readonly event: LifecycleEvent; readonly platform: Platform }
-  /** Step down gracefully (DECISIONS.md "Step-down"): the page terminates the worker on `stopped`. */
-  | { readonly t: "minnow:stepDown"; readonly reason?: StepDown["reason"] };
+  /** Step down gracefully: the page terminates the worker on `stopped`. */
+  | { readonly t: "minnow:stepDown"; readonly reason?: StepDown["reason"] }
+  /** A new connection for the page that hosts this owner, where no broker brings one. */
+  | { readonly t: "minnow:client"; readonly clientPort: MessagePort }
+  /** Replaces the owner's broker port after a SharedWorker replacement (WebKit 26.6). */
+  | { readonly t: "minnow:broker"; readonly brokerPort: MessagePort };
 
 /** The public lease's result, also allowing adapters with no asynchronous work. */
 type FenceRelease = Awaited<ReturnType<OwnerLease["release"]>>;
@@ -130,6 +191,16 @@ export interface OwnerEngineFactory<F> {
    * this opened fence while no request is reporting it directly. Returns an unsubscribe callback.
    */
   onFatalFailure?(fence: F, listener: (error: Error) => void): () => void;
+  /** Optional reports about full storage (one watch per opened fence). Returns its end. */
+  watchFullStorage?(fence: F, watch: StorageFullWatch): () => void;
+  /**
+   * The refusal, while commits acknowledged under relaxed durability are in this owner's memory
+   * only because storage refused them; null otherwise. Closing the fence then loses them, unless
+   * its last try to store them finds room.
+   */
+  unsavedCommits?(fence: F): StoreQuotaError | null;
+  /** Whether commits acknowledged under relaxed durability are not durable, for any reason. */
+  owesCommits?(fence: F): boolean;
 }
 
 export interface OwnerHost {
@@ -144,6 +215,8 @@ export interface OwnerHost {
   };
   /** Handles a lifecycle event the page relayed. */
   lifecycle(event: LifecycleEvent, platform: Platform): void;
+  /** Attaches a fresh broker port (e.g. after WebKit 26.6 SharedWorker replacement). */
+  attachBroker?(port: MessagePort): void;
   /** Steps down; `graceful` flushes and closes the engine first. */
   stop(reason: StepDown["reason"], graceful: boolean): Promise<void>;
 }
@@ -202,6 +275,20 @@ async function startHost<F>(
   const database = init.database;
   const protocol =
     typeof init.settings.protocol === "number" ? init.settings.protocol : PROTOCOL_VERSION;
+  // A test overriding only `protocol` hosts a single-version owner (server.ts `minProtocol`).
+  const minProtocol =
+    typeof init.settings.minProtocol === "number"
+      ? init.settings.minProtocol
+      : typeof init.settings.protocol === "number"
+        ? protocol
+        : MIN_PROTOCOL_VERSION;
+  const engineVersion =
+    typeof init.settings.engine === "number" ? init.settings.engine : ENGINE_VERSION;
+  const { appVersion, minAppVersion } = init.settings;
+  // From the page, which watches the lock below while the owner starts.
+  const ownerId = typeof init.settings.ownerId === "string" ? init.settings.ownerId : randomId();
+  // Before anything that takes long: it also says that the page's lock is in use (election.ts).
+  const aliveLock = await webLocks(deps.locks).request(ownerAliveLockName(database, ownerId), {});
   let acquired: Awaited<ReturnType<typeof acquireFenced<F>>>;
   let engine: OwnerEngine;
   deps.progress?.("acquiring storage");
@@ -212,7 +299,7 @@ async function startHost<F>(
       (remainingMs) => factory.openFence(database, { timeoutMs: remainingMs }),
       (fence) => {
         void Promise.resolve(factory.closeFence(fence)).catch((error: unknown) => {
-          console.error("Owner acquisition release failed; reload this page", error);
+          console.error("Owner acquisition release failed", error);
         });
       },
       {
@@ -221,6 +308,7 @@ async function startHost<F>(
       },
     );
   } catch (error) {
+    aliveLock.release();
     deps.post({ t: "minnow:failed", error: toWireError(error) });
     throw error;
   }
@@ -250,7 +338,7 @@ async function startHost<F>(
           }),
         ]);
     } catch (closeError) {
-      console.error("Owner startup close failed; reload this page", closeError);
+      console.error("Owner startup close failed", closeError);
     } finally {
       clearTimeout(timer);
     }
@@ -260,11 +348,12 @@ async function startHost<F>(
       // release first, including the abort-settle window on a failed engine open.
       await factory.closeFence(fence);
     } catch (releaseError) {
-      console.error("Owner startup release failed; reload this page", releaseError);
+      console.error("Owner startup release failed", releaseError);
     }
     lock.release();
+    aliveLock.release();
     hostLock?.release();
-    deps.post({ t: "minnow:failed", error: toWireError(error) });
+    deps.post({ t: "minnow:failed", error: toWireError(forRequest(error, "none")) });
     throw error;
   };
   deps.progress?.("opening the database");
@@ -298,19 +387,34 @@ async function startHost<F>(
   const heldHostLock = hostLock;
 
   // No await from here to `minnow:ready`: the lock checks above cover the whole startup.
-  const ownerId = randomId();
   const epoch = factory.epochOf?.(fence) ?? 1;
   const idle = init.settings.transactionIdleTimeoutMs;
+  // An owner that full storage fails serves at least this long, so owners that all fail the same
+  // way do not replace each other in a loop. Meanwhile it answers each request with the failure,
+  // typed. The page that starts the owners counts them (full-storage-timing.ts `RestartPace`).
+  const serveForMs = typeof init.settings.serveForMs === "number" ? init.settings.serveForMs : 0;
   const server = new OwnerServer(engine, {
     onFatal: (error) => {
-      console.error("Owner fatal storage/write-path failure; stepping down", error);
-      void stop("closing", true, true);
+      const stepDown = () => {
+        console.error("Owner fatal storage/write-path failure; stepping down", error);
+        void stop("closing", true, true);
+      };
+      const wait = failedForSpace(error) ? readyAt + serveForMs - performance.now() : 0;
+      if (wait <= 0) stepDown();
+      else if (stopped === null) spaceStepDown = setTimeout(stepDown, wait);
     },
     healthError: () => factory.healthError?.(fence) ?? null,
     ownerId,
     epoch,
     build: init.build,
     protocol,
+    minProtocol,
+    engineVersion,
+    ...(typeof appVersion === "number" ? { appVersion } : {}),
+    ...(typeof minAppVersion === "number" ? { minAppVersion } : {}),
+    makeWay: (successor) => {
+      makeWay(successor);
+    },
     ...(typeof idle === "number" ? { transactionIdleTimeoutMs: idle } : {}),
     ...(typeof init.settings.aliveIntervalMs === "number"
       ? { aliveIntervalMs: init.settings.aliveIntervalMs }
@@ -320,76 +424,127 @@ async function startHost<F>(
   });
   server.accept(init.clientPort);
 
+  const readyAt = performance.now();
+  let spaceStepDown: ReturnType<typeof setTimeout> | undefined;
   let stopped: Promise<void> | null = null;
-  const broker = init.brokerPort;
+  let broker: MessagePort | null = init.brokerPort;
+  let retiringBroker: MessagePort | null = null;
   let instance: string | null = null;
   let confirmedInstance: string | null = null;
   let registrationError: OwnerUnreachableError | null = null;
   let registrationTimer: ReturnType<typeof setTimeout> | null = null;
   let registrationDeadline: ReturnType<typeof setTimeout> | null = null;
+  /** Fails the registration in progress now (a broker this build cannot read), if any. */
+  let failRegistration: ((reason: string) => void) | null = null;
+  const clearRetiringBroker = () => {
+    if (retiringBroker !== null) {
+      // Detach without calling `.close()` (WebKit 26.6 SharedWorker quirk).
+      retiringBroker.onmessage = null;
+      retiringBroker = null;
+    }
+  };
   const cancelRegistration = () => {
     if (registrationTimer !== null) clearTimeout(registrationTimer);
     registrationTimer = null;
     if (registrationDeadline !== null) clearTimeout(registrationDeadline);
     registrationDeadline = null;
   };
-  if (broker !== null) {
-    const fenced = () => stopped === null && !lock.lost.aborted && !heldHostLock.lost.aborted;
-    const beginRegistration = (target: string) => {
+  const fenced = () => stopped === null && !lock.lost.aborted && !heldHostLock.lost.aborted;
+  const sendRegister = (port: MessagePort, target: string) => {
+    try {
+      port.postMessage({
+        t: "register",
+        v: BROKER_PROTOCOL,
+        instance: target,
+        db: database,
+        ownerId,
+        protocol,
+        build: init.build,
+        lockHolder,
+      } satisfies BrokerMessage);
+    } catch {
+      // Detached/closed broker port: the retry timer or a replacement port handles recovery.
+    }
+  };
+  const beginRegistration = (target: string, mismatch: string | null = null) => {
+    cancelRegistration();
+    instance = target;
+    confirmedInstance = null;
+    registrationError = null;
+    const timeout = Math.max(1, deps.registrationTimeoutMs ?? BROKER_REQUEST_TIMEOUT_MS);
+    const bound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
+    let attempts = 0;
+    const fail = (reason?: string) => {
+      if (instance !== target || confirmedInstance === target || stopped !== null) return;
+      if (!fenced()) {
+        void stop("lockLost", false);
+        return;
+      }
       cancelRegistration();
-      instance = target;
-      confirmedInstance = null;
-      registrationError = null;
-      const timeout = Math.max(1, deps.registrationTimeoutMs ?? BROKER_REQUEST_TIMEOUT_MS);
-      const bound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
-      let attempts = 0;
-      const fail = () => {
-        if (instance !== target || confirmedInstance === target || stopped !== null) return;
-        if (!fenced()) {
-          void stop("lockLost", false);
-          return;
-        }
-        cancelRegistration();
-        registrationError = new OwnerUnreachableError(
+      registrationError = new OwnerUnreachableError(
+        reason ??
           `broker ${target} did not acknowledge registration within ${String(bound)} ms; reload if it is an older broker`,
-        );
-        console.error("Owner broker registration failed", registrationError);
-        deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
-        // Do not strand a live, unreachable owner holding both locks after terminal failure.
-        void stop("closing", true);
-      };
-      // Independent of retries and repeated announcements, including a lost acknowledgement.
-      registrationDeadline = setTimeout(fail, bound);
-      const attempt = () => {
-        registrationTimer = null;
-        if (instance !== target || confirmedInstance === target || stopped !== null) return;
-        // No await separates either fence check from register, on EVERY retry.
-        if (!fenced()) {
-          void stop("lockLost", false);
-          return;
-        }
-        const wait = Math.min(timeout * 2 ** attempts++, bound);
-        registrationTimer = setTimeout(attempt, wait);
-        broker.postMessage({
-          t: "register",
-          v: BROKER_PROTOCOL,
-          instance: target,
-          db: database,
-          ownerId,
-          protocol,
-          build: init.build,
-          lockHolder,
-        } satisfies BrokerMessage);
-      };
-      attempt();
+      );
+      console.error("Owner broker registration failed", registrationError);
+      deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
+      // Do not strand a live, unreachable owner holding both locks after terminal failure.
+      void stop("closing", true);
     };
-    broker.onmessage = (event: MessageEvent) => {
+    failRegistration = fail;
+    if (mismatch !== null) {
+      fail(mismatch);
+      return;
+    }
+    // Independent of retries and repeated announcements, including a lost acknowledgement.
+    registrationDeadline = setTimeout(fail, bound);
+    const attempt = () => {
+      registrationTimer = null;
+      if (instance !== target || confirmedInstance === target || stopped !== null) return;
+      // No await separates either fence check from register, on EVERY retry.
+      if (!fenced()) {
+        void stop("lockLost", false);
+        return;
+      }
+      const wait = Math.min(timeout * 2 ** attempts++, bound);
+      registrationTimer = setTimeout(attempt, wait);
+      if (broker !== null) sendRegister(broker, target);
+    };
+    attempt();
+  };
+  const wireBroker = (port: MessagePort) => {
+    port.onmessage = (event: MessageEvent) => {
+      if (port !== broker) return;
       const message = event.data as BrokerMessage;
       if (message.t === "client") {
         if (stopped === null) server.accept(message.port);
         else message.port.close();
-      } else if (message.t === "instance" && message.instance !== instance) {
-        if (fenced()) beginRegistration(message.instance);
+      } else if (message.t === "versionMismatch") {
+        // The broker cannot read our register: fail now, not at the registration bound.
+        failRegistration?.(
+          brokerMismatchReason(message.supportedMin, message.supportedMax) ??
+            `the broker refused this build's broker protocol ${String(BROKER_PROTOCOL)}`,
+        );
+      } else if (message.t === "instance") {
+        if (!fenced()) return;
+        const mismatch = brokerMismatchReason(
+          message.supportedMin ?? message.v ?? BROKER_PROTOCOL,
+          message.v ?? BROKER_PROTOCOL,
+        );
+        if (message.instance !== instance) {
+          const replaced = instance !== null;
+          // A broker this build cannot read would never acknowledge: fail at once without registering.
+          beginRegistration(message.instance, mismatch);
+          // In WebKit 26.6, when the SharedWorker is replaced under existing ports, the reattached
+          // port can deliver this `instance` announcement yet drop subsequent outbound `register`
+          // posts. Ask the host page for a fresh broker port immediately so registration settles
+          // instead of timing out at 15 s.
+          if (replaced && mismatch === null)
+            deps.post({ t: "minnow:reattachBroker", instance: message.instance });
+        } else if (mismatch === null && confirmedInstance !== instance) {
+          // Freshly attached broker port announced the replacement instance we are registering
+          // with: send immediately on the live port without resetting the registration deadline.
+          sendRegister(port, message.instance);
+        }
       } else if (
         message.t === "registrationAck" &&
         message.instance === instance &&
@@ -399,12 +554,36 @@ async function startHost<F>(
       ) {
         confirmedInstance = message.instance;
         cancelRegistration();
+        clearRetiringBroker();
       }
     };
+  };
+  if (broker !== null) {
+    wireBroker(broker);
     // The instance announcement precedes registration; an unacknowledged send proves nothing.
+    // A broker announces its instance first on every port it accepts (broker.ts). One that never
+    // does (a wedged SharedWorker, a port to nothing) would leave this owner holding both locks
+    // while no other context can find it: that silence is bounded as a registration is, and ends
+    // the same way (`minnow:failed`, then a step-down that releases both locks).
+    const announceBound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
+    registrationDeadline = setTimeout(() => {
+      registrationDeadline = null;
+      if (instance !== null || stopped !== null) return;
+      if (!fenced()) {
+        void stop("lockLost", false);
+        return;
+      }
+      registrationError = new OwnerUnreachableError(
+        `the broker did not announce itself within ${String(announceBound)} ms; reload if it is an older broker`,
+      );
+      console.error("Owner broker registration failed", registrationError);
+      deps.post({ t: "minnow:failed", error: toWireError(registrationError) });
+      void stop("closing", true);
+    }, announceBound);
   }
 
   const skew = openChannel(skewChannelName(database));
+  const brokersNamed = new Set<string>();
 
   let fenceClosing: Promise<FenceRelease> | null = null;
   const closeFence = () => {
@@ -419,30 +598,57 @@ async function startHost<F>(
     return fenceClosing;
   };
   const isReleasing = () => fenceClosing !== null;
-  /** Removes the locks' loss listeners when the owner lets them go (#84 round 5 review, P2). */
+  /** Only full storage ends an owner with its release clean. */
+  const reportRelease = (message: string, error: unknown) => {
+    console.error(quotaRefusal(error) === null ? message : COMMITS_LOST_CONTEXT, error);
+  };
+  const forceRelease = () => {
+    void closeFence().catch((error: unknown) => {
+      reportRelease("Forced owner release failed", error);
+    });
+  };
+  /** Removes the locks' loss listeners when the owner lets them go. */
   const lossWatches: Array<() => void> = [];
   const stop = (reason: StepDown["reason"], graceful: boolean, fatal = false): Promise<void> => {
     if (stopped !== null) {
-      if (!graceful)
-        void closeFence().catch((error: unknown) => {
-          console.error("Forced owner release failed; reload this page", error);
-        });
+      if (!graceful) forceRelease();
       return stopped;
     }
     cancelRegistration();
+    clearTimeout(spaceStepDown);
     const started = performance.now();
     const quiescence = graceful ? server.quiesce(reason) : null;
-    if (!graceful) server.stepDown(reason);
+    if (!graceful) {
+      const lost = factory.unsavedCommits?.(fence) ?? null;
+      if (lost !== null) server.broadcastDiagnostic("maintenance", COMMITS_LOST_CONTEXT, lost);
+      server.stepDown(reason);
+    }
+    const owes = () => factory.owesCommits?.(fence) ?? false;
+    let telling: ReturnType<typeof setTimeout> | undefined;
+    /** Only once no request can commit any more: `owes` stays false from then on. */
+    const tellPage = () => {
+      clearTimeout(telling);
+      const owing = owes();
+      deps.post({ t: "minnow:closing", owes: owing });
+      if (owing) telling = setTimeout(tellPage, silenceTiming.tickMs);
+    };
     stopped = (async () => {
       let failure: unknown;
       if (quiescence !== null) {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let expire: () => void = () => undefined;
+        const arm = (ms: number) => {
+          clearTimeout(timer);
+          timer = setTimeout(expire, ms);
+        };
         try {
           await Promise.race([
             // A timed-out drain or a stolen fence may already have begun release. A late
             // continuation must not start another storage flush on that released lease.
             quiescence.drained.then(async () => {
               if (isReleasing()) return;
+              tellPage();
+              arm(STEP_DOWN_CLOSE_MS);
               try {
                 await engine.close();
               } catch (error) {
@@ -452,14 +658,15 @@ async function startHost<F>(
               if (!isReleasing()) await factory.closeSession?.(fence);
             }),
             new Promise<never>((_, reject) => {
-              timer = setTimeout(
-                () => reject(new Error("Owner drain did not settle")),
-                STEP_DOWN_DRAIN_MS,
-              );
+              expire = () => {
+                reject(new Error("Owner drain did not settle"));
+              };
+              arm(STEP_DOWN_DRAIN_MS);
             }),
           ]);
         } catch (error) {
           failure = error;
+          tellPage();
         } finally {
           clearTimeout(timer);
         }
@@ -467,9 +674,8 @@ async function startHost<F>(
       // closeFence is the public lease.release adapter. In particular, do not swallow
       // ReleaseUnsettledError or terminate before its bounded abort-settle wait completes.
       try {
-        const closing = closeFence();
         if (graceful) {
-          const report = await closing;
+          const report = await closeFence();
           if (
             report !== undefined &&
             "unsettled" in report &&
@@ -479,14 +685,21 @@ async function startHost<F>(
             failure = new Error(
               `Lease release reported ${String(report.unsettled)} unsettled transaction(s)`,
             );
-        } else
-          void Promise.resolve(closing).catch((error: unknown) => {
-            console.error("Forced owner release failed; reload this page", error);
-          });
+        } else forceRelease();
       } catch (error) {
         failure = error;
       }
-      if (failure !== undefined) console.error("Owner release failed; reload this page", failure);
+      clearTimeout(telling);
+      const refused = quotaRefusal(failure);
+      const lost =
+        refused ??
+        (owes()
+          ? forRequest(
+              factory.healthError?.(fence) ?? failure ?? new OwnershipLostError(epoch),
+              "unknown",
+            )
+          : null);
+      if (failure !== undefined) reportRelease("Owner release failed", failure);
       if (fatal) {
         // Let queued error and maintenance diagnostic frames on client MessagePorts deliver before
         // stepDown / lock release / minnow:stopped trigger immediate host replacement.
@@ -496,45 +709,119 @@ async function startHost<F>(
         quiescence?.finish(failure);
       } catch (error) {
         failure = error;
-        console.error("Owner could not report release; reload this page", error);
+        console.error("Owner could not report release", error);
       }
+      if (reason === "superseded")
+        await new Promise((resolve) => setTimeout(resolve, MAKES_WAY_NOTICE_MS));
       // The providers may keep their loss signals alive: the watches go with the locks.
       for (const unwatch of lossWatches.splice(0)) unwatch();
       lock.release();
+      // First: a later owner in this context must not be taken for this one.
+      aliveLock.release();
       heldHostLock.release();
       skew?.close();
+      clearRetiringBroker();
       if (broker !== null) {
-        broker.postMessage({
-          t: "unregister",
-          v: BROKER_PROTOCOL,
-          db: database,
-          ownerId,
-        } satisfies BrokerMessage);
+        try {
+          broker.postMessage({
+            t: "unregister",
+            v: BROKER_PROTOCOL,
+            db: database,
+            ownerId,
+          } satisfies BrokerMessage);
+        } catch {
+          // Ignore if the broker port is already detached/closed.
+        }
         broker.close();
       }
       deps.post({
         t: "minnow:stopped",
         reason,
         stepDownMs: Math.round(performance.now() - started),
-        ...(failure === undefined ? {} : { reloadSuggested: true }),
+        ...(lost === null ? {} : { commitsLost: toWireError(lost) }),
+        ...(failure === undefined || refused !== null ? {} : { unsettled: true }),
       });
     })();
     return stopped;
   };
+  const makeWay = (successor: Successor): void => {
+    const { clientId } = successor;
+    skew?.postMessage({
+      t: "makesWay",
+      ...(clientId === undefined ? {} : { clientId }),
+    } satisfies SkewSignal);
+    void server.handOver(successor).then(() => stop("superseded", true));
+  };
+
+  /** Serves a client that shares no broker with this owner, on the channel it named. */
+  const serveLink = ({ v, link }: Extract<SkewSignal, { t: "connect" }>) => {
+    if (stopped !== null || typeof link !== "string") return;
+    const channel = openChannel(link);
+    if (channel === null) return;
+    const port = new ChannelPort(channel, ownerId);
+    if (!brokerVersionSupported(v)) {
+      port.postMessage({
+        t: "versionMismatch",
+        v: BROKER_PROTOCOL,
+        supportedMin: MIN_BROKER_PROTOCOL,
+        supportedMax: BROKER_PROTOCOL,
+      } satisfies LinkAnswer);
+      port.close();
+      return;
+    }
+    server.accept(port);
+    port.postMessage({ t: "linked", v: BROKER_PROTOCOL, ownerId } satisfies LinkAnswer);
+  };
 
   if (skew !== null)
     skew.onmessage = (event: MessageEvent) => {
-      const signal = event.data as SkewSignal;
-      if (signal.t === "whoOwns")
+      // Any page of the origin can post here: a message of another shape is not for this owner.
+      const signal = event.data as SkewSignal | null;
+      if (signal?.t === "connect") serveLink(signal);
+      else if (signal?.t === "whoOwns") {
+        // One that makes way is nobody's owner any more: the next one announces itself.
+        if (server.successor !== null) return;
         skew.postMessage({
           t: "owner",
           protocol,
+          minProtocol,
           build: init.build,
+          engine: engineVersion,
           ownerId,
           epoch,
+          minAppVersion: server.minAppVersion,
+          answer: true,
+          ...(broker === null ? { broker: null } : instance === null ? {} : { broker: instance }),
         } satisfies SkewSignal);
-      else if (signal.t === "supersede" && signal.protocol > protocol)
-        void stop("superseded", true);
+        // A client that a broker this owner never registered with turned away: this owner's own
+        // broker may have died without a word (a crashed SharedWorker announces nothing on its
+        // old ports). Ask the host page for a fresh port; whichever broker answers on it
+        // announces itself and gets a registration. Once per instance named: a client of
+        // another build names a broker this page's URL never reaches, each time it asks.
+        if (
+          typeof signal.broker === "string" &&
+          instance !== null &&
+          signal.broker !== instance &&
+          !brokersNamed.has(signal.broker) &&
+          fenced()
+        ) {
+          brokersNamed.add(signal.broker);
+          deps.post({ t: "minnow:reattachBroker", instance: signal.broker });
+        }
+      } else if (
+        signal?.t === "supersede" &&
+        stopped === null &&
+        server.successor === null &&
+        [signal.protocol, signal.minProtocol, signal.engine].every(Number.isSafeInteger) &&
+        (signal.engine > engineVersion || signal.minProtocol > protocol)
+      ) {
+        makeWay({
+          protocol: signal.protocol,
+          minProtocol: signal.minProtocol,
+          engine: signal.engine,
+          ...(typeof signal.clientId === "string" ? { clientId: signal.clientId } : {}),
+        });
+      }
     };
 
   lossWatches.push(
@@ -545,17 +832,38 @@ async function startHost<F>(
     server.reportFatal(error, "write-path: background storage failure; stepping down");
   });
   if (unwatchHealth !== undefined) lossWatches.push(unwatchHealth);
+  const unwatchFull = factory.watchFullStorage?.(fence, {
+    full: (refusal) => server.reportStorageFull(refusal),
+    // Its successor replays the log and writes again; this owner's memory holds refused rows.
+    room: () => void stop("closing", true, true),
+  });
+  if (unwatchFull !== undefined) lossWatches.push(unwatchFull);
 
   // Announce this owner, now registered: a client connected to a previous owner (idle, its port
   // dead without a word) learns of the change at once and reconnects (connector.ts "Losing the
   // owner").
+  // With its whole range, as `whoOwns` is answered: a tab whose range overlaps it must not read
+  // the announcement as a newer, disjoint owner and supersede itself.
   skew?.postMessage({
     t: "owner",
     protocol,
+    minProtocol,
     build: init.build,
+    engine: engineVersion,
     ownerId,
     epoch,
+    minAppVersion: server.minAppVersion,
   } satisfies SkewSignal);
+
+  /**
+   * A hidden page may be suspended, so its owner makes way for another page's. Not while it alone
+   * has commits that storage refuses: it stays, and leaves as soon as there is room (`room`).
+   */
+  let hidden = false;
+  const stepAside = async () => {
+    await engine.flushPending().catch(() => undefined);
+    if (hidden && (factory.unsavedCommits?.(fence) ?? null) === null) await stop("hidden", true);
+  };
 
   const host: OwnerHost = {
     ownerId,
@@ -570,14 +878,46 @@ async function startHost<F>(
     },
     lifecycle(event, platform) {
       if (stopped !== null) return;
+      hidden = event === "hidden";
       const action = lifecycleAction(event, platform);
-      if (action === "flush") void engine.flushPending();
-      else if (action === "stepDown") void stop("hidden", true);
-      else if (action === "terminate") void stop(event === "freeze" ? "freeze" : "pagehide", true);
+      if (action === "flush") void engine.flushPending().catch(() => undefined);
+      else if (action === "stepDown") {
+        if (factory.unsavedCommits === undefined) void stop("hidden", true);
+        else void stepAside();
+      } else if (action === "terminate")
+        void stop(event === "freeze" ? "freeze" : "pagehide", true);
+    },
+    attachBroker(nextPort) {
+      if (stopped !== null) {
+        nextPort.close();
+        return;
+      }
+      clearRetiringBroker();
+      const previous = broker;
+      broker = nextPort;
+      confirmedInstance = null;
+      if (previous !== null) {
+        // Keep accepting forwarded client ports on the previous broker port until the new port
+        // receives `registrationAck`, so clients routed during reattach are never dropped.
+        // Never call `previous.close()` (WebKit 26.6 SharedWorker quirk).
+        retiringBroker = previous;
+        previous.onmessage = (event: MessageEvent) => {
+          if (retiringBroker !== previous) return;
+          const message = event.data as BrokerMessage;
+          if (message.t === "client") {
+            if (stopped === null) server.accept(message.port);
+            else message.port.close();
+          }
+        };
+      }
+      wireBroker(nextPort);
+      if (instance !== null && fenced()) {
+        beginRegistration(instance);
+      }
     },
     stop,
   };
-  deps.post({ t: "minnow:ready", ownerId });
+  deps.post({ t: "minnow:ready", ownerId, durability: engine.durability });
   return host;
 }
 
@@ -594,23 +934,32 @@ export function serveOwnerWorker<F>(
   locks: WebLockManager,
 ): void {
   let host: Promise<OwnerHost> | null = null;
+  let reported = false;
+  const post = (status: OwnerHostStatus) => {
+    if (status.t === "minnow:failed") reported = true;
+    scope.postMessage(status);
+  };
   scope.onmessage = (event: MessageEvent) => {
     const message = event.data as OwnerHostInit | OwnerHostCommand;
     if (message.t === "minnow:host") {
-      host = startOwnerHost(message, factory, {
-        locks,
-        post: (status) => {
-          scope.postMessage(status);
-        },
+      host = startOwnerHost(message, factory, { locks, post });
+      host.catch((error: unknown) => {
+        if (!reported) post({ t: "minnow:failed", error: toWireError(error) });
       });
-      host.catch(() => undefined);
       return;
     }
     void host
       ?.then((started) => {
         if (message.t === "minnow:lifecycle") started.lifecycle(message.event, message.platform);
+        else if (message.t === "minnow:broker") {
+          if (started.attachBroker !== undefined) started.attachBroker(message.brokerPort);
+          else message.brokerPort.close();
+        } else if (message.t === "minnow:client") started.server.accept(message.clientPort);
         else void started.stop(message.reason ?? "closing", true);
       })
-      .catch(() => undefined); // Startup already reported failure after releasing its lease.
+      .catch(() => {
+        if (message.t === "minnow:broker") message.brokerPort.close();
+        else if (message.t === "minnow:client") message.clientPort.close();
+      }); // Startup already reported failure after releasing its lease.
   };
 }

@@ -100,7 +100,7 @@ afterEach(() => {
 });
 
 describe("isStorageTarget", () => {
-  it("recognizes targets exposing any 0.x or 1.0 diagnostic method", () => {
+  it("recognizes targets exposing any diagnostic method", () => {
     expect(isStorageTarget(makeTarget())).toBe(false);
     expect(isStorageTarget(makeTarget({ memoryStats: async () => sampleMemory() }))).toBe(true);
     expect(isStorageTarget(makeTarget({ storageStats: async () => sampleStorage() }))).toBe(true);
@@ -217,6 +217,36 @@ describe("Storage & Diagnostics view", () => {
     expect(text).toContain("orders.idx_orders_date");
     expect(text).toContain("missing: 2 · orphan: aborted");
     expect(text).toContain("index orders.idx_orders_note is invalid");
+    view.destroy();
+  });
+
+  it.each([
+    { storageChecked: false, pill: "PASS · Storage not audited", row: "not run: storage is full" },
+    { storageChecked: true, pill: "PASS · Healthy", row: "storage auditok" },
+    // A database of an earlier build does not say.
+    { storageChecked: undefined, pill: "PASS · Healthy", row: "storage auditok" },
+  ])("shows whether the storage audit ran: $storageChecked", async (row) => {
+    const { storageChecked } = row;
+    const report: DevtoolsIntegrityReport = {
+      ok: true,
+      storageOk: true,
+      ...(storageChecked === undefined ? {} : { storageChecked }),
+      storageError: null,
+      checkedTables: 1,
+      checkedIndexes: 0,
+      invalidIndexes: [],
+      corruptIndexes: [],
+      issues: [],
+    };
+    const view = createStorageView(
+      makeTarget({ checkIntegrityNative: () => Promise.resolve(report) }),
+    );
+    document.body.append(view.node);
+    buttonByText(view.node, "Check Integrity").click();
+    await vi.waitFor(() => {
+      expect(view.node.textContent).toContain(row.pill);
+    });
+    expect(view.node.textContent).toContain(row.row);
     view.destroy();
   });
 

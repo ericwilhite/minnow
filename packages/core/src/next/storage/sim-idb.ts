@@ -18,7 +18,12 @@
  * - **Processes.** Every backend over one disk shares one database, as tabs share an origin's
  *   IndexedDB. After `disk.powerLoss()` the next user reloads it from the log (a new process).
  *
- * Not modelled: parallel readonly transactions, quota, version changes, blocked opens.
+ * - **Refused commits.** A write the disk refuses (quota-disk.test-support.ts) aborts the whole
+ *   transaction: nothing of it stays, in memory or in the log. As in Chromium, whose check at commit
+ *   counts the bytes put (content/browser/indexed_db/instance/transaction.cc
+ *   `preliminary_size_estimate_`), a transaction that puts nothing is never refused.
+ *
+ * Not modelled: parallel readonly transactions, version changes, blocked opens.
  */
 import { xxHash32 } from "../hash/xxhash32.js";
 import type { SyncFile } from "./contract.js";
@@ -166,7 +171,7 @@ class SimDatabase {
   #chain = 0;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(disk: SimDisk) {
+  constructor(readonly disk: SimDisk) {
     this.#file = disk.open(WAL, false);
     this.#replay();
   }
@@ -232,7 +237,12 @@ class SimDatabase {
       record.set(body, HEADER);
       const checksum = xxHash32(record, 0, 0, HEADER + body.length);
       view.setUint32(HEADER + body.length, checksum, true);
-      this.#file.write(record, { at: this.#end });
+      this.disk.frees = !ops.some((op) => op.kind === "put");
+      try {
+        this.#file.write(record, { at: this.#end });
+      } finally {
+        this.disk.frees = false;
+      }
       this.#end += record.length;
       this.#sequence += 1;
       this.#chain = checksum;
@@ -396,7 +406,12 @@ class SimDatabase {
     }
     // A crash while committing (SimulatedCrash from the disk) rejects the transaction. A
     // transaction that changed nothing writes and flushes nothing.
-    this.#commit(ops, mode === "readwrite" && durability === "strict");
+    try {
+      this.#commit(ops, mode === "readwrite" && durability === "strict");
+    } catch (error) {
+      for (const restore of undo.reverse()) restore();
+      throw error;
+    }
   }
 }
 

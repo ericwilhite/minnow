@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { MinnowDatabase } from "../engine/index.js";
-import { MemoryBlockStore } from "../storage/index.js";
+import { MinnowDatabase } from "../next/owner/database.js";
+import { MemoryBackend } from "../next/storage/memory-store.js";
 import {
   SqlLogicFailure,
   SqlLogicParseError,
@@ -323,7 +323,7 @@ describe("SQLLogicTest runner", () => {
         runSqlLogicTest(
           records,
           fakeDatabase({
-            "SELECT n": result as never,
+            "SELECT n": result,
           }),
         ),
       ).rejects.toThrow(message);
@@ -331,12 +331,7 @@ describe("SQLLogicTest runner", () => {
   );
 
   it("runs the format through Minnow's public SQL and storage APIs", async () => {
-    const database = new MinnowDatabase(new MemoryBlockStore(), {
-      compression: "raw",
-      autoCompact: false,
-      autoCollect: false,
-      createId: sequentialIds(),
-    });
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
     const records = parseSqlLogicTest(
       [
         "statement ok",
@@ -362,54 +357,51 @@ describe("SQLLogicTest runner", () => {
       runSqlLogicTest(records, {
         engineName: "minnow",
         execute: (sql) => database.execute(sql),
-        query: (sql) => database.query(sql, { memoize: false }),
+        query: async (sql) => {
+          const result = await database.query(sql);
+          return {
+            columns: result.columns.map((column) => column.name),
+            rows: result.rows(),
+          };
+        },
         close: () => database.close(),
       }),
     ).resolves.toMatchObject({ statements: 2, queries: 1, values: 6 });
   });
 
   it("preserves positional results when unnamed expressions share a default label", async () => {
-    const database = new MinnowDatabase(new MemoryBlockStore(), {
-      compression: "raw",
-      autoCompact: false,
-      autoCollect: false,
-      createId: sequentialIds(),
-    });
-    const result = await database.query("SELECT 1 + 2, 3 + 4");
-    expect(result).toEqual({
-      columns: ["expression", "expression_2"],
-      columnDomains: [null, null],
-      rows: [{ expression: 3, expression_2: 7 }],
-    });
-    await database.close();
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      const result = await database.query("SELECT 1 + 2, 3 + 4");
+      // 1.0 preserves PostgreSQL duplicate result labels positionally in columns() and tuples().
+      expect(result.columns.map((column) => column.name)).toEqual(["expression", "expression"]);
+      expect(result.tuples()).toEqual([[3, 7]]);
+    } finally {
+      await database.close();
+    }
   });
 
   it("accepts the standard INSERT form that omits a target column list", async () => {
-    const database = new MinnowDatabase(new MemoryBlockStore(), {
-      compression: "raw",
-      autoCompact: false,
-      autoCollect: false,
-      createId: sequentialIds(),
-    });
-    await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
-    await database.execute("INSERT INTO items VALUES (1, 'one'), (2, 'two')");
-    await expect(database.query("SELECT id, name FROM items ORDER BY id")).resolves.toEqual({
-      columns: ["id", "name"],
-      columnDomains: [null, null],
-      rows: [
+    const database = await MinnowDatabase.open({ backend: new MemoryBackend() });
+    try {
+      await database.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+      await database.execute("INSERT INTO items VALUES (1, 'one'), (2, 'two')");
+      const initial = await database.query("SELECT id, name FROM items ORDER BY id");
+      expect(initial.columns.map((column) => column.name)).toEqual(["id", "name"]);
+      expect(initial.rows()).toEqual([
         { id: 1, name: "one" },
         { id: 2, name: "two" },
-      ],
-    });
-    // PostgreSQL fills the leading columns of a short positional VALUES row and defaults the rest.
-    await database.execute("INSERT INTO items VALUES (3)");
-    await expect(database.query("SELECT id, name FROM items WHERE id = 3")).resolves.toMatchObject({
-      rows: [{ id: 3, name: null }],
-    });
-    await expect(database.execute("INSERT INTO items VALUES (4, 'four', 'extra')")).rejects.toThrow(
-      "INSERT has 3 values but items has 2 columns",
-    );
-    await database.close();
+      ]);
+      // PostgreSQL fills the leading columns of a short positional VALUES row and defaults the rest.
+      await database.execute("INSERT INTO items VALUES (3)");
+      const shortRow = await database.query("SELECT id, name FROM items WHERE id = 3");
+      expect(shortRow.rows()).toEqual([{ id: 3, name: null }]);
+      await expect(
+        database.execute("INSERT INTO items VALUES (4, 'four', 'extra')"),
+      ).rejects.toThrow("INSERT has more expressions than target columns");
+    } finally {
+      await database.close();
+    }
   });
 });
 
@@ -443,9 +435,4 @@ function fakeDatabase(
     executeSpy,
     closeSpy,
   };
-}
-
-function sequentialIds(): () => string {
-  let next = 0;
-  return () => `slt-${String(next++)}`;
 }

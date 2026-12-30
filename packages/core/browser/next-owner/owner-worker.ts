@@ -1,6 +1,6 @@
 /**
- * The owner worker of the browser lane: the next core's owner host (owner/host.ts) over real
- * lowering (lower/, B6) and the stand-in executor and write path (testing/owner-standins.ts), whose durable state lives in one OPFS file opened
+ * The owner worker of the browser suite: the owner host (owner/host.ts) over real
+ * lowering (lower/) and the stand-in executor and write path (testing/owner-standins.ts), whose durable state lives in one OPFS file opened
  * with a sync access handle (the fence) — or, where workers have no OPFS (WebKit's pinned Linux
  * build), in IndexedDB, fenced by the Web Lock alone.
  *
@@ -12,7 +12,7 @@
 import { ReleaseUnsettledError } from "../../dist/next/storage/contract.js";
 import { composeEngine } from "../../dist/next/owner/compose.js";
 import { serveOwnerWorker, type OwnerEngineFactory } from "../../dist/next/owner/host.js";
-import type { WebLockManager } from "../../dist/next/owner/web-locks.js";
+
 import { Governor } from "../../dist/next/memory/governor.js";
 import { MemorySpillService } from "../../dist/next/spill/memory-spill.js";
 import { createLowerer } from "../../dist/next/lower/create.js";
@@ -22,6 +22,7 @@ import {
   withTestStatements,
 } from "../../dist/next/testing/owner-standins.js";
 import type { ChunkReads } from "../../dist/next/exec/scan.js";
+import type { WebLockManager } from "../../dist/next/web-locks.js";
 
 let durabilityCheckpoint:
   (() => Promise<{ appliedLsn: number; durableLsn: number; flushes: number }>) | null = null;

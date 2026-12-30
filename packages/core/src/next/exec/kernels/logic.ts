@@ -9,9 +9,18 @@
  *   false. NOT IN is its negation (so it is null whenever IN is).
  */
 import type { PhysicalType } from "../../types.js";
-import type { Batch, FlatVector, Selection, Validity, Vector } from "../../vector/vector.js";
+import { ByteSet } from "../../hash/byte-set.js";
+import type {
+  Batch,
+  FlatVector,
+  Selection,
+  Validity,
+  Vector,
+  VectorData,
+} from "../../vector/vector.js";
 import { slotOrder } from "./compare.js";
 import { constantIsNull } from "./numeric.js";
+import { slotSpan, structuralOrder, type StructuralOrder } from "./structural-order.js";
 import {
   nullConstant,
   countIn,
@@ -375,6 +384,16 @@ class TestNode implements Compiled {
         }
       }
       /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    } else if (value.form === "flat" && value.validity === null) {
+      const truths = (value.data as { values: Uint8Array }).values;
+      const tVal = ifTrue ? 1 : 0;
+      const fVal = ifFalse ? 1 : 0;
+      if (rows === null) for (let i = 0; i < count; i++) values[i] = truths[i] === 1 ? tVal : fVal;
+      else
+        for (let k = 0; k < count; k++) {
+          const i = active[k] ?? 0;
+          values[i] = truths[i] === 1 ? tVal : fVal;
+        }
     } else
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;
@@ -383,6 +402,141 @@ class TestNode implements Compiled {
       }
     return this.#out.publish(batch.length, false);
   }
+}
+
+/**
+ * A constant IN list's non-NULL items, indexed for one probe per value: numbers sorted for a
+ * binary search (`floatOrder` equality: NaN equals NaN, -0 equals 0), byte strings hashed, and
+ * what is neither (NUMERIC, integers past 2^53) in `slotOrder`.
+ * `sawNull` is whether an item is NULL (a row that matches nothing is then NULL, not false).
+ */
+type InLookup = { readonly sawNull: boolean } & (
+  | { readonly kind: "number"; readonly sorted: Float64Array; readonly hasNaN: boolean }
+  | { readonly kind: "bytes"; readonly set: ByteSet }
+  | { readonly kind: "ordered"; readonly sorted: readonly FlatVector[] }
+);
+
+/** Kinds whose equality `slotOrder` decides by number, by raw bytes, or by an order of its own. */
+const LOOKUP_KINDS: Partial<Record<PhysicalType["kind"], InLookup["kind"]>> = {
+  bool: "number",
+  int32: "number",
+  int64: "number",
+  float32: "number",
+  float64: "number",
+  date: "number",
+  time: "number",
+  timestamp: "number",
+  text: "bytes",
+  bytes: "bytes",
+  uuid: "bytes",
+  enum: "bytes",
+  decimal: "ordered",
+};
+const INT64_SAFE = Number.MAX_SAFE_INTEGER;
+
+/** The number in slot `i`, or null for an integer past 2^53. */
+function numberAt(data: VectorData, i: number): number | null {
+  switch (data.layout) {
+    case "bool":
+    case "i32":
+    case "f32":
+    case "f64":
+      return data.values[i] ?? 0;
+    case "int64": {
+      if (data.values.repr === "safe") return data.values.values[i] ?? 0;
+      const big = data.values.values[i] ?? 0n;
+      return big < -BigInt(INT64_SAFE) || big > BigInt(INT64_SAFE) ? null : Number(big);
+    }
+    default:
+      throw new TypeError("IN expects a numeric layout");
+  }
+}
+
+/** The lookup for constant `items` against values of `type`, or null for the generic path. */
+function inLookup(type: PhysicalType, items: readonly Vector[]): InLookup | null {
+  const kind = LOOKUP_KINDS[type.kind];
+  if (kind === undefined) return null;
+  const values: FlatVector[] = [];
+  let sawNull = false;
+  for (const item of items) {
+    if (item.form !== "constant" || item.type.kind !== type.kind) return null;
+    if (validAt(item.value.validity, 0)) values.push(item.value);
+    else sawNull = true;
+  }
+  if (kind === "bytes")
+    return {
+      kind,
+      sawNull,
+      set: new ByteSet(
+        values.map(({ data }) => {
+          if (data.layout === "fixed16") return data.bytes.subarray(0, 16);
+          if (data.layout !== "varlen") throw new TypeError("IN expects a byte layout");
+          return data.bytes.subarray(data.offsets[0] ?? 0, data.offsets[1] ?? 0);
+        }),
+      ),
+    };
+  if (kind === "number") {
+    const numbers = values.map(({ data }) => numberAt(data, 0));
+    if (!numbers.includes(null)) {
+      const known = numbers.filter((x) => x !== null && !Number.isNaN(x)) as number[];
+      return {
+        kind,
+        sawNull,
+        sorted: Float64Array.from(known).sort(),
+        hasNaN: known.length < numbers.length,
+      };
+    }
+  }
+  return { kind: "ordered", sawNull, sorted: values.sort((a, b) => slotOrder(a, 0, b, 0)) };
+}
+
+/** Whether the list holds the (valid) value in `flat`'s slot `i`. */
+function lookedUp(lookup: InLookup, flat: FlatVector, i: number): boolean {
+  const { data } = flat;
+  switch (lookup.kind) {
+    case "number": {
+      // Every item is a safe integer: a value past them matches none.
+      const x = numberAt(data, i);
+      return x !== null && (Number.isNaN(x) ? lookup.hasNaN : sortedHas(lookup.sorted, x));
+    }
+    case "bytes":
+      if (data.layout === "fixed16") return lookup.set.has(data.bytes, i * 16, i * 16 + 16);
+      if (data.layout !== "varlen") throw new TypeError("IN expects a byte layout");
+      return lookup.set.has(data.bytes, data.offsets[i] ?? 0, data.offsets[i + 1] ?? 0);
+    case "ordered": {
+      const { sorted } = lookup;
+      let from = 0,
+        to = sorted.length;
+      while (from < to) {
+        const middle = (from + to) >>> 1;
+        const item = sorted[middle];
+        if (item === undefined) return false;
+        const order = slotOrder(flat, i, item, 0);
+        if (order === 0) return true;
+        if (order > 0) from = middle + 1;
+        else to = middle;
+      }
+      return false;
+    }
+  }
+}
+
+/** Whether `sorted` holds `x` (not NaN): `===` equality, so -0 finds 0. */
+function sortedHas(sorted: Float64Array, x: number): boolean {
+  let lo = 0,
+    hi = sorted.length - 1;
+  if (hi < 8) {
+    for (let i = 0; i <= hi; i++) if (sorted[i] === x) return true;
+    return false;
+  }
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const y = sorted[mid] ?? 0;
+    if (y === x) return true;
+    if (y < x) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
 }
 
 class InListNode implements Compiled {
@@ -394,6 +548,12 @@ class InListNode implements Compiled {
   readonly #items: Vector[] = [];
   /** The constant values the cached entries were computed against. */
   readonly #itemValues: Array<FlatVector | null> = [];
+  /** The flat-argument lookup and the constant values it was built from. */
+  #lookup: InLookup | null = null;
+  #lookupBuilt = false;
+  readonly #lookupValues: Array<FlatVector | null> = [];
+  /** JSONB and arrays: equal values can have different bytes. */
+  readonly #structural: StructuralOrder | null;
   constructor(
     readonly negated: boolean,
     readonly arg: Compiled,
@@ -403,6 +563,7 @@ class InListNode implements Compiled {
     arena: OutputArena,
   ) {
     this.#out = new BoolOutput(arena);
+    this.#structural = structuralOrder(arg.type);
   }
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const value = this.arg.evaluate(batch, rows);
@@ -427,8 +588,16 @@ class InListNode implements Compiled {
         const dictionary = value.dictionary;
         if (this.#entries.length < dictionary.length)
           this.#entries = new Uint8Array(dictionary.length);
+        const lookup = this.#lookupFor(items);
         for (let e = 0; e < dictionary.length; e++)
-          this.#entries[e] = this.#truth(dictionary, e, items, 0);
+          this.#entries[e] =
+            lookup === null || !validAt(dictionary.validity, e)
+              ? this.#truth(dictionary, e, items, 0)
+              : lookedUp(lookup, dictionary, e)
+                ? TRUE
+                : lookup.sawNull
+                  ? NULL
+                  : FALSE;
         this.#entryId = value.dictionaryId;
         for (let k = 0; k < items.length; k++) {
           const item = items[k];
@@ -449,6 +618,10 @@ class InListNode implements Compiled {
       }
       return out.publish(batch.length, anyNull);
     }
+    if (value.form === "flat" && this.constantList) {
+      const lookup = this.#lookupFor(items);
+      if (lookup !== null) return this.#probe(value, lookup, active, count, hit, batch.length);
+    }
     for (let k = 0; k < count; k++) {
       const i = active[k] ?? 0;
       const [flat, slot] = slotOf(value, i);
@@ -458,6 +631,48 @@ class InListNode implements Compiled {
       if (truth === NULL) anyNull = true;
     }
     return out.publish(batch.length, anyNull);
+  }
+  #lookupFor(items: readonly Vector[]): InLookup | null {
+    let same = this.#lookupBuilt;
+    for (let k = 0; same && k < items.length; k++) {
+      const item = items[k];
+      if (item === undefined) continue;
+      if (item.form !== "constant" || this.#lookupValues[k] !== item.value) same = false;
+    }
+    if (same) return this.#lookup;
+    this.#lookup = inLookup(this.arg.type, items);
+    this.#lookupBuilt = true;
+    for (let k = 0; k < items.length; k++) {
+      const item = items[k];
+      this.#lookupValues[k] = item?.form === "constant" ? item.value : null;
+    }
+    return this.#lookup;
+  }
+  /** IN over a flat argument with one lookup probe per row (same three-valued answers). */
+  #probe(
+    value: FlatVector,
+    lookup: InLookup,
+    active: Uint16Array,
+    count: number,
+    hit: number,
+    length: number,
+  ): Vector {
+    const out = this.#out;
+    const validity = value.validity;
+    const miss = lookup.sawNull ? NULL : FALSE;
+    let anyNull = false;
+    for (let k = 0; k < count; k++) {
+      const i = active[k] ?? 0;
+      if (!validAt(validity, i)) {
+        setValidity(out.validity, i, false);
+        anyNull = true;
+        continue;
+      }
+      const truth = lookedUp(lookup, value, i) ? TRUE : miss;
+      this.#write(i, truth, hit);
+      if (truth === NULL) anyNull = true;
+    }
+    return out.publish(length, anyNull);
   }
   #sameItems(items: readonly Vector[]): boolean {
     for (let k = 0; k < items.length; k++) {
@@ -490,7 +705,13 @@ class InListNode implements Compiled {
         continue;
       }
       const [itemFlat, itemSlot] = slotOf(item, row);
-      if (slotOrder(flat, slot, itemFlat, itemSlot) === 0) return TRUE;
+      const structural = this.#structural;
+      if (
+        structural === null
+          ? slotOrder(flat, slot, itemFlat, itemSlot) === 0
+          : structural.same(slotSpan(flat, slot), slotSpan(itemFlat, itemSlot))
+      )
+        return TRUE;
     }
     return sawNull ? NULL : FALSE;
   }

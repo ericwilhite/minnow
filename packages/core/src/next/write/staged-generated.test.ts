@@ -19,7 +19,7 @@ import { ftsDef } from "../access/fts-def.js";
  * Each seed also picks the groups per staged directory page: the default, or one to three, so a
  * staging of a few memtables writes the multi-page directory (its pages share one extent) that a
  * transaction of thousands of memtables does. Its next staging, its fold and a fold after replay
- * each release that directory once (ruling R25; storage/extent-list.ts refuses anything else).
+ * each release that directory once (storage/extent-list.ts refuses anything else).
  */
 import { describe, expect, it } from "vitest";
 import { UniqueViolationError } from "../access/modify.js";

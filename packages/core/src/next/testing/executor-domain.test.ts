@@ -4,7 +4,6 @@ import { PGlite } from "@electric-sql/pglite";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
-import { currentEngine } from "../../testing/differential-current.js";
 import { createExecutor } from "../exec/create.js";
 import { DomainCountSumOperator } from "../exec/agg/domain-count-sum.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -12,7 +11,7 @@ import { StorageCore } from "./storage-core.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
 import { Governor } from "../memory/governor.js";
-import { openNativeOwner } from "../owner/native-boot.js";
+import { openOwner } from "../owner/native-boot.js";
 import { ProtocolClient } from "../owner/client.js";
 import { decodeResult } from "../owner/result.js";
 import { MemoryBackend } from "../storage/memory-store.js";
@@ -42,12 +41,10 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
   "uses certified stored domains and exact general fallbacks (seed %i)",
   async (seed) => {
     const core = await new StorageCore(8192).open(),
-      pg = new PGlite(),
-      current = await currentEngine("memory");
+      pg = new PGlite();
     const reach = createReach("executor domain", [
       ...modes,
       "PG",
-      "current",
       "direct",
       "certificate",
       "general",
@@ -78,7 +75,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               ddl = `CREATE TABLE ${name}(id INTEGER PRIMARY KEY,g INTEGER,v DOUBLE PRECISION)`;
             await core.execute(ddl);
             await pg.exec(ddl);
-            await current.run({ kind: "sql", sql: ddl });
             const edged = mode === "dense-edge" || mode === "sparse";
             let rows =
               mode === "empty"
@@ -102,7 +98,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               rows[2].g = 2147483647;
             }
             if (rows.length) {
-              await current.run({ kind: "insertBatch", table: name, rows });
               await pg.query(
                 `INSERT INTO ${name} VALUES ${rows.map((_, k) => `($${String(3 * k + 1)},$${String(3 * k + 2)},$${String(3 * k + 3)})`).join(",")}`,
                 rows.flatMap((r) => [r.id, r.g, r.v]),
@@ -148,7 +143,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               }
               const sql = `DELETE FROM ${name} WHERE g=${String(base)}`;
               await pg.exec(sql);
-              await current.run({ kind: "sql", sql });
               rows = rows.filter((r) => r.g !== base);
             }
             const key = mode === "computed" ? "g+0" : "g",
@@ -156,11 +150,7 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
             const sql = `SELECT ${key} AS g,COUNT(*) AS n,SUM(v) AS s FROM ${name}${mode === "filtered" ? ` WHERE g>=${String(base + 3)}` : ""} GROUP BY ${key} ORDER BY n DESC,g ASC NULLS ${nullsFirst ? "FIRST" : "LAST"} LIMIT ${limit} OFFSET ${String(offset)}`;
             const params = mode === "parameter" ? [10] : [];
             const expected = (await pg.query<Record<string, unknown>>(sql, params)).rows;
-            const legacy = await current.run({ kind: "sql", sql, params });
-            expect(legacy.kind).toBe("rows");
-            expect(legacy.rows).toEqual(expected);
             reach.reach("PG");
-            reach.reach("current");
             for (const enabled of [false, true, undefined]) {
               const executor = createExecutor(
                 enabled === undefined ? {} : { domainCountSum: enabled },
@@ -223,7 +213,6 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
     } finally {
       bounds.mockRestore();
       push.mockRestore();
-      await current.close();
       await pg.close();
       await core.close();
       expect(core.harness.governor.usedBytes).toBe(0);
@@ -282,9 +271,9 @@ it("keeps a sparse domain's direct plan when the general plan does not fit the q
 });
 
 it("keeps the direct plan where the native owner's admission bound refuses the general plan", async () => {
-  // Review of PR #159: four UNION ALL copies of the sparse top-10 over 64 folded keys five apart.
+  // Four UNION ALL copies of the sparse top-10 over 64 folded keys five apart.
   // At 27 MiB the general plans fit the nominal cap but not what admission can grant beside the
-  // owner's lifetime holdings (`servableNow`); main answered with direct plans there.
+  // owner's lifetime holdings (`servableNow`), so the direct plans must be kept.
   const paths: WritePathImpl[] = [];
   // eslint-disable-next-line @typescript-eslint/unbound-method -- Called on the captured path below.
   const maintain = WritePathImpl.prototype.startInitialMaintenance;
@@ -294,7 +283,7 @@ it("keeps the direct plan where the native owner's admission bound refuses the g
       paths.push(this);
       maintain.call(this);
     });
-  const owner = await openNativeOwner({ backend: new MemoryBackend(), memoryLimitBytes: 27 << 20 }),
+  const owner = await openOwner({ backend: new MemoryBackend(), memoryLimitBytes: 27 << 20 }),
     client = new ProtocolClient(),
     channel = new MessageChannel();
   start.mockRestore();

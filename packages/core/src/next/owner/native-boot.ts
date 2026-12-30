@@ -1,5 +1,4 @@
-/** Real native composition for local and worker owners. No simulator/test executor or 0.x
- * engine fallback. Backend selection/namespace preflight belongs to the storage adapter. */
+/** The engine's composition for local and worker owners. Backend selection/namespace preflight belongs to the storage adapter. */
 import { ownedSignal } from "../signals.js";
 import {
   DATA_ALIGN,
@@ -11,10 +10,25 @@ import {
   type StoreSession,
 } from "../storage/contract.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
+import { ROOT_BANK_BYTES } from "../storage/root-memory.js";
+import { METADATA_WORKSPACE_BYTES } from "../storage/metadata-journal.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
+import {
+  returnIdleOnReclaim,
+  type Grant,
+  type MemoryGovernor,
+  type WaitingHoldings,
+} from "../memory/governor.js";
 import { Governor, holderChain, waitOnly } from "../memory/governor.js";
 import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
+import {
+  failedForSpace,
+  forRequest,
+  quotaRefusal,
+  storageUnresponsive,
+  StoreQuotaError,
+  type StorageUnresponsiveError,
+} from "../storage-errors.js";
 import { openBackendSession } from "../storage/session-accounting.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -28,7 +42,7 @@ import { evalConstScalar } from "./const-eval.js";
 import { directChunkReads } from "../exec/scan.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
-import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
+import { SCRATCH_OWNER_BYTES, SCRATCH_OWNER_PAGES } from "../spill/scratch-ranges.js";
 import type { SpillService } from "../spill/contract.js";
 import { composeEngine, type CatalogOwnerEngine } from "./compose.js";
 import type { OwnerEngine } from "./engine.js";
@@ -43,20 +57,28 @@ import {
   type ImportFaults,
   type Publication,
 } from "./snapshot-import-outcome.js";
+import { fullStorageTiming, notBefore } from "./full-storage-timing.js";
 import { OwnerServer, type ServerPort } from "./server.js";
-import { PROTOCOL_VERSION } from "./protocol.js";
+import { defaultMemoryLimitBytes } from "./memory-limit.js";
+import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from "./protocol.js";
 import {
   startOwnerHost,
   type OwnerEngineFactory,
   type OwnerHostInit,
   type OwnerHostDeps,
+  type StorageFullWatch,
 } from "./host.js";
-/** Reviewed public default owner memory cap (256 MiB). Never an unbounded/null fallback. */
-export const DEFAULT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+export { DEFAULT_MEMORY_LIMIT_BYTES, defaultMemoryLimitBytes } from "./memory-limit.js";
 
-export interface NativeBootOptions {
+/** Default `keyForwardRetentionMs`: 10 days. */
+export const DEFAULT_KEY_FORWARD_RETENTION_MS = 864_000_000;
+
+export interface OwnerBootOptions {
   readonly backend: StorageBackend;
-  /** Optional owner memory cap in bytes. Defaults to `DEFAULT_MEMORY_LIMIT_BYTES` (256 MiB). */
+  /**
+   * Memory cap in bytes. Defaults to 256 MiB, or less on a device that reports little memory:
+   * 128 MiB at 4 GiB or less, 64 MiB at 2 GiB or less.
+   */
   readonly memoryLimitBytes?: number;
   readonly durability?: "strict" | "relaxed";
   /** Optional IndexedDB backend configuration threaded to `chooseBackend` / backend factories. */
@@ -64,6 +86,13 @@ export interface NativeBootOptions {
     readonly durability?: "strict" | "relaxed";
   };
   readonly transactionIdleTimeoutMs?: number;
+  /**
+   * How long an old primary key still names its row after a rekey or a merge, in milliseconds:
+   * 864,000,000 (10 days) by default. 0 turns forwarding off: old keys are neither recorded nor
+   * followed. The owner that runs a rekey uses its own value, and a stored forward keeps the expiry
+   * it was given, so every tab of an app must pass the same value.
+   */
+  readonly keyForwardRetentionMs?: number;
   readonly signal?: AbortSignal;
 }
 interface ResolvedNativeBootOptions {
@@ -73,6 +102,7 @@ interface ResolvedNativeBootOptions {
     readonly durability?: "strict" | "relaxed";
   };
   readonly transactionIdleTimeoutMs?: number;
+  readonly keyForwardRetentionMs: number;
   readonly signal?: AbortSignal;
 }
 function checkLease(lease: OwnerLease): void {
@@ -94,13 +124,20 @@ function validateIndexedDbOptions(
   return durability === undefined ? {} : { durability };
 }
 function resolveMemoryLimit(value: unknown): number {
-  if (value === undefined) return DEFAULT_MEMORY_LIMIT_BYTES;
+  if (value === undefined) return defaultMemoryLimitBytes();
   if (typeof value !== "number") throw new TypeError("memoryLimitBytes must be a number");
   if (!Number.isSafeInteger(value) || value <= 0)
     throw new RangeError("memoryLimitBytes must be a positive finite safe integer");
   return value;
 }
-function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBootOptions {
+function resolveKeyForwardRetention(value: unknown): number {
+  if (value === undefined) return DEFAULT_KEY_FORWARD_RETENTION_MS;
+  if (typeof value !== "number") throw new TypeError("keyForwardRetentionMs must be a number");
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new RangeError("keyForwardRetentionMs must be a non-negative safe integer");
+  return value;
+}
+function validate(options: Omit<OwnerBootOptions, "backend">): ResolvedNativeBootOptions {
   const memoryLimitBytes = resolveMemoryLimit(options.memoryLimitBytes);
   validateDurability(options.durability);
   const indexeddb = validateIndexedDbOptions(options.indexeddb);
@@ -113,6 +150,7 @@ function validate(options: Omit<NativeBootOptions, "backend">): ResolvedNativeBo
   options.signal?.throwIfAborted();
   return {
     memoryLimitBytes,
+    keyForwardRetentionMs: resolveKeyForwardRetention(options.keyForwardRetentionMs),
     ...(options.durability === undefined ? {} : { durability: options.durability }),
     ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(options.transactionIdleTimeoutMs === undefined
@@ -127,6 +165,12 @@ interface Resources {
   readonly spill: SpillService;
   healthError(): Error | null;
   onFailure(listener: (error: Error) => void): () => void;
+  /** Reports full storage, at once if it already is; one watch at a time. Returns its end. */
+  watchFullStorage(watch: StorageFullWatch): () => void;
+  /** host.ts `OwnerEngineFactory.unsavedCommits`. */
+  unsavedCommits(): StoreQuotaError | null;
+  /** host.ts `OwnerEngineFactory.owesCommits`. */
+  owesCommits(): boolean;
   closeStorage(): Promise<void>;
   close(): Promise<void>;
 }
@@ -234,13 +278,21 @@ class MemorySnapshotScratch implements ScratchSpace {
     if (bytes === 0) return;
     const signal = this.#signal;
     const holdings = this.#holdings;
-    const admitted = await this.#governor.admit({
-      label: "in-memory snapshot scratch",
-      minimumBytes: bytes,
-      spillable: false,
-      ...(signal === undefined ? {} : { signal }),
-      ...(holdings === undefined ? {} : { holdings }),
-    });
+    const label = "in-memory snapshot scratch";
+    // An import keeps its other grants while it waits for a page.
+    const chain = holdings === undefined ? null : holderChain(this.#governor, label);
+    let admitted: Grant;
+    try {
+      admitted = await this.#governor.admit({
+        label,
+        minimumBytes: bytes,
+        spillable: false,
+        ...(signal === undefined ? {} : { signal }),
+        ...(chain === null || holdings === undefined ? {} : { holdsCredit: chain, holdings }),
+      });
+    } finally {
+      chain?.close();
+    }
     if (!admitted.allocate(bytes)) {
       admitted.close();
       throw new TypeError("Lost in-memory snapshot scratch admission");
@@ -372,11 +424,118 @@ async function openResources(
     engine: CatalogOwnerEngine | null = null,
     storageClosing: Promise<void> | null = null,
     healthTimer: ReturnType<typeof setTimeout> | null = null,
+    silent: StorageUnresponsiveError | null = null,
     importing = false,
     notified = false;
   const failureListeners = new Set<(error: Error) => void>();
+  // Full storage is not a failure: the frozen write path still answers reads. While an import is
+  // replacing the store, its own recovery decides publication and reopen outcomes.
   const healthError = (): Error | null =>
-    path?.failure ?? (space?.failed ? new SpaceFailedError(space.failed) : null);
+    importing
+      ? null
+      : (silent ??
+        path?.failure ??
+        (space?.failed && path?.storageFull == null ? new SpaceFailedError(space.failed) : null));
+  const openedAt = performance.now();
+  let fullWatch: StorageFullWatch | null = null,
+    probing: Promise<void> | null = null,
+    probesStopped = false,
+    probeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Stops asking for room, once a question already asked is answered. */
+  const stopProbing = async () => {
+    probesStopped = true;
+    if (probeTimer !== null) clearTimeout(probeTimer);
+    probeTimer = null;
+    await probing;
+  };
+  /**
+   * While `frozen` is full, asks for room, each time later (`fullStorageTiming`): soon while someone
+   * tries to write or acknowledged commits are not stored, seldom while the database is only read.
+   * Once there is room, the owner is told to reopen, but never sooner after its own start than
+   * `restartMs`: a disk that is full again at once would otherwise have it reopen in a loop.
+   */
+  const probeLater = (frozen: WritePathImpl, refusals = 0, wroteBytes = 0) => {
+    const { probeMs, probeMaxMs, probeIdleMaxMs, probeBytesPerMs, probeIdleBytesPerMs } =
+      fullStorageTiming;
+    const since = performance.now();
+    const refusedWrites = frozen.refusedWrites;
+    const doubled = probeMs * 2 ** refusals;
+    const soon = Math.max(Math.min(doubled, probeMaxMs), wroteBytes / probeBytesPerMs);
+    const seldom = Math.max(Math.min(doubled, probeIdleMaxMs), wroteBytes / probeIdleBytesPerMs);
+    const current = () => !probesStopped && path === frozen && !frozen.closed;
+    const wait = () => {
+      const wanted = frozen.refusedWrites !== refusedWrites || frozen.unsavedCommits !== null;
+      const rest = since + (wanted ? soon : seldom) - performance.now();
+      probeTimer = setTimeout(
+        rest <= probeMaxMs ? ask : wait,
+        Math.max(0, Math.min(rest, probeMaxMs)),
+      );
+    };
+    const ask = () => {
+      probeTimer = null;
+      if (!current()) return;
+      const before = frozen.probedBytes;
+      probing = frozen
+        .probeStorage()
+        .then(
+          () => {
+            if (!current()) return;
+            notBefore(
+              openedAt + fullStorageTiming.restartMs,
+              (timer) => (probeTimer = timer),
+              () => {
+                probeTimer = null;
+                if (current()) fullWatch?.room();
+              },
+            );
+          },
+          () => {
+            if (current() && frozen.failure === null)
+              probeLater(frozen, refusals + 1, frozen.probedBytes - before);
+            else notifyIfFailed();
+          },
+        )
+        .finally(() => {
+          probing = null;
+        });
+    };
+    wait();
+  };
+  /**
+   * Before the write path is closed for an import: every commit it acknowledged so far is stored
+   * (null if that is so already), or this rejects and nothing changed. Relaxed commits may be in
+   * memory only, and a close drops those that storage refuses. A strict commit is acknowledged once
+   * it is stored. Once storage is full an import has no room either: it waits for the reopen.
+   */
+  const settleForImport = (current: WritePathImpl): Promise<void> | null => {
+    const refused = (error: unknown) => {
+      // Any other failure is the path's own, and an import may still replace what it cannot write.
+      if (quotaRefusal(error) === null) return;
+      throw new StoreQuotaError(
+        "The browser's storage for this site is full, so the import did not start and this " +
+          "database did not change. " +
+          (current.unsavedCommits === null
+            ? ""
+            : "It holds commits that are not stored yet, which an import would lose. ") +
+          "Free space, then import again once writes work.",
+      );
+    };
+    try {
+      current.checkWritable();
+    } catch (error) {
+      refused(error);
+      return null;
+    }
+    if (current.durability === "strict") return null;
+    return current.durable(current.appliedLsn)?.catch(refused) ?? null;
+  };
+  const watchFull = (opened: WritePathImpl) => {
+    probesStopped = false;
+    opened.onStorageFull((refusal) => {
+      fullWatch?.full(refusal);
+      probeLater(opened);
+    });
+  };
   const clearHealthTimer = () => {
     if (healthTimer !== null) {
       clearTimeout(healthTimer);
@@ -399,6 +558,11 @@ async function openResources(
       notifyIfFailed();
     }, 0);
   };
+  // Also when only background work, or nobody any more, waited for it.
+  lease.onUnresponsive?.((error) => {
+    silent = error;
+    scheduleHealthCheck();
+  });
   const openSession = async () => {
     const memory = governor.registerCache({
       label: "storage session",
@@ -459,13 +623,24 @@ async function openResources(
   const reopen = async (kept: readonly Grant[] = [], signal?: AbortSignal) => {
     await closeSessionStorage();
     session = await openSession();
-    startup = await governor.admit({
-      label: "owner startup",
-      minimumBytes: 0,
-      spillable: true,
-      ...(kept.length === 0 ? {} : { holdings: () => ({ grants: kept }) }),
-      ...waitOnly(signal),
-    });
+    const reopening = holderChain(governor, "owner startup");
+    try {
+      startup = await governor.admit({
+        label: "owner startup",
+        minimumBytes: FIXED_CACHE_BYTES + ROOT_BANK_BYTES + METADATA_WORKSPACE_BYTES,
+        spillable: true,
+        holdsCredit: reopening,
+        holdings: () => ({ grants: kept }),
+        ...waitOnly(signal),
+      });
+    } finally {
+      reopening.close();
+    }
+    returnIdleOnReclaim(startup);
+    // The space charges its page cache and root bank to their own cache accounts, in its first
+    // synchronous step: their share of the minimum is given back for them just before, or the
+    // reopen would need it twice.
+    startup.release(FIXED_CACHE_BYTES + ROOT_BANK_BYTES);
     space = await openExtentSpace(session, {
       reachable: listedRootExtents(),
       walk: reachableExtents(),
@@ -478,7 +653,10 @@ async function openResources(
       session,
       space,
       governor,
-      options: { durability: options.durability ?? "strict" },
+      options: {
+        durability: options.durability ?? "strict",
+        keyForwardRetentionMs: resolveKeyForwardRetention(options.keyForwardRetentionMs),
+      },
       ...(control === null ? {} : { ownerHoldings: () => control.held }),
       ...(kept.length === 0 ? {} : { ownerKept: () => kept }),
       ...(signal === undefined ? {} : { waitSignal: signal }),
@@ -486,6 +664,7 @@ async function openResources(
     if (!(opened instanceof WritePathImpl)) throw new TypeError("Expected native WritePathImpl");
     const openedPath = opened;
     path = openedPath;
+    watchFull(openedPath);
     engine?.installWritePath(openedPath);
     return openedPath;
   };
@@ -499,6 +678,7 @@ async function openResources(
       spillable: true,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
+    returnIdleOnReclaim(startup);
     // Exact startup allocations grow this grant synchronously; lifetime roots/cache transfer
     // their charges to native handles before ready. There is no hardcoded 8 MiB test reserve.
     space = await openExtentSpace(session, {
@@ -514,7 +694,10 @@ async function openResources(
       session,
       space,
       governor,
-      options: { durability: options.durability ?? "strict" },
+      options: {
+        durability: options.durability ?? "strict",
+        keyForwardRetentionMs: resolveKeyForwardRetention(options.keyForwardRetentionMs),
+      },
       // The open's signal cancels recovery where it waits (log replay); it is not the write
       // path's lifetime signal.
       ...(options.signal === undefined ? {} : { openSignal: options.signal }),
@@ -525,6 +708,7 @@ async function openResources(
       throw new TypeError("Expected native WritePathImpl");
     const openedPath = openedWritePath;
     path = openedPath;
+    watchFull(openedPath);
     options.signal?.throwIfAborted();
     checkLease(lease);
     const persistentScratch = backend.scratch(lease);
@@ -535,6 +719,10 @@ async function openResources(
     } else {
       // The write path is open: its owner minimum stays held through this wait. Boot is exclusive
       // owner work (no writing transaction can be open yet): an owner holder chain.
+      const ioBytes =
+        persistentScratch.attachIoBudget !== undefined
+          ? (persistentScratch.ioBufferBytes?.(governor.capBytes) ?? 0)
+          : 0;
       const boot = holderChain(governor, "native boot");
       try {
         scratchControl = await governor.admit({
@@ -542,13 +730,14 @@ async function openResources(
           holdsCredit: boot,
           // What it keeps: the open write path's holdings, by the writer's one figure.
           holdings: () => ({ grants: [], lent: openedPath.writerHoldings() }),
-          minimumBytes: SCRATCH_CONTROL_BYTES,
+          minimumBytes: SCRATCH_OWNER_BYTES + ioBytes,
           spillable: false,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
       } finally {
         boot.close();
       }
+      if (ioBytes > 0) persistentScratch.attachIoBudget?.(scratchControl, ioBytes);
       scratchMemory = governor.registerCache({
         label: "native scratch",
         evictableBytes: 0,
@@ -557,12 +746,17 @@ async function openResources(
       spill = new ScratchSpillService(persistentScratch, {
         budget: scratchControl,
         memory: scratchMemory,
+        metadataPages: SCRATCH_OWNER_PAGES,
       });
       // Permanent beside the write engine: part of every write growth step's complete minimum.
       const control = scratchControl;
       openedPath.retainOwnerHoldings(() => control.held);
       // Held for the owner's lifetime, never released on a reclaim request: permanent.
-      unregisterScratch = governor.registerPermanent(() => control.held, "native scratch control");
+      unregisterScratch = governor.registerPermanent(
+        () => control.held,
+        "native scratch control",
+        control,
+      );
     }
     // Native recovery must finish before old temporary ownership is swept.
     await spill.sweep();
@@ -574,6 +768,7 @@ async function openResources(
       fatal: false,
       exportMinimumBytes: 8 << 20,
       importGrants: snapshotSpoolGrants(SNAPSHOT_TRANSFER_BYTES),
+      importable: () => (path === null ? null : settleForImport(path)),
       async export(sink, signal, grant) {
         if (path === null) throw new SnapshotScopeError("Native owner is not open");
         validateSnapshotScope(path.catalog);
@@ -588,6 +783,8 @@ async function openResources(
       async import(source, signal, funding) {
         if (path === null || space === null || spill === null || snapshotScratch === null)
           throw new SnapshotScopeError("Native owner is not open");
+        // Again: commits may have been acknowledged since `importable`.
+        await settleForImport(path);
         const previousId = path.databaseId;
         let archive: Awaited<ReturnType<typeof spoolSnapshotInput>> | undefined;
         const faults: ImportFaults = {};
@@ -610,20 +807,27 @@ async function openResources(
           retainedInput: () => (space?.stats.retainedBytes ?? 0) + FIXED_CACHE_BYTES,
         });
         const reserveCheck = async (bytes: number, kept: readonly Grant[]) => {
-          check.push(
-            await governor.admit({
-              label: "snapshot publication check",
-              minimumBytes: bytes,
-              spillable: false,
-              signal,
-              holdings: () => keeps(kept),
-            }),
-          );
+          const checking = holderChain(governor, "snapshot publication check");
+          try {
+            check.push(
+              await governor.admit({
+                label: "snapshot publication check",
+                minimumBytes: bytes,
+                spillable: false,
+                signal,
+                holdsCredit: checking,
+                holdings: () => keeps(kept),
+              }),
+            );
+          } finally {
+            checking.close();
+          }
         };
         importing = true;
         memoryScratch?.beginImport(signal, () => keeps(check));
         try {
           try {
+            await stopProbing();
             await path.close();
             await reserveCheck(ROOT_SLOT_MAX_BYTES, []);
             rootBefore = await rootSequence(session);
@@ -713,6 +917,8 @@ async function openResources(
           }
         } finally {
           importing = false;
+          // The checks a rejected write of the reopened store asked for meanwhile were skipped.
+          scheduleHealthCheck();
         }
         const answer = importAnswer({
           publication,
@@ -744,12 +950,26 @@ async function openResources(
       originalClose = opened.close.bind(opened);
     let engineClosing: Promise<void> | null = null,
       closing: Promise<void> | null = null;
-    opened.close = () => (engineClosing ??= originalClose());
+    opened.close = () =>
+      (engineClosing ??=
+        probing === null && probeTimer === null
+          ? originalClose()
+          : stopProbing().then(originalClose));
     return {
       engine: opened,
       governor,
       spill,
       healthError,
+      watchFullStorage(watch) {
+        fullWatch = watch;
+        const refusal = path?.storageFull ?? null;
+        if (refusal !== null) watch.full(refusal);
+        return () => {
+          if (fullWatch === watch) fullWatch = null;
+        };
+      },
+      unsavedCommits: () => path?.unsavedCommits ?? null,
+      owesCommits: () => path?.owesCommits ?? false,
       onFailure(listener) {
         failureListeners.add(listener);
         const existing = healthError();
@@ -766,7 +986,7 @@ async function openResources(
     };
   } catch (error) {
     try {
-      await cleanup([() => engine?.close() ?? path?.close(), closeStorage]);
+      await cleanup([stopProbing, () => engine?.close() ?? path?.close(), closeStorage]);
     } catch (closing) {
       throw new AggregateError([error, closing], "Native open and cleanup failed", {
         cause: closing,
@@ -775,15 +995,24 @@ async function openResources(
     throw error;
   }
 }
-export interface NativeOwner {
+
+export interface Owner {
   readonly server: OwnerServer;
   readonly engine: OwnerEngine;
   readonly governor: Governor;
   readonly spill: SpillService;
   accept(port: ServerPort): void;
+  /**
+   * Calls `listener` once when this owner should be closed and opened again: there is room again
+   * after full storage; or this owner failed, and answers no reads any more, because of full
+   * storage or because an import could not reopen the store. A failed one is replaced at once, but
+   * after full storage not before `soonest` (`performance.now()`): a store that keeps failing is
+   * not reopened in a loop. After any other failure the owner closes itself.
+   */
+  onReopenDue(listener: () => void, soonest?: number): void;
   close(): Promise<void>;
 }
-export async function openNativeOwner(input: NativeBootOptions): Promise<NativeOwner> {
+export async function openOwner(input: OwnerBootOptions): Promise<Owner> {
   const options = { ...input };
   const resolved = validate(options);
   const lease = await options.backend.acquire();
@@ -791,11 +1020,27 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
   try {
     resources = await openResources(options.backend, lease, resolved);
   } catch (error) {
-    await lease.release();
-    throw error;
+    await lease.release().catch((released: unknown) => {
+      if (storageUnresponsive(error) === null) throw released;
+    });
+    throw forRequest(error, "none");
   }
+  let reopenDue: (() => void) | null = null;
+  let soonest = 0;
+  let reopenTimer: ReturnType<typeof setTimeout> | undefined;
+  const reopen = () => {
+    if (closing === null) reopenDue?.();
+  };
   const server = new OwnerServer(resources.engine, {
     onFatal: (error) => {
+      // Stepping down before it is closed: an import ended this owner (`finishReplacement`).
+      if (reopenDue !== null && (failedForSpace(error) || server.steppingDown !== null)) {
+        // Until then this owner answers each request with the failure, typed (host.ts).
+        const from = server.steppingDown === null ? soonest : 0;
+        if (performance.now() >= from) reopen();
+        else notBefore(from, (timer) => (reopenTimer = timer), reopen);
+        return;
+      }
       console.error("Native owner fatal storage/write-path failure; closing", error);
       void close().catch((closeError: unknown) => {
         console.error("Native owner close after fatal storage failure failed", closeError);
@@ -809,15 +1054,24 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
   });
+  const unwatchFull = resources.watchFullStorage({
+    full: (refusal) => server.reportStorageFull(refusal),
+    room: reopen,
+  });
   let unwatchFailure: (() => void) | null = null;
   let closing: Promise<void> | null = null;
   const close = () =>
     (closing ??= (async () => {
       unwatchFailure?.();
+      unwatchFull();
+      clearTimeout(reopenTimer);
       ownedSignal(lease.signal).removeEventListener("abort", lost);
       const drain = server.quiesce("closing");
       try {
         await cleanup([() => drain.drained, () => resources.close(), () => lease.release()]);
+      } catch (error) {
+        // Relaxed commits may be lost, and a commit under way may still be stored.
+        throw forRequest(error, "unknown");
       } finally {
         drain.finish();
       }
@@ -848,18 +1102,22 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
       checkLease(lease);
       server.accept(port);
     },
+    onReopenDue: (listener, from = 0) => {
+      reopenDue = listener;
+      soonest = from;
+    },
     close,
   };
 }
-/** The real worker host uses the same boot resources, plus the existing election/lifecycle
- * machinery. Entry-point side effects and exported worker barrels remain a cutover step. */
+/** The real worker host uses the same boot resources, plus the election/lifecycle
+ * machinery. */
 export async function startNativeOwnerHost(
   init: OwnerHostInit,
   backendFor: (
     database: string,
     options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
   ) => StorageBackend | Promise<StorageBackend>,
-  options: Omit<NativeBootOptions, "backend" | "signal">,
+  options: Omit<OwnerBootOptions, "backend" | "signal">,
   deps: OwnerHostDeps,
 ) {
   const supplied = { ...init.settings },
@@ -889,6 +1147,9 @@ export async function startNativeOwnerHost(
     ...(durability === undefined ? {} : { durability }),
     ...(indexeddb === undefined ? {} : { indexeddb }),
     ...(idle === undefined ? {} : { transactionIdleTimeoutMs: idle }),
+    keyForwardRetentionMs: resolveKeyForwardRetention(
+      supplied.keyForwardRetentionMs ?? defaults.keyForwardRetentionMs,
+    ),
   }); // Refuse bad settings before the first mutation-authority acquisition.
   interface Fence {
     backend: StorageBackend;
@@ -938,9 +1199,23 @@ export async function startNativeOwnerHost(
     epochOf: (fence) => fence.lease.epoch,
     healthError: (fence) => fence.resources?.healthError() ?? null,
     onFatalFailure: (fence, listener) => fence.resources?.onFailure(listener) ?? (() => undefined),
+    watchFullStorage: (fence, watch) =>
+      fence.resources?.watchFullStorage(watch) ?? (() => undefined),
+    unsavedCommits: (fence) => fence.resources?.unsavedCommits() ?? null,
+    owesCommits: (fence) => fence.resources?.owesCommits() ?? false,
   };
+  // The worker speaks its own build's whole range, whatever the page sent: `protocol` alone would
+  // make it a single-version owner (host.ts) that refuses an older tab it can still serve.
   return startOwnerHost(
-    { ...init, settings: { ...supplied, ...settings, protocol: PROTOCOL_VERSION } },
+    {
+      ...init,
+      settings: {
+        ...supplied,
+        ...settings,
+        protocol: PROTOCOL_VERSION,
+        minProtocol: MIN_PROTOCOL_VERSION,
+      },
+    },
     factory,
     deps,
   );

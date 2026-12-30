@@ -1,4 +1,4 @@
-/** Gate D / governor rules 1, 2, 4: actual commit-buffer capacities stay charged and bounded. */
+/** Governor rules 1, 2, 4: actual commit-buffer capacities stay charged and bounded. */
 import fc from "fast-check";
 import { watchGrants } from "./test-support.js";
 import { describe, expect, it, vi } from "vitest";

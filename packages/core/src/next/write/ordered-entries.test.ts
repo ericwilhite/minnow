@@ -1,10 +1,8 @@
 /**
- * Ordered entries in shared slabs (#70 round 9 review: a leaf of its own, its array, headers and
- * object, held 606 bytes, so an UPDATE of 8,192 indexed rows held 2,360 leaves, 1.36 MB at 576
- * bytes each, and was refused at 32 MiB where main committed). Round 10 review: slabs grow from
- * one leaf (a full slab for an index's first leaf cost a sparse index 4,436 B); a refused slab
- * leaves the order as it was (the count rose first, and the next insert found a leaf that was
- * never made); a freed slab's place is reused (a mutant that never reused one passed); and the
+ * Ordered entries in shared slabs (a standalone leaf with its array, headers and object costs
+ * 606 B, so 2,360 leaves for an 8,192-row indexed UPDATE would take 1.36 MB). Slabs grow from
+ * one leaf so a sparse index does not pay 4,436 B for a full slab; a refused slab leaves the
+ * order unchanged; a freed slab's slot is reused before allocating a new one; and the
  * directory goes with the last slab. Law: the contract on `OrderedEntries` (ascending `compare`
  * order through `first`/`step`/`at`, newest-first removal) and memtable rule 2 (every buffer is
  * charged before it exists, and given back with it). Generated: entries added in random key
@@ -49,7 +47,7 @@ function walk(entries: OrderedEntries, direction: number, limit: number): number
   return seen;
 }
 
-/** Churn with slabs left live (the review's reuse mutant): 400 descending entries over four
+/** Churn with slabs left live: 400 descending entries over four
  * slabs, popped back to 80 (later slabs freed, the first kept), then 320 more, descending. */
 const CHURN: Array<[Op[], boolean]> = [
   [
@@ -123,9 +121,8 @@ for (const seed of seedsFor("next-ordered-slabs", [0x51ab, 0x51ac]))
                 slots = entries.slabSlots.slots;
               if (op.refuse) {
                 refusing = true;
-                // Every allocation, slabs only, or leaf lists only (#70 round 11 review, P3: a
-                // list granted before a refused slab stayed charged, and a generator that
-                // refused everything could not see it).
+                // Every allocation, slabs only, or leaf lists only (a list granted before a
+                // refused slab must not stay charged).
                 const policy = op.key % 3;
                 refuses =
                   policy === 0
@@ -158,8 +155,7 @@ for (const seed of seedsFor("next-ordered-slabs", [0x51ab, 0x51ac]))
                 refusing = false;
               } else entries.add(entry);
               if (entries.slabSlots.live > live) slabsMade++;
-              // A new slab in a freed slab's place: more slabs live, no more places (#70 round 10
-              // review, P3: a mutant that never reused a place passed every committed seed).
+              // A new slab in a freed slab's place: more slabs live, no more places.
               if (entries.slabSlots.live > live && entries.slabSlots.slots === slots && slots > 0)
                 reach.reach("a freed slab's place reused");
               peakLive = Math.max(peakLive, entries.slabSlots.live);
@@ -170,7 +166,7 @@ for (const seed of seedsFor("next-ordered-slabs", [0x51ab, 0x51ac]))
               keys.pop();
               if (entries.slabSlots.live < live) reach.reach("a slab freed");
             }
-            // A freed slab's place is reused before a new one is made (#70 round 10 review, P3).
+            // A freed slab's place is reused before a new one is made.
             expect(
               entries.slabSlots.slots,
               "slab places at most the most slabs live at once",

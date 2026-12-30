@@ -1,5 +1,5 @@
 /**
- * A native step's minimum at the capacity boundary (writer floors, review of #34). A native step
+ * A native step's minimum at the capacity boundary (writer floors). A native step
  * protects its live rows, the commit window and its metadata step: never the writer's row or merge
  * minimum (it never merges; a merge admits its own credit). Law: prepareNativeMinimum is served
  * exactly when that need fits the ordinary capacity (cap - reserve), whatever forecasts were
@@ -16,7 +16,7 @@ import { WriteCredits } from "./credits.js";
 const KiB = 1024;
 
 it("serves a native minimum that fits exactly after idle forecasts were retired", async () => {
-  // The reviewer's history: 4 MiB, every minimum 64 KiB, forecasts retired, then a native minimum
+  // 4 MiB, every minimum 64 KiB, forecasts retired, then a native minimum
   // whose metadata headroom fills the ordinary capacity beside the commit window (no row or merge
   // minimum beside it).
   const governor = new Governor(4 << 20);
@@ -123,7 +123,7 @@ for (const seed of seedsFor("next-native-minimum-boundary", [50961, 50962]))
         seed,
         numRuns: 60,
         examples: [
-          // The reviewer's static history, through the generator.
+          // Static boundary history, through the generator.
           [4, { rows: 64, metadata: 64, commits: 64, merge: 64 }, true, 0, 0, 0],
           [8, { rows: 512, metadata: 4, commits: 512, merge: 512 }, false, 64, 64, KiB],
         ],

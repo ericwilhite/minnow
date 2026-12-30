@@ -1,7 +1,7 @@
 /** Charged static preparation reach. It contains catalog identities, never affected rows.
  * Root/body budgets are 1/0/-1; RI keeps its budget. Terminal matching definitions are
  * discovered by the controller at runtime without preparing their unreachable bodies. */
-import type { CatalogView, TableDef } from "../access/catalog.js";
+import { updateAction, type CatalogView, type TableDef } from "../access/catalog.js";
 import type { TriggerDef } from "../access/trigger-def.js";
 import type { WriteEvent } from "../access/statement-command.js";
 import type { Rel } from "../ir/ir.js";
@@ -19,7 +19,7 @@ export function nativeCommandReachBytes(catalog: CatalogView): number {
 function invalid(): never {
   throw new TypeError("Invalid native command reach");
 }
-function compareNames(a: string, b: string): number {
+export function compareNames(a: string, b: string): number {
   let i = 0,
     j = 0;
   while (i < a.length && j < b.length) {
@@ -142,6 +142,9 @@ export class NativeCommandReach {
       this.#push(root.tableId, "insert", 1, null);
     if (root.kind === "update") this.#push(root.tableId, "update", 1, root.assigned);
     if (root.kind === "delete") this.#push(root.tableId, "delete", 1, null);
+    for (const { action } of root.merge?.actions ?? [])
+      if (action.kind !== "nothing")
+        this.#push(root.tableId, action.kind, 1, action.kind === "update" ? action.assigned : null);
     if (root.kind === "upsert" && root.onConflict?.action === "update")
       this.#push(
         root.tableId,
@@ -195,8 +198,7 @@ export class NativeCommandReach {
                     : !this.#moves(table, fk.parentIndexId, columnStart))
                 )
                   continue;
-                const mode = event === "delete" ? fk.onDelete : fk.onUpdate;
-                if (!fk.enforced && mode !== "follow") continue;
+                const mode = event === "delete" ? fk.onDelete : updateAction(fk);
                 events++;
                 if (mode === "cascade")
                   this.#push(child.id, event, budget, event === "update" ? fk.columnIds : null);

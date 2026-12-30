@@ -1,4 +1,4 @@
-/** PostgreSQL is the authority; the READ ONLY admission adapter is B5's contract, not its owner implementation. */
+/** PostgreSQL is the authority; the READ ONLY admission adapter tests the owner contract, not the full owner implementation. */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReach, ROW_LOCK_INTENT_STATES } from "../../testing/reach.js";

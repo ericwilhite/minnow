@@ -1,4 +1,4 @@
-/** R4 and governor rules 1/2/4: standalone sequence frames share bounded commit backpressure. */
+/** Governor rules 1/2/4: standalone sequence frames share bounded commit backpressure. */
 import { expect, it } from "vitest";
 import { yieldTask } from "../exec/pipeline.js";
 import { COMMIT_BUFFER_OVERHEAD, LOG_QUEUE_BYTES } from "./commit-buffers.js";

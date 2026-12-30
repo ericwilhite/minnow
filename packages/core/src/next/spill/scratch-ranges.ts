@@ -4,10 +4,16 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import type { ByteBudget } from "../storage/extents.js";
 import type { ScratchMetadata } from "../storage/contract.js";
 import { SpillCorruptionError } from "./contract.js";
+import { ScratchPages } from "./scratch-pages.js";
 
 export const SCRATCH_CONTROL_BYTES = 20 * 1024;
 export const SCRATCH_META_PAGE_BYTES = 4096;
 export const SCRATCH_RELEASE_BATCH = 16;
+/** Allocator pages an owner's spill service keeps in memory (`metadataPages`). */
+export const SCRATCH_OWNER_PAGES = 16;
+/** What an owner's spill service holds for its lifetime: the workspace and those pages. */
+export const SCRATCH_OWNER_BYTES =
+  SCRATCH_CONTROL_BYTES + SCRATCH_OWNER_PAGES * SCRATCH_META_PAGE_BYTES;
 const MAGIC = 0x524e534d,
   HEADER = 32,
   PAIRS = (SCRATCH_META_PAGE_BYTES - HEADER) / 16;
@@ -34,6 +40,12 @@ export class ScratchRanges {
   #dirty = false;
   #next = 1;
   #free = 0;
+  /**
+   * An upper bound on the longest free run (0 when the list is empty). `take` skips the scan when
+   * no run can be long enough, and a scan that finds nothing makes the bound exact again, so a
+   * fragmented free list costs one scan per change rather than one per allocation.
+   */
+  #largest = 0;
   #closed = false;
   readonly free: RangeChain;
   get frame(): Uint8Array {
@@ -53,15 +65,23 @@ export class ScratchRanges {
     return this.#buffers.view;
   }
   readonly store: ScratchMetadata;
+  readonly #pages: ScratchPages | null;
+  /** The bytes charged to the budget until `close`. */
+  readonly #charged: number;
   constructor(
     openMetadata: () => ScratchMetadata,
     readonly budget: ByteBudget,
+    /** Pages kept in memory in front of the metadata backing (0: none). */
+    pages = 0,
   ) {
+    this.#charged = SCRATCH_CONTROL_BYTES + pages * SCRATCH_META_PAGE_BYTES;
     // Fixed minimum is admitted by the service owner before any operator starts spilling.
-    if (!budget.allocate(SCRATCH_CONTROL_BYTES))
+    if (!budget.allocate(this.#charged))
       throw new RangeError("Scratch allocator workspace must be prepaid by its owner");
     try {
-      this.store = openMetadata();
+      const backing = openMetadata();
+      this.#pages = pages > 0 ? new ScratchPages(backing, pages, SCRATCH_META_PAGE_BYTES) : null;
+      this.store = this.#pages ?? backing;
       const frame = new Uint8Array(SCRATCH_META_PAGE_BYTES);
       this.#buffers = {
         frame,
@@ -71,7 +91,7 @@ export class ScratchRanges {
       };
       this.free = new RangeChain(0);
     } catch (error) {
-      budget.free(SCRATCH_CONTROL_BYTES);
+      budget.free(this.#charged);
       throw error;
     }
   }
@@ -241,15 +261,18 @@ export class ScratchRanges {
    * tail) at or above `minOffset` may be reused without splitting a free-list entry.
    */
   async take(bytes: number, at: number | null, minOffset = 0): Promise<number | null> {
+    if (this.free.head === 0 || bytes > this.#largest) return null;
     let id = this.free.head,
       previous = 0,
-      visited = 0;
+      visited = 0,
+      largest = 0;
     while (id !== 0) {
       if (++visited >= this.#next) throw fail();
       await this.load(id, 0);
       for (let i = 0; i < this.count; i++) {
         const offset = this.offset(i),
           length = this.length(i);
+        if (length > largest) largest = length;
         if (at !== null) {
           if (at === offset && length >= bytes) {
             if (length === bytes) await this.#remove(this.free, id, previous, i);
@@ -273,6 +296,8 @@ export class ScratchRanges {
       previous = id;
       id = this.next;
     }
+    // Every run was seen and none was taken: the bound is now exact.
+    this.#largest = largest;
     return null;
   }
   async #insert(id: number, index: number, offset: number, length: number): Promise<void> {
@@ -309,6 +334,20 @@ export class ScratchRanges {
     this.count++;
     chain.count++;
   }
+  /**
+   * The first run of the loaded page, at or after `index`, that ends at or past `offset`; `count`
+   * when every run ends before it. Runs are sorted and disjoint, so their ends are sorted too.
+   */
+  #seek(index: number, offset: number): number {
+    let low = index,
+      high = this.count;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (this.offset(middle) + this.length(middle) < offset) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
   /** Canonical sorted/coalesced free ranges, paged rather than a resident FreeSpaceMap. */
   async add(offset: number, length: number): Promise<void> {
     const chain = this.free;
@@ -318,6 +357,8 @@ export class ScratchRanges {
         lastEnd = this.offset(i) + this.length(i);
       if (offset >= lastEnd) {
         await this.append(chain, offset, length);
+        // `append` may have coalesced into the last run: the cached page holds its final length.
+        this.#largest = Math.max(this.#largest, this.length(this.count - 1));
         return;
       }
     }
@@ -328,6 +369,8 @@ export class ScratchRanges {
     while (id !== 0) {
       if (++visited >= this.#next * (PAIRS + 1)) throw fail();
       await this.load(id, 0);
+      // One step per page, not per run: a fragmented list has hundreds of runs in each page.
+      index = this.#seek(index, offset);
       if (index === this.count) {
         previous = id;
         id = this.next;
@@ -337,10 +380,6 @@ export class ScratchRanges {
       const a = this.offset(index),
         n = this.length(index),
         end = offset + length;
-      if (a + n < offset) {
-        index++;
-        continue;
-      }
       if (a > end) break;
       if (a < end && a + n > offset) throw new SpillCorruptionError("Scratch range released twice");
       const mergedStart = Math.min(a, offset),
@@ -355,6 +394,7 @@ export class ScratchRanges {
       if (index > this.count) index = 0;
     }
     await this.#insert(id, index, offset, length);
+    this.#largest = Math.max(this.#largest, length);
   }
   async dropTail(end: number): Promise<number> {
     const chain = this.free;
@@ -363,6 +403,12 @@ export class ScratchRanges {
     const i = this.count - 1;
     if (this.offset(i) + this.length(i) !== end) return end;
     const trimmed = this.offset(i);
+    if (this.count > 1) {
+      // The tail page keeps other runs, so it is not unlinked and its predecessor is not needed.
+      this.count--;
+      chain.count--;
+      return trimmed;
+    }
     let previous = 0,
       id = chain.head,
       visited = 0;
@@ -381,6 +427,7 @@ export class ScratchRanges {
     this.#dirty = false;
     this.#next = 1;
     this.#free = 0;
+    this.#largest = 0;
     this.free.head = 0;
     this.free.tail = 0;
     this.free.count = 0;
@@ -391,7 +438,8 @@ export class ScratchRanges {
     if (!this.#closed) {
       this.#closed = true;
       this.#buffers = null;
-      this.budget.free(SCRATCH_CONTROL_BYTES);
+      this.#pages?.close();
+      this.budget.free(this.#charged);
     }
   }
 }

@@ -1,4 +1,4 @@
-/** Side-effect-free production worker entry glue. Per-store barrels call this at cutover. */
+/** Side-effect-free owner worker registration helper used by the `@minnowdb/core/worker/*` entries. */
 import type { StorageBackend } from "../storage/contract.js";
 import type {
   OwnerHost,
@@ -7,9 +7,10 @@ import type {
   OwnerHostStatus,
   OwnerHostCommand,
 } from "./host.js";
-import { startNativeOwnerHost, type NativeBootOptions } from "./native-boot.js";
+import { WORKER_STARTED } from "./election.js";
+import { startNativeOwnerHost, type OwnerBootOptions } from "./native-boot.js";
 import { ClientClosedError, toWireError } from "./errors.js";
-export interface NativeWorkerScope {
+export interface OwnerWorkerScope {
   onmessage: ((event: { readonly data: unknown }) => void) | null;
   postMessage(status: OwnerHostStatus): void;
 }
@@ -46,13 +47,13 @@ function progressPostMs(settings: Readonly<Record<string, unknown>>): number {
   return typeof bound === "number" && bound > 0 ? Math.min(1_000, bound / 10) : 1_000;
 }
 
-export function installNativeOwnerWorker(
-  scope: NativeWorkerScope,
+export function installOwnerWorker(
+  scope: OwnerWorkerScope,
   backendFor: (
     database: string,
     options?: { readonly indexeddb?: { readonly durability?: "strict" | "relaxed" } },
   ) => StorageBackend | Promise<StorageBackend>,
-  options: Omit<NativeBootOptions, "backend" | "signal">,
+  options: Omit<OwnerBootOptions, "backend" | "signal">,
   deps: Omit<OwnerHostDeps, "post">,
 ) {
   let starting: Promise<OwnerHost> | null = null,
@@ -89,7 +90,7 @@ export function installNativeOwnerWorker(
         const posted = { phase: "", at: 0 };
         const postEvery = progressPostMs(init.settings);
         // The worker's script is running: the first startup progress the page can see.
-        scope.postMessage({ t: "minnow:progress", phase: "worker started" });
+        scope.postMessage({ t: "minnow:progress", phase: WORKER_STARTED });
         starting = startNativeOwnerHost(
           init,
           async (database, backendOptions) => {
@@ -127,7 +128,24 @@ export function installNativeOwnerWorker(
     }
     if (message?.t === "minnow:stepDown")
       void starting.then((host) => host.stop(message.reason ?? "closing", true)).catch(failure);
-    else if (message?.t === "minnow:lifecycle")
+    else if (message?.t === "minnow:broker" && message.brokerPort !== undefined) {
+      const nextBroker = message.brokerPort;
+      void starting
+        .then((host) => {
+          if (host.attachBroker !== undefined) host.attachBroker(nextBroker);
+          else nextBroker.close();
+        })
+        .catch(() => {
+          nextBroker.close();
+        });
+    } else if (message?.t === "minnow:client" && message.clientPort !== undefined) {
+      const nextClient = message.clientPort;
+      void starting
+        .then((host) => host.server.accept(nextClient))
+        .catch(() => {
+          nextClient.close();
+        });
+    } else if (message?.t === "minnow:lifecycle")
       void starting
         .then((host) => {
           if (message.event !== undefined && message.platform !== undefined)

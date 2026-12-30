@@ -1,8 +1,10 @@
 /** Exact JSONB text without a JS object tree or a recursive traversal stack.
- * Key selection scans in (UTF8 length, unsigned byte) order with bounded scratch.
- * This intentionally trades wide-object CPU for an nesting-sized metadata proof. */
+ * Members are written in (UTF8 length, unsigned byte) order of their keys. One scan of an object
+ * finds the first and counts them; for more than a few, `KeyWindow` then holds as many of the next
+ * as there is room for. Without room each member takes a scan, in nesting-sized scratch. */
 import { JsonKeyCursor } from "./json-key.js";
 import { JsonScan, type JsonBytesSink } from "./json-scan.js";
+import { KeyWindow, WINDOW_LEAST } from "./jsonb-key-window.js";
 import { jsonbNumber } from "./jsonb-number.js";
 import type { JsonMemory } from "./json.js";
 import type { Slice, SlicedJob } from "../slices.js";
@@ -43,6 +45,13 @@ export function* canonicalJsonb(
   }
   const held = 24 * depth + 512;
   yield* memory.take(held);
+  /** By nesting level: the window of the object open there, if it has one. */
+  const windows: Array<KeyWindow | null> = [];
+  const close = (level: number): void => {
+    const window = windows[level];
+    windows[level] = null;
+    if (window) memory.free(window.bytes);
+  };
   try {
     const a = new JsonKeyCursor(bytes),
       b = new JsonKeyCursor(bytes);
@@ -162,14 +171,19 @@ export function* canonicalJsonb(
         frames[base + 4] = (frames[base + 4] ?? 0) + 1;
         continue;
       }
+      const window = windows[top] ?? null;
+      let slot = window?.next() ?? -1;
+      const scans = window === null || (slot < 0 && window.more);
+      if (scans) window?.begin();
       // Select the least key strictly after the preceding key; equal keys replace the
       // selected span, so the last duplicate wins even with distinct escape spellings.
       let best = -1,
         bestEnd = -1,
-        bestValue = -1;
+        bestValue = -1,
+        members = 0;
       scan.at = (frames[base] ?? 0) + 1;
       yield* scan.space();
-      while (bytes[scan.at] !== 125) {
+      while (scans && bytes[scan.at] !== 125) {
         const start = scan.at;
         yield* scan.string();
         const end = scan.at;
@@ -178,14 +192,16 @@ export function* canonicalJsonb(
         if (previous >= 0) {
           eligible = (yield* compare(start, end, previous, frames[base + 3] ?? previous)) > 0;
         }
-        let selected = eligible;
-        if (eligible && best >= 0) {
+        let selected = eligible && window === null;
+        if (selected && best >= 0) {
           selected = (yield* compare(start, end, best, bestEnd)) <= 0;
         }
         yield* scan.space();
         scan.at++;
         yield* scan.space();
         const input = scan.at;
+        members++;
+        if (eligible && window !== null) yield* window.offer(start, end, input);
         yield* scan.valueEnd();
         if (selected) {
           best = start;
@@ -198,9 +214,21 @@ export function* canonicalJsonb(
         yield* scan.space();
         if (slice.tick()) yield;
       }
+      if (window !== null) {
+        if (scans) {
+          yield* window.settle(false);
+          slot = window.next();
+        }
+        if (slot >= 0) {
+          best = window.start(slot);
+          bestEnd = window.end(slot);
+          bestValue = window.value(slot);
+        }
+      } else if (members > WINDOW_LEAST && (frames[base + 2] ?? -1) < 0)
+        windows[top] = KeyWindow.open(members, bytes, memory, slice);
       if (best < 0) {
         sink.put(125);
-        top--;
+        close(top--);
         continue;
       }
       if ((frames[base + 4] ?? 0) > 0) {
@@ -216,6 +244,7 @@ export function* canonicalJsonb(
       value = bestValue;
     }
   } finally {
+    for (let level = 0; level < windows.length; level++) close(level);
     memory.free(held);
   }
 }

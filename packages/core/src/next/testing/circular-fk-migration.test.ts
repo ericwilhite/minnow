@@ -4,10 +4,7 @@ import { MinnowDatabase } from "../owner/database.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { Catalog } from "../write/catalog.js";
 import { column as writeCol, INT, tableInput } from "../write/test-support.js";
-
-function sqlStateOf(error: unknown): string | undefined {
-  return (error as { sqlState?: string } | null | undefined)?.sqlState;
-}
+import { sqlStateOf } from "./sql-assert.test-support.js";
 
 describe("circular foreign keys in single-pass migrate()", () => {
   it("migrates 2-table enforced circular FKs in one pass without mutating inputs, enforces them, is idempotent, and survives reopen", async () => {
@@ -70,9 +67,9 @@ describe("circular foreign keys in single-pass migrate()", () => {
       await db.execute("INSERT INTO orders (id, customer_id, total) VALUES (10, 1, 100)");
       await db.execute("UPDATE customers SET last_order_id = 10 WHERE id = 1");
 
-      // ON DELETE RESTRICT blocks deleting referenced customer.
+      // ON DELETE RESTRICT blocks deleting referenced customer (PostgreSQL 18: 23001).
       await expect(db.execute("DELETE FROM customers WHERE id = 1")).rejects.toSatisfy(
-        (err: unknown) => sqlStateOf(err) === "23503",
+        (err: unknown) => sqlStateOf(err) === "23001",
       );
 
       // ON DELETE SET NULL clears customers.last_order_id when order 10 is deleted.

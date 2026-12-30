@@ -23,23 +23,46 @@ function csvField(text: string, delimiter: string): string {
     : text;
 }
 
+export interface CsvOptions {
+  /**
+   * Whether the header row comes first (the default). A file written in batches sends it with
+   * the first batch only, so a field's quoted newline can never be mistaken for a batch's header.
+   */
+  readonly includeHeader?: boolean;
+}
+
 /** RFC 4180 CSV with a header row; a tab delimiter makes it paste into a spreadsheet as cells. */
 export function toCsv(
   columns: readonly string[],
   rows: readonly QueryRow[],
   delimiter: "," | "\t" = ",",
+  options: CsvOptions = {},
 ): string {
-  const lines = [columns.map((column) => csvField(column, delimiter)).join(delimiter)];
-  for (const row of rows) {
-    lines.push(
-      columns.map((column) => csvField(cellText(row[column] ?? null), delimiter)).join(delimiter),
-    );
+  // One string built by appending, without a per-row array of fields or a joined line list.
+  let text = "";
+  if (options.includeHeader !== false) {
+    let first = true;
+    for (const column of columns) {
+      if (!first) text += delimiter;
+      first = false;
+      text += csvField(column, delimiter);
+    }
+    text += "\n";
   }
-  return `${lines.join("\n")}\n`;
+  for (const row of rows) {
+    let first = true;
+    for (const column of columns) {
+      if (!first) text += delimiter;
+      first = false;
+      text += csvField(cellText(row[column] ?? null), delimiter);
+    }
+    text += "\n";
+  }
+  return text;
 }
 
 /**
- * Formats any 0.x or 1.0 value as valid pretty-printed RFC 8259 JSON without calling
+ * Formats any value as valid pretty-printed RFC 8259 JSON without calling
  * `JSON.stringify` on raw `bigint` values (which throws `TypeError`). `bigint` keeps its exact
  * decimal integer token (matching PostgreSQL `to_json(bigint)`), `Uint8Array` becomes a `\x...`
  * hex string, and arrays/objects recurse cleanly.

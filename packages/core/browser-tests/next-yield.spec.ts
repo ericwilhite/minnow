@@ -1,11 +1,11 @@
 /**
  * The executor's task yields in real browsers (all three engines): a query yielding every 4 ms
  * must let the worker's timers run while it works, whatever order the engine services task
- * sources in. Law: exec/pipeline.ts (`createYieldTask`) and ruling R23: long work yields so the
+ * sources in. Law: exec/pipeline.ts (`createYieldTask`): long work yields so the
  * owner's other tasks, timers included, run within about a slice plus `TIMER_TURN_MS`.
  *
  * WebKit services message tasks ahead of timers: with message-channel yields only (the recorded
- * `messages` control) its timers did not run at all during the work (review B4-p2c-4). The
+ * `messages` control) its timers did not run at all during the work. The
  * assertion is deliberately loose (a 100 ms interval must tick at least 5 times in 1.5 s; about
  * 14 is the norm) so a loaded host passes and starvation fails. The control is attached, not
  * asserted: whether it starves depends on the engine.

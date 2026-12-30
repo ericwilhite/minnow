@@ -3,6 +3,7 @@
 import { ownedController } from "../signals.js";
 import type { CommandToken, WriteEvent } from "../access/statement-command.js";
 import type { TableDef } from "../access/catalog.js";
+import { KEY_FORWARDS_TABLE_ID } from "../access/key-forwards.js";
 import type { Batch } from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { layoutOf } from "../types.js";
@@ -39,11 +40,6 @@ interface Prepared {
 function invalid(message: string): never {
   throw new TypeError(`Invalid native primary ${message}`);
 }
-/** Auto-increment still requires a separate identity preflight phase before root writes. */
-function supported(table: TableDef): void {
-  if (table.columns.some((column) => column.autoIncrement === true))
-    invalid("auto-increment preflight is unavailable");
-}
 export class NativePrimaryAdapter {
   readonly #stop = ownedController();
   #scope: NativePrimaryScope | null;
@@ -55,7 +51,7 @@ export class NativePrimaryAdapter {
   #closing: Promise<void> | null = null;
   constructor(scope: NativePrimaryScope) {
     scope.signal.throwIfAborted();
-    for (const id of scope.tables) supported(scope.statement.catalog.table(id) ?? invalid("table"));
+    for (const id of scope.tables) if (!scope.statement.catalog.table(id)) invalid("table");
     if (!scope.charge.allocate(NATIVE_PRIMARY_BYTES))
       throw new RangeError("Native primary must be admitted");
     this.#scope = scope;
@@ -106,7 +102,8 @@ export class NativePrimaryAdapter {
     widths: readonly number[],
   ): Promise<NativePreparedRow> {
     return this.#work(async () => {
-      if (this.#prepared || !this.scope.tables.includes(tableId)) invalid("prepared slot");
+      const written = tableId === KEY_FORWARDS_TABLE_ID || this.scope.tables.includes(tableId);
+      if (this.#prepared || !written) invalid("prepared slot");
       this.scope.commandBudget(command);
       const table = this.scope.statement.catalog.table(tableId) ?? invalid("table");
       if (

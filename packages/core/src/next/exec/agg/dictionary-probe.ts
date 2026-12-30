@@ -10,6 +10,7 @@ import { readTable } from "../read-table.js";
 import { engineChunkReads, type ChunkPages, type ChunkReads } from "../scan.js";
 import type { SpaceReader } from "../../access/space.js";
 import { ColumnTarget } from "../column-target.js";
+import { readRefused } from "../../page/read-ahead.js";
 import { PageBudgetError } from "../../page/reader.js";
 import { ReadDeniedError } from "../../access/space.js";
 import { BATCH_ROWS, type FlatVector } from "../../vector/vector.js";
@@ -31,9 +32,10 @@ export interface DictionaryProbeSource {
 }
 interface CachedDictProbe {
   readonly bounds: PartitionBounds | null;
-  readonly minCap: number;
 }
 
+/** What a probe's reads ask for at most: 0.1 to 2.7 MB is usual, and values of 30 KB took 8 MB. */
+const PROBE_READER_BYTES = 4 << 20;
 const MAX_DICT_PROBE_CACHE = 256;
 const dictProbeCaches = new WeakMap<SpaceReader, Map<string, CachedDictProbe>>();
 
@@ -56,11 +58,25 @@ export function probeDictionaryGroups(
   label = "aggregate-domain-planning",
   maxGroups = 1024,
   allowScan = false,
+  /** Null only for want of memory: with more of it the answer may differ. */
+  onRefused?: () => void,
 ): MaybePromise<PartitionBounds | null> {
   signal.throwIfAborted();
   if (view.released) throw new SnapshotReleasedError();
-  const readerBytes = read.bytes + read.io + read.progress;
-  if (GROUP_PROBE_BYTES + readerBytes > governor.capBytes) return null;
+  // The read bound covers a scan step over every column with its output, about 30 MB; the probe
+  // reads one column's dictionary, or one window, at a time. Asking for the whole bound made it
+  // most of a small cap, and a wait for that kept every other statement behind work this one can
+  // do without. So it asks for what it uses, within the reserve that ordinary admissions leave
+  // free: less than the statement's own next step does, so it waits for nothing the statement
+  // would not. It grows past that only when memory is free at once: nothing that reads through a
+  // grant waits for it, and a refused read ends the probe (`probeRefused`).
+  const readerBytes = Math.min(
+    read.bytes + read.io + read.progress,
+    PROBE_READER_BYTES,
+    Math.max(0, governor.reserveBytes - GROUP_PROBE_BYTES),
+  );
+  const probeBytes = GROUP_PROBE_BYTES + readerBytes;
+  if (probeBytes > governor.capBytes) return null;
   const cacheEligible = engineChunkReads(reads) && !allowScan;
   let cacheKey: string | null = null;
   if (cacheEligible) {
@@ -83,13 +99,7 @@ export function probeDictionaryGroups(
         cacheKey = keyParts;
         const hit = dictProbeCacheFor(view.pages).get(cacheKey);
         const availableRoom = governor.capBytes - governor.reserveBytes - governor.usedBytes;
-        if (
-          hit !== undefined &&
-          hit.minCap <= availableRoom &&
-          GROUP_PROBE_BYTES + readerBytes <= availableRoom
-        ) {
-          return hit.bounds;
-        }
+        if (hit !== undefined && probeBytes <= availableRoom) return hit.bounds;
       }
     }
   }
@@ -97,9 +107,6 @@ export function probeDictionaryGroups(
   return runSliced(certify(), slice, () => undefined);
   function* certify(): SlicedJob<PartitionBounds | null> {
     signal.throwIfAborted();
-    if (GROUP_PROBE_BYTES + readerBytes > governor.capBytes) return null;
-    // An optional probe: beyond what fits beside what the statement keeps it is refused typed
-    // (its wait carries the statement's holdings), and the plan falls back to its scan.
     const parts = yield* readValue(
       optional(() =>
         admitWorkingSet(governor, {
@@ -108,15 +115,21 @@ export function probeDictionaryGroups(
           signal,
           grants: [
             { label: "domains", minimumBytes: GROUP_PROBE_BYTES, spillable: false },
-            { label: "reader", minimumBytes: readerBytes, spillable: false },
+            // Spillable so that it can grow; it has nothing to spill.
+            { label: "reader", minimumBytes: readerBytes, spillable: true },
           ],
         }),
       ),
     );
-    if (parts === null) return null;
+    if (parts === null) {
+      onRefused?.();
+      return null;
+    }
     const domains = parts[0],
       budget = parts[1];
     if (!domains || !budget) throw new Error("Missing dictionary planning minimum");
+    // The probe ends by itself, so its growth may take what other holders keep idle.
+    budget.takesIdle = true;
     let probe: GroupPartitionProbe | null = null;
     const check = () => {
       signal.throwIfAborted();
@@ -144,7 +157,6 @@ export function probeDictionaryGroups(
           return type;
         });
         const arena = new OutputArena(budget, 2048);
-        const batchRows = read.batchRows;
         let scan: TableScan | null = null;
         try {
           scan = new TableScan({
@@ -158,11 +170,11 @@ export function probeDictionaryGroups(
             context: { arena, input, params: { slots: [] } },
             targetBytes: read.targetBytes ?? batchTargetFor(governor.capBytes, 4),
             boundedMemory: true,
-            ...(batchRows === undefined ? {} : { rowsNeeded: () => batchRows }),
-            loans: {
-              borrow: () =>
-                Promise.reject(new Error("Domain probe exceeded its admitted read bound")),
-            },
+            // One-row steps are for out-of-line values only, as in the statement's own scan. A
+            // recent row's step opens the published column again, so a step per row read 6,000
+            // rows in five seconds beside a full page cache.
+            singleRows: read.batchRows !== undefined,
+            intervalRows: read.spanRows ?? BATCH_ROWS,
           });
           for (;;) {
             check();
@@ -190,9 +202,6 @@ export function probeDictionaryGroups(
             }
           }
           return activeProbe.seal();
-        } catch (error) {
-          if (error instanceof PageBudgetError || error instanceof ReadDeniedError) return null;
-          throw error;
         } finally {
           scan?.abort();
           arena.close();
@@ -229,7 +238,9 @@ export function probeDictionaryGroups(
               continue;
             }
             const nullable = chunk.statistics.nullCount > 0;
-            if (chunk.statistics.nullCount === segment.rowCount) {
+            // Of the stored group's rows: a re-pointed memory snapshot sees fewer (`rowCount`), and
+            // the NULLs of rows it does not see must not pass for its own.
+            if (chunk.statistics.nullCount === segment.group.rowCount) {
               if (key && !probe.offerDomain(index, null, true)) return null;
               continue;
             }
@@ -266,7 +277,10 @@ export function probeDictionaryGroups(
                   check,
                 );
                 if (offered === null) {
-                  if (!allowScan) return null;
+                  if (!allowScan) {
+                    onRefused?.();
+                    return null;
+                  }
                   scanFlat = true;
                   break segments;
                 }
@@ -297,14 +311,23 @@ export function probeDictionaryGroups(
           const first = cache.keys().next().value;
           if (first !== undefined) cache.delete(first);
         }
-        cache.set(cacheKey, { bounds: sealed, minCap: GROUP_PROBE_BYTES + readerBytes });
+        cache.set(cacheKey, { bounds: sealed });
       }
       return sealed;
+    } catch (error) {
+      if (!probeRefused(error)) throw error;
+      onRefused?.();
+      return null;
     } finally {
       probe?.close();
       for (const part of parts) part.close();
     }
   }
+}
+
+/** Whether the probe ended only for want of memory: the plan then does without its answer. */
+function probeRefused(error: unknown): boolean {
+  return readRefused(error) || error instanceof MemoryAdmissionError;
 }
 
 /**

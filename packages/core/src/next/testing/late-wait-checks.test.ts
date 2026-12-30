@@ -1,5 +1,5 @@
 /**
- * Cancellation is rechecked after a late wait ends (#84 round 3 review): a one-pass read refused
+ * Cancellation is rechecked after a late wait ends: a one-pass read refused
  * after its caller cancelled does not start the fallback read, a native-root opening grant that
  * arrives after its scope cancelled is closed, and the registry rechecks the caller's signal after
  * loading a row, whether the row was verified before or not.

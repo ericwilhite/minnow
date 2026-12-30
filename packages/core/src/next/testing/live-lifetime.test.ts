@@ -1,5 +1,5 @@
 /**
- * Review 10 of #11 (GOVERNOR-WAIT-POLICY, lifetime holdings): lazily created structures that live
+ * GOVERNOR-WAIT-POLICY, lifetime holdings: lazily created structures that live
  * until close are registered when they are created. The change feed (base and retained history)
  * belongs to the write engine; a live-query runtime (base and its feed listener) to the owner. With
  * either created and idle, the whole usable cap is served, and at that grant every other holding is
@@ -7,6 +7,7 @@
  */
 import { expect, it } from "vitest";
 import { CHANGE_FEED_BYTES, CHANGE_LISTENER_BYTES } from "../access/changes.js";
+import { LIVE_ERROR_ROOM_BYTES, LIVE_ERROR_SCRATCH_BYTES } from "../live/constants.js";
 import { LiveRuntime } from "../live/runtime.js";
 import { Governor } from "../memory/governor.js";
 import { Harness } from "../write/test-support.js";
@@ -70,7 +71,9 @@ it("registers a live-query runtime until it closes", async () => {
     const runtime = new LiveRuntime(active.engine, governor, active.h.path.changes, {
       pollIntervalMs: 60_000,
     });
-    expect(governor.permanentBytes - before).toBe(512 + CHANGE_LISTENER_BYTES);
+    expect(governor.permanentBytes - before).toBe(
+      512 + LIVE_ERROR_SCRATCH_BYTES + LIVE_ERROR_ROOM_BYTES + CHANGE_LISTENER_BYTES,
+    );
     await active.h.path.quiesce();
     expect(await exact(governor)).toEqual({ served: "served", slack: 0 });
     await runtime.close();

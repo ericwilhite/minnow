@@ -2,9 +2,9 @@
  * The budget one replay read attempt charges (write/engine.ts `#replayRead`): the write path's row
  * account, capped at what the attempt was admitted. A read past its admission is refused here, as
  * the account itself refuses one past its credit, so an attempt never allocates more than its
- * replay step was charged, and a denied attempt is known to need more than it had (#70 round 7:
- * an attempt drew on all of the account's free credit, so what it was admitted said nothing of
- * what it needed).
+ * replay step was charged, and a denied attempt is known to need more than it had
+ * (drawing on all of the account's free credit, what it was admitted would say nothing of what it
+ * needed).
  */
 import type { Grant } from "../memory/governor.js";
 import type { ByteBudget } from "../storage/extents.js";
@@ -24,7 +24,7 @@ export class ReplayReadBudget implements ByteBudget {
   /** The first allocation this budget refused (0 while none was). */
   readonly #refused: number[] = [];
   /** The request that failed the attempt, as `#replayRead` found it (0: none did). A refusal the
-   * reader tolerates (an optional view it decodes without) is not one (#70 round 8). */
+   * reader tolerates (an optional view it decodes without) is not one. */
   fatal = 0;
   /** Whether this budget refused a request of `bytes`: the error that failed the attempt is a
    * refusal of its own, not another budget's. */

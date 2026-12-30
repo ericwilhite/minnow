@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import styles from "@/app/(home)/home.module.css";
 
-const command = "npm install @minnowdb/core@beta";
+const command = "npm install @minnowdb/core";
 
 export function Install() {
   const [message, setMessage] = useState("");

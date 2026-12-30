@@ -2,7 +2,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { createReach, JSON_AGGREGATE_GROUP_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { SortOperator } from "../exec/sort.js";
@@ -14,13 +14,16 @@ beforeAll(async () => {
   await pg.waitReady;
   await pg.exec("CREATE TABLE jgroups(n INTEGER,g INTEGER,v TEXT)");
 }, 60000);
+const jsonAggGroupSeeds = seedsFor("next-json-aggregate-groups", [0xb710, 0xb711]);
+const jsonAggGroupReach = createReach<string>("JSON many groups", JSON_AGGREGATE_GROUP_REACH);
 afterAll(async () => {
   await pg.close();
+  jsonAggGroupReach.assertReached();
 });
-it.each(seedsFor("next-json-aggregate-groups", [0xb710, 0xb711]))(
+it.each(jsonAggGroupSeeds)(
   "spills many ordered groups and returns every exact member (seed %i)",
   async (seed) => {
-    const reach = createReach<string>("JSON many groups", JSON_AGGREGATE_GROUP_REACH);
+    const reach = jsonAggGroupReach;
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom(16, 32),
@@ -89,16 +92,11 @@ it.each(seedsFor("next-json-aggregate-groups", [0xb710, 0xb711]))(
           }
         },
       ),
-      {
-        seed,
-        numRuns: 2,
-        examples: [
-          [16, 12000],
-          [32, 12000],
-        ],
-      },
+      seededExamples(seed, jsonAggGroupSeeds, 2, [
+        [16, 12000],
+        [32, 12000],
+      ]),
     );
-    reach.assertReached();
   },
   120000,
 );

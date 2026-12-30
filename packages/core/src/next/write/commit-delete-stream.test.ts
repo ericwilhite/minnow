@@ -9,6 +9,7 @@ import { decodeBody, encodeBody } from "./body.js";
 import { ByteWriter } from "./bytes.js";
 import { ByteWindow } from "./window.js";
 import { streamBody } from "./stream-body.js";
+import { loggedKeyBytes, PackedKeys, type DeletedRows } from "./deleted-rows.js";
 import {
   Harness,
   INT,
@@ -23,6 +24,28 @@ import {
   rowsOf,
   rules,
 } from "./test-support.js";
+
+/** Rows `from … to − 1` of `record`, as a step of just those rows would record them. */
+function rowsOfRecord(record: DeletedRows, from: number, to: number): DeletedRows {
+  const rowIds = record.rowIds.slice(from, to);
+  const keys = record.keys.map((index) => {
+    const packed = new PackedKeys(to - from);
+    for (let row = from; row < to; row++) {
+      const key = index.key(row);
+      packed.append(key, new Int32Array([0, key.length]), 1);
+    }
+    return packed;
+  });
+  return {
+    ...record,
+    rowIds,
+    positions: record.positions.slice(from, to),
+    runs: [],
+    keys,
+    keyBytes: loggedKeyBytes(keys, rowIds.length),
+    ascending: rowIds.every((id, k) => k === 0 || id > (rowIds[k - 1] ?? 0)),
+  };
+}
 
 const reach = createReach("charged streamed deletion order", WRITE_DELETE_STREAM_STATES);
 for (const seed of seedsFor("next-write-delete-stream", [0xde1]))
@@ -107,15 +130,14 @@ for (const seed of seedsFor("next-write-delete-stream", [0xde1]))
             // complete undo log for the subsequent engine commit and reopen below.
             const saved = tx.undo.slice();
             try {
-              const prefix = saved
-                .filter((entry) => entry.kind === "memDelete" || entry.kind === "groupDelete")
-                .slice(0, 32);
-              expect(prefix).toHaveLength(32);
-              expect(
-                prefix.some(
-                  (entry, k) => k > 0 && entry.rowId < (prefix[k - 1]?.rowId ?? -Infinity),
-                ),
-              ).toBe(true);
+              const whole = saved.find((entry) => entry.kind === "deletes");
+              if (whole === undefined) throw new Error("Missing deletion record");
+              // Records of several rows and of one, as steps of any size leave them.
+              const prefix = [rowsOfRecord(whole, 0, 13), rowsOfRecord(whole, 13, 14)];
+              prefix.push(rowsOfRecord(whole, 14, 32));
+              const ids = prefix.flatMap((entry) => entry.rowIds);
+              expect(ids).toHaveLength(32);
+              expect(ids.some((id, k) => k > 0 && id < (ids[k - 1] ?? -Infinity))).toBe(true);
               tx.undo.length = 0;
               tx.undo.push(...prefix);
               const legacy = encodeBody({ request: null, effects: tx.effects(new ByteWriter()) });
