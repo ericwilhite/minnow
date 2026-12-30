@@ -501,6 +501,41 @@ test("the 1.0 playground starts cleanly and never erases pre-existing 0.x Indexe
   ]);
 });
 
+test("the playground auto-recovers when an older beta rootSlot format is present", async ({
+  browserName,
+  page,
+}) => {
+  test.skip(browserName !== "chromium", "OPFS createWritable seeding runs in Chromium");
+  await page.goto("/docs/");
+  // Exact 28-byte checksummed `root-0` slot with manifest format 16 and min-reader/writer 1,
+  // matching a leftover pre-1.0 beta store that triggers:
+  // `DurableFormatError("Unknown rootSlot manifest format: 16: an unsupported older build wrote it", "older")`.
+  const betaRootSlot = [
+    77, 78, 82, 84, 1, 0, 0, 0, 0, 0, 224, 16, 8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 210, 106, 64,
+    101,
+  ];
+  await page.evaluate(async (bytes) => {
+    const root = await navigator.storage.getDirectory();
+    const ns = await root.getDirectoryHandle("minnow-core", { create: true });
+    const dbDir = await ns.getDirectoryHandle("minnow-playground-1.0", { create: true });
+    const file = await dbDir.getFileHandle("root-0", { create: true });
+    const writable = await file.createWritable();
+    await writable.write(new Uint8Array(bytes));
+    await writable.close();
+  }, betaRootSlot);
+
+  await page.goto("/#console");
+  const panel = page.locator("[data-minnow-devtools]");
+  const run = panel.getByRole("button", { name: "Run", exact: true });
+  await expect(run).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByText(/The playground could not start/)).toHaveCount(0);
+
+  await run.click();
+  await expect(panel.locator(".statusbar").first()).toContainText(/\d+ rows/, {
+    timeout: 60_000,
+  });
+});
+
 test("the TypeScript tab checks a snippet against the schema and runs it", async ({ page }) => {
   await page.goto("/#console");
   await expect(page.getByRole("button", { name: "Run", exact: true })).toBeVisible({
@@ -722,6 +757,26 @@ test("the docs navigation covers every section", async ({ page }) => {
   await page.goto("/docs/adapters/");
   await expect(page.locator("h1")).toHaveText("Client adapters");
   await expect(page.getByText("Kysely is the primary client adapter today.")).toBeVisible();
+});
+
+test("docs Mermaid diagrams and pixel-river illustrations render cleanly", async ({ page }) => {
+  await page.goto("/docs/");
+  await expect(page.locator(".minnow-figure svg[data-diagram]").first()).toBeVisible();
+  await expect(page.locator('[data-mermaid-rendered="true"] svg').first()).toBeVisible({
+    timeout: 30_000,
+  });
+
+  await page.goto("/docs/reference/architecture/");
+  await expect(page.locator('[data-mermaid-rendered="true"] svg')).toHaveCount(2, {
+    timeout: 30_000,
+  });
+
+  // Switching themes re-renders Mermaid diagrams cleanly without dropping SVGs.
+  await page.getByRole("heading", { level: 1 }).click();
+  await page.keyboard.press("d");
+  await expect(page.locator('[data-mermaid-rendered="true"] svg')).toHaveCount(2, {
+    timeout: 30_000,
+  });
 });
 
 benchmarkTest(
