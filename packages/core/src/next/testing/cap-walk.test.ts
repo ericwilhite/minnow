@@ -54,27 +54,30 @@ const CAPS = [...Array.from({ length: 53 }, (_, k) => 12 + k), 128, 256, 512];
 /** Scan buffers that went back to the memory after a batch. */
 const givenBack = new WeakSet<ColumnTarget>();
 let alone = false;
+let originalDecode: typeof ColumnTarget.prototype.decode | null = null;
+let originalShrink: typeof ColumnTarget.prototype.shrink | null = null;
 beforeAll(() => {
-  /* eslint-disable @typescript-eslint/unbound-method -- called with their receiver below */
+  /* eslint-disable @typescript-eslint/unbound-method -- called with their receiver and restored in afterAll */
   const { decode, shrink } = ColumnTarget.prototype;
   /* eslint-enable @typescript-eslint/unbound-method */
-  vi.spyOn(ColumnTarget.prototype, "shrink").mockImplementation(function (this: ColumnTarget) {
+  originalDecode = decode;
+  originalShrink = shrink;
+  // Wrap directly instead of vi.spyOn, which keeps every call's pages and multi-MB decoded vectors
+  // in mock history across thousands of cap steps.
+  ColumnTarget.prototype.shrink = function (this: ColumnTarget) {
     if (this.chargedBytes > 0) givenBack.add(this);
     shrink.call(this);
-  });
-  vi.spyOn(ColumnTarget.prototype, "decode").mockImplementation(function (
-    this: ColumnTarget,
-    pages,
-    spec,
-  ) {
+  };
+  ColumnTarget.prototype.decode = function (this: ColumnTarget, pages, spec) {
     const vector = decode.call(this, pages, spec);
     alone ||= givenBack.delete(this) && vector.length === 1;
     return vector;
-  });
+  };
 });
 const reach = createReach("a walk over the memory caps", CAP_WALK_REACH);
 afterAll(() => {
-  vi.restoreAllMocks();
+  if (originalShrink !== null) ColumnTarget.prototype.shrink = originalShrink;
+  if (originalDecode !== null) ColumnTarget.prototype.decode = originalDecode;
   reach.assertReached();
 });
 
