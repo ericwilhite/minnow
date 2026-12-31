@@ -3,7 +3,7 @@
  * chunk per segment (the double poisons a chunk's vectors as soon as another chunk is asked for),
  * deletions as the selection, and re-pointed segments whose `chunk()` is async.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
@@ -1045,10 +1045,16 @@ it("zero-copy resident borrow releases on next, abort, close, async abort, and a
       undefined,
       bounded,
     );
-    const yielded = scanYield.next(MEMORY_CHUNK_ROWS);
-    expect(yielded).toBeInstanceOf(Promise);
-    const yieldedItem = await yielded;
-    expect(yieldedItem?.batch.columns[0]).toBe(v0);
+    const nextSpy = vi.spyOn(MemorySegmentScan.prototype, "next");
+    try {
+      const yielded = scanYield.next(MEMORY_CHUNK_ROWS);
+      expect(yielded).toBeInstanceOf(Promise);
+      const yieldedItem = await yielded;
+      expect(yieldedItem?.batch.columns[0]).toBe(v0);
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      nextSpy.mockRestore();
+    }
     expect(readHintCalls).toBe(0);
     expect(borrowing).toBe(true);
     scanYield.close();

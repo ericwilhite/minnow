@@ -156,9 +156,16 @@ function holdHintYield(): Hold {
   ) {
     scanning = true;
     try {
-      return scanNext.apply(this, args) as never;
-    } finally {
+      const result = scanNext.apply(this, args);
+      if (result instanceof Promise)
+        return result.finally(() => {
+          scanning = false;
+        }) as never;
       scanning = false;
+      return result as never;
+    } catch (error) {
+      scanning = false;
+      throw error;
     }
   });
   vi.spyOn(MemoryReads.prototype, "hint").mockImplementation(function (

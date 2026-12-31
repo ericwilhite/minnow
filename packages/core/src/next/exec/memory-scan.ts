@@ -207,6 +207,10 @@ export class MemorySegmentScan implements BatchSource {
     // The previous batch's borrow has ended: release any resident chunk borrow first.
     this.#endBorrowed();
     this.#maxRows = maxRows;
+    return this.#step(maxRows);
+  }
+
+  #step(maxRows: number): MaybePromise<SourceItem | null> {
     for (;;) {
       if (this.#aborted) return null;
       const segment = this.#segments[this.#segment];
@@ -233,7 +237,7 @@ export class MemorySegmentScan implements BatchSource {
         if (isPromise(deletions))
           return deletions.then((value) => {
             this.#deletions = value;
-            return this.next(maxRows);
+            return this.#step(maxRows);
           });
         this.#deletions = deletions;
       }
@@ -342,7 +346,7 @@ export class MemorySegmentScan implements BatchSource {
           this.#justYielded = true;
           return yieldTask().then(() => {
             afterYield(taskClock);
-            return this.#aborted ? null : this.next(maxRows);
+            return this.#aborted ? null : this.#step(maxRows);
           });
         }
         this.#justYielded = false;
@@ -552,7 +556,7 @@ export class MemorySegmentScan implements BatchSource {
     };
     if (bounded === undefined) {
       endIfBorrowed();
-      return this.next(maxRows);
+      return this.#step(maxRows);
     }
     const limit = bounded.targetBytes;
     let emitted: SourceItem | null | undefined;
@@ -589,7 +593,7 @@ export class MemorySegmentScan implements BatchSource {
       endIfBorrowed();
       throw error;
     }
-    if (emitted !== undefined) return emitted ?? this.next(maxRows);
+    if (emitted !== undefined) return emitted ?? this.#step(maxRows);
     endIfBorrowed();
     if (this.#aborted) return null;
     return this.#readFromHintOrChunk(segment, length, maxRows);
