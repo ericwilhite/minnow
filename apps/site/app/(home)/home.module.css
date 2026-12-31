@@ -828,7 +828,7 @@
     font-size: 16px;
   }
   .editor > div:not(:has([data-minnow-console])) {
-    min-height: clamp(1100px, 1520px - 80vw, 1280px);
+    min-height: clamp(1280px, 1700px - 80vw, 1460px);
   }
   .editor {
     margin-inline: -4vw;

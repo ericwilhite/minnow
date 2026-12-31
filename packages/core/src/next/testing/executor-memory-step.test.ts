@@ -267,6 +267,15 @@ it.each(seedsFor("next-memory-step-admission", [0xc435, 0xc436]))(
                                   chunks++;
                                   return source.chunk(...args);
                                 };
+                              if (name === "portableChunk" && source.portableChunk !== undefined) {
+                                const fn = source.portableChunk.bind(source);
+                                return (
+                                  ...args: Parameters<NonNullable<MemorySegment["portableChunk"]>>
+                                ) => {
+                                  chunks++;
+                                  return fn(...args);
+                                };
+                              }
                               const value: unknown = Reflect.get(source, name, source);
                               return typeof value === "function"
                                 ? (value.bind(source) as unknown)

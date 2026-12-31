@@ -51,7 +51,14 @@ import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
 import { expressionDataError } from "./expression-errors.js";
 import { ExpressionMemoryError } from "./kernels/vectors.js";
-import { isPromise, taskClock, type BatchSource, type SourceItem } from "./pipeline.js";
+import {
+  afterYield,
+  isPromise,
+  taskClock,
+  yieldTask,
+  type BatchSource,
+  type SourceItem,
+} from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
 import { MemoryOutputs } from "./memory-output.js";
 
@@ -95,6 +102,7 @@ export class MemorySegmentScan implements BatchSource {
   #outFactory: (() => readonly ChunkOutput[]) | null;
   #owned: MemoryOutputs | null = null;
   #hint: MemoryReadHint | null = null;
+  #justYielded = false;
   readonly #vectors: Vector[];
   readonly #results: Array<ChunkResult | undefined>;
   readonly #selection: Selection;
@@ -327,10 +335,17 @@ export class MemorySegmentScan implements BatchSource {
         maxRows >= length &&
         this.bounded !== undefined &&
         this.#columnIds.length > 0 &&
-        segment.portableChunk !== undefined &&
-        !taskClock.due()
+        segment.portableChunk !== undefined
       ) {
         this.bounded.context.signal.throwIfAborted();
+        if (!this.#justYielded && taskClock.due()) {
+          this.#justYielded = true;
+          return yieldTask().then(() => {
+            afterYield(taskClock);
+            return this.#aborted ? null : this.next(maxRows);
+          });
+        }
+        this.#justYielded = false;
         const chunkFirst = this.#chunk * MEMORY_CHUNK_ROWS;
         const alreadyBorrowing =
           (segment as MemorySegment & { readonly borrowing?: boolean }).borrowing === true;
@@ -354,15 +369,15 @@ export class MemorySegmentScan implements BatchSource {
                 pChunk,
               );
             }
-            if (
-              pChunk.kind !== "resident" ||
-              pChunk.firstRow !== chunkFirst ||
-              pChunk.vector.length !== length
-            ) {
+            if (pChunk.kind !== "resident") {
               allResident = false;
               break;
             }
             borrowed = true;
+            if (pChunk.firstRow !== chunkFirst || pChunk.vector.length !== length) {
+              allResident = false;
+              break;
+            }
             totalBytes += residentVectorBytes(pChunk.vector, length);
             if (totalBytes > limit) {
               allResident = false;
@@ -414,11 +429,15 @@ export class MemorySegmentScan implements BatchSource {
               allResident = false;
               break;
             }
-            if (pChunk.kind !== "resident" || pChunk.firstRow !== chunkFirst) {
+            if (pChunk.kind !== "resident") {
               allResident = false;
               break;
             }
             borrowed = true;
+            if (pChunk.firstRow !== chunkFirst) {
+              allResident = false;
+              break;
+            }
             this.#probeVectors[colPos] = pChunk.vector;
           }
           if (allResident) {
@@ -547,15 +566,15 @@ export class MemorySegmentScan implements BatchSource {
           endIfBorrowed();
           return null;
         }
-        if (
-          pChunk?.kind !== "resident" ||
-          pChunk.firstRow !== chunkFirst ||
-          pChunk.vector.length !== length
-        ) {
+        if (pChunk?.kind !== "resident") {
           allResident = false;
           break;
         }
         isBorrowed = true;
+        if (pChunk.firstRow !== chunkFirst || pChunk.vector.length !== length) {
+          allResident = false;
+          break;
+        }
         bytes += residentVectorBytes(pChunk.vector, length);
         if (bytes > limit) {
           allResident = false;

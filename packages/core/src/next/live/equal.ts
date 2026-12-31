@@ -6,7 +6,6 @@
  */
 import type { FramePayload, WireFlat, WireVector } from "../owner/frame.js";
 import type { WireColumnMeta } from "../owner/protocol.js";
-import { int128At } from "../vector/int128.js";
 import { sameLiveValue } from "./rows.js";
 
 type Data = WireFlat["data"];
@@ -233,6 +232,16 @@ function sameRange(
   for (; i < len; i++) if (left[start + i] !== right[from + i]) return false;
   return true;
 }
+function int128At(limbs: Uint32Array, index: number): bigint {
+  const base = index * 4;
+  const unsigned =
+    BigInt(limbs[base] ?? 0) |
+    (BigInt(limbs[base + 1] ?? 0) << 32n) |
+    (BigInt(limbs[base + 2] ?? 0) << 64n) |
+    (BigInt(limbs[base + 3] ?? 0) << 96n);
+  return BigInt.asIntN(128, unsigned);
+}
+
 function decimalCoeffBigInt(c: DecimalData["coefficients"], at: number): bigint {
   if (c.repr === "wide") return c.values[at] ?? 0n;
   if (c.repr === "int128") return int128At(c.limbs, at);

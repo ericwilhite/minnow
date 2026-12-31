@@ -226,7 +226,7 @@
 @media (max-width: 820px) {
   .measurement {
     grid-template-columns: 1fr;
-    min-height: 250px;
+    min-height: 360px;
     padding: 18px 20px;
     font-size: 13px;
   }

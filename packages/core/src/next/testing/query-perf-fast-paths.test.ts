@@ -10,9 +10,9 @@
 import { describe, expect, it } from "vitest";
 import { MinnowDatabase } from "../owner/entries/index.js";
 import { MemoryBackend } from "../owner/entries/storage/memory.js";
-import { GroupTable } from "./agg/groups.js";
-import { pureColumnProject } from "./plan.js";
-import type { Operator, PushResult, Transfer } from "./pipeline.js";
+import { GroupTable } from "../exec/agg/groups.js";
+import { pureColumnProject } from "../exec/plan.js";
+import type { Operator, PushResult, Transfer } from "../exec/pipeline.js";
 import {
   allocateFlat,
   newDictionaryId,

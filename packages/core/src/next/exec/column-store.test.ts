@@ -391,67 +391,41 @@ for (const seed of seedsFor("next-column-gather", [0xc021, 0x154]))
     expect(ledger.held).toBe(0);
   });
 
-it("pooled BATCH_ROWS column chunks recycle cleanly without leaking stale values or transferred buffers", () => {
+it("closing a BATCH_ROWS store never recycles buffers held by a caller past close()", () => {
   const ledger = new Ledger();
   const types: PhysicalType[] = [DBL, INT, BIG];
   const rows = 2048;
 
-  // 1. Fill and close a non-draining BATCH_ROWS store so its f64/i32/safe-int64 chunks enter the pool.
+  // Callers such as row-rules.ts (#storeGenerated) retain a chunk's FlatVector data and validity
+  // arrays past `store.close()`. Subsequent stores must allocate fresh backing buffers so earlier
+  // retained arrays are never overwritten.
   const first = new ColumnStore(types, ledger, { chunkRows: rows });
-  const f1 = vectorOf(
-    DBL,
-    Array.from({ length: rows }, (_, r) => r * 1.5),
-  );
-  const i1 = vectorOf(
-    INT,
-    Array.from({ length: rows }, (_, r) => r + 100),
-  );
-  const b1 = vectorOf(
-    BIG,
-    Array.from({ length: rows }, (_, r) => BigInt(r + 1000)),
-  );
-  expect(first.append([f1, i1, b1], null, 0, rows)).toBe(rows);
+  const f1 = vectorOf(DBL, [1.5, null, 3.5]);
+  const i1 = vectorOf(INT, [10, 20, 30]);
+  const b1 = vectorOf(BIG, [100n, 200n, 300n]);
+  expect(first.append([f1, i1, b1], null, 0, 3)).toBe(3);
+  const retainedF = first.chunk(0, 0);
+  const retainedI = first.chunk(1, 0);
+  const retainedB = first.chunk(2, 0);
   first.close();
   expect(ledger.held).toBe(0);
 
-  // 2. Next BATCH_ROWS store reuses pooled chunks and writes fewer rows with NULLs cleanly.
   const second = new ColumnStore(types, ledger, { chunkRows: rows });
-  const f2 = vectorOf(DBL, [null, -1, null, -3, null, -5, null, -7]);
-  const i2 = vectorOf(INT, [0, 7, 14, 21, 28, 35, 42, 49]);
-  const b2 = vectorOf(BIG, [0n, 11n, 22n, 33n, 44n, 55n, 66n, 77n]);
-  expect(second.append([f2, i2, b2], null, 0, 8)).toBe(8);
-  expect(storeValues(second, 0)).toEqual([null, -1, null, -3, null, -5, null, -7]);
-  expect(storeValues(second, 1)).toEqual([0, 7, 14, 21, 28, 35, 42, 49]);
-  expect(storeValues(second, 2)).toEqual([0n, 11n, 22n, 33n, 44n, 55n, 66n, 77n]);
-  second.close();
-  expect(ledger.held).toBe(0);
-
-  // 3. Single-column store with a transferred chunk: closing must NOT pool its buffer, either
-  // while the transfer is live (`#transfers !== null`) or after release (`#draining === true`).
-  const liveOwner = new ColumnStore([DBL], ledger, { chunkRows: rows });
-  expect(liveOwner.append([f2], null, 0, 8)).toBe(8);
-  const liveBuf = (liveOwner.chunk(0, 0).data as { values: Float64Array }).values.buffer;
-  const liveXfer = liveOwner.transferChunk(0, 0, () => undefined);
-  liveOwner.close();
-  const afterLive = new ColumnStore([DBL], ledger, { chunkRows: rows });
-  expect(afterLive.append([f2], null, 0, 8)).toBe(8);
-  expect((afterLive.chunk(0, 0).data as { values: Float64Array }).values.buffer).not.toBe(liveBuf);
-  afterLive.close();
-  liveXfer.release();
-  expect(ledger.held).toBe(0);
-
-  const drainedOwner = new ColumnStore([DBL], ledger, { chunkRows: rows });
-  expect(drainedOwner.append([f2], null, 0, 8)).toBe(8);
-  const drainedBuf = (drainedOwner.chunk(0, 0).data as { values: Float64Array }).values.buffer;
-  const drainedXfer = drainedOwner.transferChunk(0, 0, () => undefined);
-  drainedXfer.release();
-  drainedOwner.close();
-  expect(ledger.held).toBe(0);
-  const afterDrained = new ColumnStore([DBL], ledger, { chunkRows: rows });
-  expect(afterDrained.append([f2], null, 0, 8)).toBe(8);
-  expect((afterDrained.chunk(0, 0).data as { values: Float64Array }).values.buffer).not.toBe(
-    drainedBuf,
+  const f2 = vectorOf(DBL, [9.5, 8.5, 7.5]);
+  const i2 = vectorOf(INT, [99, 88, 77]);
+  const b2 = vectorOf(BIG, [999n, 888n, 777n]);
+  expect(second.append([f2, i2, b2], null, 0, 3)).toBe(3);
+  expect(valueAt(retainedF, 0)).toBe(1.5);
+  expect(valueAt(retainedF, 1)).toBeNull();
+  expect(valueAt(retainedI, 0)).toBe(10);
+  expect(valueAt(retainedB, 0)).toBe(100n);
+  expect((second.chunk(0, 0).data as { values: Float64Array }).values.buffer).not.toBe(
+    (retainedF.data as { values: Float64Array }).values.buffer,
   );
-  afterDrained.close();
+  expect((second.chunk(1, 0).data as { values: Int32Array }).values.buffer).not.toBe(
+    (retainedI.data as { values: Int32Array }).values.buffer,
+  );
+  expect(second.chunk(0, 0).validity).not.toBe(retainedF.validity);
+  second.close();
   expect(ledger.held).toBe(0);
 });

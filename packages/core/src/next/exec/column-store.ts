@@ -34,7 +34,6 @@ import { layoutOf, type Layout, type PhysicalType } from "../types.js";
 import { int128At, setInt128 } from "../vector/int128.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import {
-  BATCH_ROWS,
   allocateData,
   type FlatVector,
   type Validity,
@@ -256,78 +255,6 @@ export interface ColumnStoreOptions {
 const FITTED_ARENA_BYTES = 512 << 10;
 /** The fewest rows per chunk `fitWidth` picks. */
 const FITTED_MIN_ROWS = 64;
-
-const F64_CHUNK_POOL: Float64Array[] = [];
-const I32_CHUNK_POOL: Int32Array[] = [];
-const BITMAP_CHUNK_POOL: Uint32Array[] = [];
-const BITMAP_WORDS = (BATCH_ROWS + 31) >>> 5;
-const MAX_CHUNK_POOL = 32;
-
-function acquireF64Chunk(rows: number): Float64Array {
-  return rows === BATCH_ROWS
-    ? (F64_CHUNK_POOL.pop() ?? new Float64Array(rows))
-    : new Float64Array(rows);
-}
-
-function acquireI32Chunk(rows: number): Int32Array {
-  return rows === BATCH_ROWS
-    ? (I32_CHUNK_POOL.pop() ?? new Int32Array(rows))
-    : new Int32Array(rows);
-}
-
-function acquireBitmapChunk(rows: number): Uint32Array {
-  if (rows === BATCH_ROWS) {
-    const pooled = BITMAP_CHUNK_POOL.pop();
-    if (pooled !== undefined) return pooled;
-  }
-  return new Uint32Array((rows + 31) >>> 5).fill(0xffff_ffff);
-}
-
-function recycleBitmapChunk(bitmap: Validity): void {
-  if (
-    BITMAP_CHUNK_POOL.length < MAX_CHUNK_POOL &&
-    bitmap.length === BITMAP_WORDS &&
-    bitmap.byteOffset === 0 &&
-    bitmap.buffer.byteLength === bitmap.byteLength
-  ) {
-    bitmap.fill(0xffff_ffff);
-    BITMAP_CHUNK_POOL.push(bitmap);
-  }
-}
-
-function recycleChunkData(data: VectorData): void {
-  if (data.layout === "f64") {
-    const v = data.values;
-    if (
-      F64_CHUNK_POOL.length < MAX_CHUNK_POOL &&
-      v.length === BATCH_ROWS &&
-      v.byteOffset === 0 &&
-      v.buffer.byteLength === v.byteLength
-    ) {
-      F64_CHUNK_POOL.push(v);
-    }
-  } else if (data.layout === "i32") {
-    const v = data.values;
-    if (
-      I32_CHUNK_POOL.length < MAX_CHUNK_POOL &&
-      v.length === BATCH_ROWS &&
-      v.byteOffset === 0 &&
-      v.buffer.byteLength === v.byteLength
-    ) {
-      I32_CHUNK_POOL.push(v);
-    }
-  } else if (data.layout === "int64" && data.values.repr === "safe") {
-    const v = data.values.values;
-    if (
-      F64_CHUNK_POOL.length < MAX_CHUNK_POOL &&
-      v.length === BATCH_ROWS &&
-      v.byteOffset === 0 &&
-      v.buffer.byteLength === v.byteLength
-    ) {
-      F64_CHUNK_POOL.push(v);
-    }
-  }
-}
 
 export class ColumnStore {
   readonly types: readonly PhysicalType[];
@@ -605,17 +532,17 @@ export class ColumnStore {
     const type = column.type;
     const int64 = (tier: number) =>
       tier === TIER_SAFE
-        ? ({ repr: "safe", values: acquireF64Chunk(rows) } as const)
+        ? ({ repr: "safe", values: new Float64Array(rows) } as const)
         : ({ repr: "int64", values: new BigInt64Array(rows) } as const);
     switch (column.layout) {
       case "bool":
         return { layout: "bool", values: new Uint8Array(rows) };
       case "i32":
-        return { layout: "i32", values: acquireI32Chunk(rows) };
+        return { layout: "i32", values: new Int32Array(rows) };
       case "f32":
         return { layout: "f32", values: new Float32Array(rows) };
       case "f64":
-        return { layout: "f64", values: acquireF64Chunk(rows) };
+        return { layout: "f64", values: new Float64Array(rows) };
       case "int64":
         return { layout: "int64", values: int64(column.tier) };
       case "fixed16":
@@ -665,7 +592,7 @@ export class ColumnStore {
         validity: null,
         data: this.#newData(column),
       });
-      column.bitmaps.push(acquireBitmapChunk(this.chunkRows));
+      column.bitmaps.push(new Uint32Array((this.chunkRows + 31) >>> 5).fill(0xffff_ffff));
       column.used.push(0);
       pushArray(column);
     }
@@ -1507,19 +1434,10 @@ export class ColumnStore {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    const canRecycle = !this.#draining && this.#transfers === null && this.chunkRows === BATCH_ROWS;
     for (const abandon of this.#transfers ?? []) abandon();
     this.#transfers = null;
     this.#prepared = null;
     for (const column of this.#columns) {
-      if (canRecycle) {
-        for (const ch of column.chunks) {
-          if (ch !== undefined) recycleChunkData(ch.data);
-        }
-        for (const bm of column.bitmaps) {
-          if (bm !== undefined) recycleBitmapChunk(bm);
-        }
-      }
       column.chunks.length = 0;
       column.bitmaps.length = 0;
       column.used.length = 0;

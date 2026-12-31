@@ -28,10 +28,10 @@ breaking changes.
 - **Faster analytical (OLAP) queries (`@minnowdb/core`).** Unmodified resident memtable chunks
   stream zero-copy into scans, float arithmetic and string comparison kernels fuse hot paths,
   hash joins and grouped aggregates probe direct float64/int32 and dictionary keys without extra
-  allocations, scan/join/sort/column-store scratch buffers and bitmaps are pooled under the
-  memory governor, and `NUMERIC` values that fit in safe 53-bit or 64-bit integers narrow
-  automatically in columnar buffers and wire frames (halving memory for ordinary decimals and
-  keeping live-query equality consistent across tiers).
+  allocations, scan, join, and sort scratch buffers are pooled under the memory governor, and
+  `NUMERIC` values that fit in safe 53-bit or 64-bit integers narrow automatically in columnar
+  buffers and wire frames (halving memory for ordinary decimals and keeping live-query equality
+  consistent across tiers).
 - **Faster OLTP writes and reads (`@minnowdb/core`).** Batch `insert`/`upsert` and single-row
   keyed `update`/`delete` reuse governor-charged execution plans, memtable index-key ordering and
   dense leaf merges avoid redundant sorting and hash probes, query setup admits scratch and result
