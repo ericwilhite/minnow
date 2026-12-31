@@ -7,6 +7,45 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## 1.0.1 — December 31, 2026
+
+Release packages: `@minnowdb/core@1.0.1`, `@minnowdb/kysely@1.0.1`, `@minnowdb/react@1.0.1`,
+`@minnowdb/devtools@1.0.1`, `@minnowdb/export@1.0.1`.
+
+Performance release across database startup, analytical queries, and OLTP reads and writes. No
+breaking changes.
+
+### What changed
+
+- **Faster open, migration, and WAL replay (`@minnowdb/core`, `@minnowdb/kysely`).** On a first
+  connection, a tab claims a free host lock and boots the owner worker in parallel with the
+  SharedWorker broker (still attaching the broker once it responds and falling back cleanly when
+  `SharedWorker` is absent or unresponsive). Catalog encoding and validation run in a single pass
+  without revalidating unchanged tables, 1 MiB storage read/write slabs allocate on first use,
+  metadata journal buffers are pooled, OPFS directory and epoch/log reads avoid extra copies,
+  numeric-key WAL replay uses a dense fast path, and browser entry modules avoid eager
+  `Error`/`DOMException` allocations on import.
+- **Faster analytical (OLAP) queries (`@minnowdb/core`).** Unmodified resident memtable chunks
+  stream zero-copy into scans, float arithmetic and string comparison kernels fuse hot paths,
+  hash joins and grouped aggregates probe direct float64/int32 and dictionary keys without extra
+  allocations, scan/join/sort/column-store scratch buffers and bitmaps are pooled under the
+  memory governor, and `NUMERIC` values that fit in safe 53-bit or 64-bit integers narrow
+  automatically in columnar buffers and wire frames (halving memory for ordinary decimals and
+  keeping live-query equality consistent across tiers).
+- **Faster OLTP writes and reads (`@minnowdb/core`).** Batch `insert`/`upsert` and single-row
+  keyed `update`/`delete` reuse governor-charged execution plans, memtable index-key ordering and
+  dense leaf merges avoid redundant sorting and hash probes, query setup admits scratch and result
+  memory atomically in one step, result sinks and range cursors allocate dictionary/abort state
+  lazily, and the worker client keeps its frame-release timer armed across piggybacked releases.
+
+### Migration & stored format
+
+- **No stored-format changes.** Existing `1.0.0` databases open directly with no migration or
+  rebuild required.
+- **Drop-in upgrade.** No public API or SQL behavior changes. `@minnowdb/react`,
+  `@minnowdb/devtools`, and `@minnowdb/export` are published at `1.0.1` alongside `@minnowdb/core`
+  and `@minnowdb/kysely`.
+
 ## 1.0.0 — December 29, 2026
 
 Release packages: `@minnowdb/core@1.0.0`, `@minnowdb/kysely@1.0.0`, `@minnowdb/react@1.0.0`,

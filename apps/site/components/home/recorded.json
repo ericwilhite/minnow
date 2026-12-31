@@ -1,7 +1,7 @@
 {
-  "recordedAt": "2026-12-30T02:08:24.446Z",
-  "cpu": "Apple M5 Pro",
-  "os": "macOS 26.6.2",
+  "recordedAt": "2026-12-31T02:58:16.528Z",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz",
+  "os": "linux 6.12.121+deb13-cloud-amd64",
   "browser": "Chromium 151.0.7922.34",
   "runs": 3,
   "sql": {
@@ -14,26 +14,26 @@
       "minnow": {
         "rows": 50000,
         "samples": 7,
-        "version": "1.0.0",
+        "version": "1.0.1",
         "persistence": "IndexedDB · 1.0 WAL + columnar extents",
         "queries": [
           {
             "id": "q4",
             "verified": true,
-            "ms": 1.310416618982951,
-            "mediansMs": [1.5162498950958252, 1.2937499284744263, 1.121250033378601]
+            "ms": 6.881666660308838,
+            "mediansMs": [7.365000009536743, 6.764999866485596, 6.515000104904175]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 1.5295833349227905,
-            "mediansMs": [1.6575000286102295, 1.559999942779541, 1.371250033378601]
+            "ms": 5.168333371480306,
+            "mediansMs": [5.4100000858306885, 4.9100000858306885, 5.184999942779541]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 2.2116665840148926,
-            "mediansMs": [2.25, 2.1649999618530273, 2.2199997901916504]
+            "ms": 8.016666730244955,
+            "mediansMs": [7.265000104904175, 8.509999990463257, 8.275000095367432]
           }
         ]
       },
@@ -46,20 +46,20 @@
           {
             "id": "q4",
             "verified": true,
-            "ms": 3.5458332697550454,
-            "mediansMs": [3.5799999237060547, 3.5224997997283936, 3.5350000858306885]
+            "ms": 8.77999997138977,
+            "mediansMs": [8.589999914169312, 8.724999904632568, 9.025000095367432]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 10.419999917348227,
-            "mediansMs": [10.444999694824219, 10.460000038146973, 10.355000019073486]
+            "ms": 23.59833335876465,
+            "mediansMs": [22.375, 20.875, 27.545000076293945]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 14.765000025431315,
-            "mediansMs": [14.730000019073486, 14.829999923706055, 14.735000133514404]
+            "ms": 29.84333332379659,
+            "mediansMs": [30.97000002861023, 29.259999990463257, 29.299999952316284]
           }
         ]
       },
@@ -72,20 +72,20 @@
           {
             "id": "q4",
             "verified": true,
-            "ms": 1.0827777120802138,
-            "mediansMs": [1.1599998474121094, 0.9483332633972168, 1.1400000254313152]
+            "ms": 10.28166667620341,
+            "mediansMs": [11.079999923706055, 5.619999885559082, 14.145000219345093]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 1.0233332912127178,
-            "mediansMs": [1.0299999713897705, 1.0124999284744263, 1.0274999737739563]
+            "ms": 6.71666677792867,
+            "mediansMs": [5.340000152587891, 9.275000095367432, 5.5350000858306885]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 1.8066666391160753,
-            "mediansMs": [1.8033332824707031, 1.8283333778381348, 1.788333257039388]
+            "ms": 16.620000044504803,
+            "mediansMs": [16.725000143051147, 20.579999923706055, 12.555000066757202]
           }
         ]
       },
@@ -98,72 +98,20 @@
           {
             "id": "q4",
             "verified": true,
-            "ms": 3.566666762034098,
-            "mediansMs": [3.635000228881836, 3.565000057220459, 3.5]
+            "ms": 13.238333384195963,
+            "mediansMs": [13.179999828338623, 13.415000200271606, 13.120000123977661]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 7.978333314259847,
-            "mediansMs": [8.005000114440918, 7.954999923706055, 7.974999904632568]
+            "ms": 13.336666663487753,
+            "mediansMs": [13.27999997138977, 13.664999961853027, 13.065000057220459]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 10.035000006357828,
-            "mediansMs": [10, 10.045000076293945, 10.059999942779541]
-          }
-        ]
-      },
-      "turso": {
-        "rows": 50000,
-        "samples": 7,
-        "version": "0.8.4",
-        "persistence": "OPFS",
-        "queries": [
-          {
-            "id": "q4",
-            "verified": true,
-            "ms": 6.659999847412109,
-            "mediansMs": [6.715000152587891, 6.554999828338623, 6.7099995613098145]
-          },
-          {
-            "id": "q5",
-            "verified": true,
-            "ms": 13.363333384195963,
-            "mediansMs": [13.400000095367432, 13.285000324249268, 13.404999732971191]
-          },
-          {
-            "id": "q7",
-            "verified": true,
-            "ms": 21.056666533152264,
-            "mediansMs": [21.119999885559082, 20.824999809265137, 21.22499990463257]
-          }
-        ]
-      },
-      "indexeddb": {
-        "rows": 50000,
-        "samples": 7,
-        "version": "JavaScript",
-        "persistence": "IndexedDB · one object per row",
-        "queries": [
-          {
-            "id": "q4",
-            "verified": true,
-            "ms": 20.918333371480305,
-            "mediansMs": [21.47000026702881, 20.56500005722046, 20.71999979019165]
-          },
-          {
-            "id": "q5",
-            "verified": true,
-            "ms": 43.98999993006388,
-            "mediansMs": [45.32499980926514, 43.110000133514404, 43.53499984741211]
-          },
-          {
-            "id": "q7",
-            "verified": true,
-            "ms": 44.20833317438761,
-            "mediansMs": [45.579999923706055, 43.28499984741211, 43.75999975204468]
+            "ms": 18.433333317438763,
+            "mediansMs": [18.34999990463257, 18.43499994277954, 18.515000104904175]
           }
         ]
       }
@@ -172,26 +120,26 @@
       "minnow": {
         "rows": 500000,
         "samples": 7,
-        "version": "1.0.0",
+        "version": "1.0.1",
         "persistence": "IndexedDB · 1.0 WAL + columnar extents",
         "queries": [
           {
             "id": "q4",
             "verified": true,
-            "ms": 6.063333193461101,
-            "mediansMs": [5.809999942779541, 5.400000095367432, 6.979999542236328]
+            "ms": 21.94166660308838,
+            "mediansMs": [20.049999952316284, 19.424999952316284, 26.34999990463257]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 6.148333231608073,
-            "mediansMs": [6.144999980926514, 6.164999961853027, 6.134999752044678]
+            "ms": 19.9399999777476,
+            "mediansMs": [20.239999771118164, 20.420000076293945, 19.16000008583069]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 7.896666685740153,
-            "mediansMs": [8.059999942779541, 7.840000152587891, 7.789999961853027]
+            "ms": 24.02499993642171,
+            "mediansMs": [23.544999837875366, 23.430000066757202, 25.09999990463257]
           }
         ]
       },
@@ -204,20 +152,20 @@
           {
             "id": "q4",
             "verified": true,
-            "ms": 34.52833350499471,
-            "mediansMs": [34.860000133514404, 34.41000032424927, 34.31500005722046]
+            "ms": 68.64333327611287,
+            "mediansMs": [68.04499983787537, 69.1800000667572, 68.70499992370605]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 120.2633334795634,
-            "mediansMs": [121.2350001335144, 116.80000019073486, 122.75500011444092]
+            "ms": 238.7599999109904,
+            "mediansMs": [237.1399998664856, 242.1399998664856, 237]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 168.37666654586792,
-            "mediansMs": [161.07999992370605, 176.19999980926514, 167.84999990463257]
+            "ms": 315.9133334159851,
+            "mediansMs": [313.4300000667572, 320.77500009536743, 313.5350000858307]
           }
         ]
       },
@@ -230,20 +178,20 @@
           {
             "id": "q4",
             "verified": true,
-            "ms": 6.038333098093669,
-            "mediansMs": [6.150000095367432, 5.979999542236328, 5.984999656677246]
+            "ms": 29.291666666666668,
+            "mediansMs": [29.240000009536743, 34.424999952316284, 24.210000038146973]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 7.53166659673055,
-            "mediansMs": [7.494999885559082, 7.460000038146973, 7.639999866485596]
+            "ms": 24.37500007947286,
+            "mediansMs": [23.960000038146973, 25.770000219345093, 23.394999980926514]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 13.036666552225748,
-            "mediansMs": [12.734999656677246, 13.524999618530273, 12.850000381469727]
+            "ms": 43.306666692097984,
+            "mediansMs": [42.34500002861023, 43.78999996185303, 43.78500008583069]
           }
         ]
       },
@@ -256,72 +204,20 @@
           {
             "id": "q4",
             "verified": true,
-            "ms": 31.676666736602783,
-            "mediansMs": [31.920000076293945, 31.420000076293945, 31.69000005722046]
+            "ms": 63.86833333969116,
+            "mediansMs": [63.644999980926514, 62.90000009536743, 65.05999994277954]
           },
           {
             "id": "q5",
             "verified": true,
-            "ms": 79.81000010172527,
-            "mediansMs": [80.00500011444092, 80.05999994277954, 79.36500024795532]
+            "ms": 129.29333337148032,
+            "mediansMs": [125.69000005722046, 125.86500000953674, 136.32500004768372]
           },
           {
             "id": "q7",
             "verified": true,
-            "ms": 266.98499997456867,
-            "mediansMs": [268.5549998283386, 266.40500020980835, 265.9949998855591]
-          }
-        ]
-      },
-      "turso": {
-        "rows": 500000,
-        "samples": 7,
-        "version": "0.8.4",
-        "persistence": "OPFS",
-        "queries": [
-          {
-            "id": "q4",
-            "verified": true,
-            "ms": 72.73000001907349,
-            "mediansMs": [73.21000003814697, 72.25500011444092, 72.72499990463257]
-          },
-          {
-            "id": "q5",
-            "verified": true,
-            "ms": 169.08499987920126,
-            "mediansMs": [170.19500017166138, 169.2999997138977, 167.75999975204468]
-          },
-          {
-            "id": "q7",
-            "verified": true,
-            "ms": 271.09333340326947,
-            "mediansMs": [269.9450001716614, 272.40000009536743, 270.93499994277954]
-          }
-        ]
-      },
-      "indexeddb": {
-        "rows": 500000,
-        "samples": 7,
-        "version": "JavaScript",
-        "persistence": "IndexedDB · one object per row",
-        "queries": [
-          {
-            "id": "q4",
-            "verified": true,
-            "ms": 220.49166663487753,
-            "mediansMs": [220.91000032424927, 218.81999969482422, 221.74499988555908]
-          },
-          {
-            "id": "q5",
-            "verified": true,
-            "ms": 468.6716667811076,
-            "mediansMs": [462.3049998283386, 468.12000036239624, 475.5900001525879]
-          },
-          {
-            "id": "q7",
-            "verified": true,
-            "ms": 469.8966666857402,
-            "mediansMs": [463.6799998283386, 468.76000022888184, 477.25]
+            "ms": 591.2699999809265,
+            "mediansMs": [596.5149998664856, 585.8650000095367, 591.4300000667572]
           }
         ]
       }
@@ -332,66 +228,46 @@
   "memory": {
     "small": {
       "minnow": [
-        { "baselineBytes": 76824576, "peakBytes": 292519936, "samples": 6 },
-        { "baselineBytes": 76644352, "peakBytes": 300433408, "samples": 6 },
-        { "baselineBytes": 76709888, "peakBytes": 308396032, "samples": 6 }
+        { "baselineBytes": 84873216, "peakBytes": 211841024, "samples": 15 },
+        { "baselineBytes": 84905984, "peakBytes": 213458944, "samples": 15 },
+        { "baselineBytes": 85151744, "peakBytes": 224665600, "samples": 15 }
       ],
       "sqlite": [
-        { "baselineBytes": 76775424, "peakBytes": 313786368, "samples": 8 },
-        { "baselineBytes": 76644352, "peakBytes": 315604992, "samples": 8 },
-        { "baselineBytes": 76677120, "peakBytes": 315277312, "samples": 8 }
+        { "baselineBytes": 85262336, "peakBytes": 222359552, "samples": 21 },
+        { "baselineBytes": 85094400, "peakBytes": 218017792, "samples": 21 },
+        { "baselineBytes": 85061632, "peakBytes": 219860992, "samples": 21 }
       ],
       "duckdb": [
-        { "baselineBytes": 76660736, "peakBytes": 517357568, "samples": 13 },
-        { "baselineBytes": 76759040, "peakBytes": 517652480, "samples": 13 },
-        { "baselineBytes": 76644352, "peakBytes": 530530304, "samples": 13 }
+        { "baselineBytes": 85815296, "peakBytes": 425492480, "samples": 42 },
+        { "baselineBytes": 85229568, "peakBytes": 422842368, "samples": 43 },
+        { "baselineBytes": 85901312, "peakBytes": 419045376, "samples": 42 }
       ],
       "pglite": [
-        { "baselineBytes": 76611584, "peakBytes": 1332592640, "samples": 39 },
-        { "baselineBytes": 76677120, "peakBytes": 1331871744, "samples": 39 },
-        { "baselineBytes": 76677120, "peakBytes": 1314390016, "samples": 39 }
-      ],
-      "turso": [
-        { "baselineBytes": 76677120, "peakBytes": 391299072, "samples": 14 },
-        { "baselineBytes": 76693504, "peakBytes": 391053312, "samples": 14 },
-        { "baselineBytes": 76644352, "peakBytes": 390987776, "samples": 14 }
-      ],
-      "indexeddb": [
-        { "baselineBytes": 76742656, "peakBytes": 361807872, "samples": 33 },
-        { "baselineBytes": 76759040, "peakBytes": 360448000, "samples": 33 },
-        { "baselineBytes": 76693504, "peakBytes": 368820224, "samples": 33 }
+        { "baselineBytes": 84889600, "peakBytes": 880168960, "samples": 92 },
+        { "baselineBytes": 85192704, "peakBytes": 884326400, "samples": 92 },
+        { "baselineBytes": 85254144, "peakBytes": 1106796544, "samples": 91 }
       ]
     },
     "large": {
       "minnow": [
-        { "baselineBytes": 76709888, "peakBytes": 489095168, "samples": 14 },
-        { "baselineBytes": 76759040, "peakBytes": 490504192, "samples": 14 },
-        { "baselineBytes": 76693504, "peakBytes": 491683840, "samples": 14 }
+        { "baselineBytes": 85618688, "peakBytes": 353497088, "samples": 45 },
+        { "baselineBytes": 84934656, "peakBytes": 350777344, "samples": 45 },
+        { "baselineBytes": 84996096, "peakBytes": 357765120, "samples": 46 }
       ],
       "sqlite": [
-        { "baselineBytes": 76693504, "peakBytes": 545406976, "samples": 52 },
-        { "baselineBytes": 76660736, "peakBytes": 543129600, "samples": 53 },
-        { "baselineBytes": 76726272, "peakBytes": 539394048, "samples": 54 }
+        { "baselineBytes": 85237760, "peakBytes": 378814464, "samples": 127 },
+        { "baselineBytes": 85381120, "peakBytes": 377749504, "samples": 131 },
+        { "baselineBytes": 85778432, "peakBytes": 382144512, "samples": 128 }
       ],
       "duckdb": [
-        { "baselineBytes": 76660736, "peakBytes": 646807552, "samples": 23 },
-        { "baselineBytes": 76742656, "peakBytes": 640581632, "samples": 23 },
-        { "baselineBytes": 76677120, "peakBytes": 635322368, "samples": 23 }
+        { "baselineBytes": 85196800, "peakBytes": 511279104, "samples": 76 },
+        { "baselineBytes": 85614592, "peakBytes": 501424128, "samples": 76 },
+        { "baselineBytes": 85073920, "peakBytes": 506335232, "samples": 76 }
       ],
       "pglite": [
-        { "baselineBytes": 76660736, "peakBytes": 1983528960, "samples": 111 },
-        { "baselineBytes": 76726272, "peakBytes": 1505132544, "samples": 110 },
-        { "baselineBytes": 76775424, "peakBytes": 1513373696, "samples": 110 }
-      ],
-      "turso": [
-        { "baselineBytes": 76709888, "peakBytes": 573210624, "samples": 103 },
-        { "baselineBytes": 76726272, "peakBytes": 574308352, "samples": 103 },
-        { "baselineBytes": 76759040, "peakBytes": 573652992, "samples": 103 }
-      ],
-      "indexeddb": [
-        { "baselineBytes": 76693504, "peakBytes": 783335424, "samples": 726 },
-        { "baselineBytes": 76726272, "peakBytes": 692895744, "samples": 729 },
-        { "baselineBytes": 76726272, "peakBytes": 793051136, "samples": 726 }
+        { "baselineBytes": 85295104, "peakBytes": 1211985920, "samples": 261 },
+        { "baselineBytes": 85270528, "peakBytes": 1306181632, "samples": 264 },
+        { "baselineBytes": 85368832, "peakBytes": 1266900992, "samples": 262 }
       ]
     }
   }
