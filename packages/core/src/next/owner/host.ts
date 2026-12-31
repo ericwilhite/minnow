@@ -913,6 +913,19 @@ async function startHost<F>(
       wireBroker(nextPort);
       if (instance !== null && fenced()) {
         beginRegistration(instance);
+      } else if (instance === null && fenced()) {
+        // Bound the wait for the attached port's first `instance` announcement. If this port is
+        // dead (for example a SharedWorker died between the page's port and the owner's port),
+        // detach it without stepping a healthy owner down: other tabs then see `broker: null` in
+        // `whoOwns` and connect over BroadcastChannel instead of waiting forever.
+        cancelRegistration();
+        const announceBound = Math.max(1, deps.registrationBoundMs ?? BROKER_REQUEST_BOUND_MS);
+        registrationDeadline = setTimeout(() => {
+          registrationDeadline = null;
+          if (instance !== null || stopped !== null || broker !== nextPort) return;
+          nextPort.onmessage = null;
+          broker = null;
+        }, announceBound);
       }
     },
     stop,

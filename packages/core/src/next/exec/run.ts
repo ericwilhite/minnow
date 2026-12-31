@@ -1,4 +1,5 @@
 /** One query's admissions, resources and the executed/delivered lifecycle. */
+import { sharedError } from "../errors.js";
 import { followAbort, ownedController, ownedOrNone } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
@@ -209,7 +210,7 @@ interface ResourcePhase {
   readonly jobs: Array<() => MaybePromise<void>>;
   readonly aborters: Array<(reason: unknown) => void>;
 }
-const HANDOFF = new Error("Producer retired at aggregation phase handoff");
+const handoffReason = sharedError(() => new Error("Producer retired at aggregation phase handoff"));
 
 /** Shared never-aborted signal for synchronous requests that do not allocate a per-request AbortController. */
 export const NEVER_ABORTED_SIGNAL: AbortSignal = ownedController().signal;
@@ -281,7 +282,7 @@ export class QueryRuntime {
     this.#phaseCapable = true;
   }
   isHandoff(reason: unknown): boolean {
-    return reason === HANDOFF;
+    return reason === handoffReason();
   }
   get handingOff(): boolean {
     return this.#handoff;
@@ -309,6 +310,7 @@ export class QueryRuntime {
       if (!scope) return release();
       if (this.#scope !== scope) throw new Error("Producer scopes overlapped");
       this.#scope = scope.parent;
+      if (scope.aborters.length === 0 && scope.jobs.length === 0) return release();
       const errors: unknown[] = [];
       const aborters = scope.aborters.splice(0);
       for (const abort of aborters) {
@@ -318,7 +320,7 @@ export class QueryRuntime {
         }
         if (failed || this.#handoff || this.#aborted)
           try {
-            abort(this.#aborted ? this.#reason : failed ? reason : HANDOFF);
+            abort(this.#aborted ? this.#reason : failed ? reason : handoffReason());
           } catch (error) {
             errors.push(error);
           }
@@ -2518,49 +2520,63 @@ export class QueryRuntime {
           Number.isSafeInteger(total) &&
           total <= this.governor.capBytes - this.governor.reserveBytes
         ) {
-          const whole = this.governor.tryAdmit({
-            label: `${prefix}/fixed-buffers`,
-            minimumBytes: total,
-            spillable: false,
-          });
-          if (whole !== null) {
-            let scratch: Grant | null;
-            let result: Grant | null;
-            let ok = false;
-            try {
-              scratch = this.governor.tryAdmit({
-                label: `${prefix}/fast-scratch`,
-                minimumBytes: 0,
-                spillable: false,
-              });
-              result =
-                scratch === null
-                  ? null
-                  : this.governor.tryAdmit({
-                      label: `${prefix}/fast-result`,
-                      minimumBytes: 0,
-                      spillable: true,
-                    });
-              if (
-                scratch !== null &&
-                result !== null &&
-                this.governor.transferCredit(whole, scratch, scratchBytes) &&
-                this.governor.transferCredit(whole, result, resultBytes) &&
-                whole.held === 0
-              ) {
-                ok = true;
-              }
-            } finally {
-              whole.close();
-            }
-            if (ok && scratch !== null && result !== null) {
+          if (this.governor.tryAdmitPair !== undefined) {
+            const pair = this.governor.tryAdmitPair(
+              { label: `${prefix}/fast-scratch`, minimumBytes: scratchBytes, spillable: false },
+              { label: `${prefix}/fast-result`, minimumBytes: resultBytes, spillable: true },
+            );
+            if (pair !== null) {
+              const [scratch, result] = pair;
               this.#meter(scratch);
               this.#meter(result);
               this.#fastGrants = { scratch, result };
               return this.#finishAfterReservation(undefined);
             }
-            scratch?.close();
-            result?.close();
+          } else {
+            const whole = this.governor.tryAdmit({
+              label: `${prefix}/fixed-buffers`,
+              minimumBytes: total,
+              spillable: false,
+            });
+            if (whole !== null) {
+              let scratch: Grant | null;
+              let result: Grant | null;
+              let ok = false;
+              try {
+                scratch = this.governor.tryAdmit({
+                  label: `${prefix}/fast-scratch`,
+                  minimumBytes: 0,
+                  spillable: false,
+                });
+                result =
+                  scratch === null
+                    ? null
+                    : this.governor.tryAdmit({
+                        label: `${prefix}/fast-result`,
+                        minimumBytes: 0,
+                        spillable: true,
+                      });
+                if (
+                  scratch !== null &&
+                  result !== null &&
+                  this.governor.transferCredit(whole, scratch, scratchBytes) &&
+                  this.governor.transferCredit(whole, result, resultBytes) &&
+                  whole.held === 0
+                ) {
+                  ok = true;
+                }
+              } finally {
+                whole.close();
+              }
+              if (ok && scratch !== null && result !== null) {
+                this.#meter(scratch);
+                this.#meter(result);
+                this.#fastGrants = { scratch, result };
+                return this.#finishAfterReservation(undefined);
+              }
+              scratch?.close();
+              result?.close();
+            }
           }
         }
       }

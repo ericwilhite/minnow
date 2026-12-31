@@ -555,11 +555,152 @@ class CompareNode implements Compiled {
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const l = this.left.evaluate(batch, rows);
     const r = this.right.evaluate(batch, rows);
+    return this.#evaluateOperands(l, r, batch.length, rows);
+  }
+
+  selectTrue(batch: Batch, rows: Selection | null, out: Selection): Selection | null {
+    if (this.op !== "=" && this.op !== "<>") return null;
+    const l = this.left.evaluate(batch, rows);
+    const r = this.right.evaluate(batch, rows);
     if (constantIsNull(l) || constantIsNull(r)) {
-      (this.#null as { length: number }).length = batch.length;
+      out.count = 0;
+      return out;
+    }
+    const isFlatConst =
+      (l.form === "flat" && r.form === "constant") || (l.form === "constant" && r.form === "flat");
+    if (isFlatConst) {
+      const colVec = l.form === "flat" ? l : (r as FlatVector);
+      const litVec = l.form === "constant" ? l.value : (r as { readonly value: FlatVector }).value;
+      const a = colVec.data;
+      const b = litVec.data;
+      if (
+        a.layout === "varlen" &&
+        b.layout === "varlen" &&
+        (colVec.type.kind === "text" ||
+          colVec.type.kind === "bytes" ||
+          colVec.type.kind === "enum") &&
+        colVec.type.kind === litVec.type.kind
+      ) {
+        const cStart = b.offsets[0] ?? 0;
+        const cEnd = b.offsets[1] ?? 0;
+        const cLen = cEnd - cStart;
+        const cBytes = b.bytes;
+        const colBytes = a.bytes;
+        const colOffsets = a.offsets;
+        const validity = colVec.validity;
+        const length = batch.length;
+        const count = countIn(rows, length);
+        const target = out.rows;
+        const wantEq = this.op === "=";
+        let kept = 0;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        if (cLen === 8 && wantEq && validity === null && rows === null) {
+          const b0 = cBytes[cStart] as number;
+          const b1 = cBytes[cStart + 1] as number;
+          const b2 = cBytes[cStart + 2] as number;
+          const b3 = cBytes[cStart + 3] as number;
+          const b4 = cBytes[cStart + 4] as number;
+          const b5 = cBytes[cStart + 5] as number;
+          const b6 = cBytes[cStart + 6] as number;
+          const b7 = cBytes[cStart + 7] as number;
+          for (let i = 0; i < count; i++) {
+            const s = colOffsets[i] as number;
+            if (
+              (colOffsets[i + 1] as number) - s === 8 &&
+              colBytes[s] === b0 &&
+              colBytes[s + 7] === b7 &&
+              colBytes[s + 1] === b1 &&
+              colBytes[s + 2] === b2 &&
+              colBytes[s + 3] === b3 &&
+              colBytes[s + 4] === b4 &&
+              colBytes[s + 5] === b5 &&
+              colBytes[s + 6] === b6
+            ) {
+              target[kept++] = i;
+            }
+          }
+          out.count = kept;
+          return out;
+        }
+        const dense = rows === null;
+        const active = rows === null ? IDENTITY : rows.rows;
+        const c0 = cLen > 0 ? (cBytes[cStart] as number) : 0;
+        const cLast = cLen > 1 ? (cBytes[cEnd - 1] as number) : 0;
+        for (let k = 0; k < count; k++) {
+          const i = dense ? k : (active[k] as number);
+          if (validity !== null && ((validity[i >>> 5] as number) & (1 << (i & 31))) === 0)
+            continue;
+          const s = colOffsets[i] as number;
+          const e = colOffsets[i + 1] as number;
+          let eq = e - s === cLen;
+          if (eq && cLen > 0) {
+            if (colBytes[s] !== c0 || (cLen > 1 && colBytes[e - 1] !== cLast)) {
+              eq = false;
+            } else {
+              for (let j = 1; j < cLen - 1; j++) {
+                if (colBytes[s + j] !== cBytes[cStart + j]) {
+                  eq = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (eq === wantEq) target[kept++] = i;
+        }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+        out.count = kept;
+        return out;
+      }
+    }
+    // Already evaluated `l` and `r`: finish directly without re-evaluating operands.
+    const value = this.#evaluateOperands(l, r, batch.length, rows);
+    const count = rows === null ? batch.length : rows.count;
+    const target = out.rows;
+    let kept = 0;
+    if (value.form === "flat") {
+      const values = (value.data as { values: Uint8Array }).values;
+      const validity = value.validity;
+      if (rows === null) {
+        if (validity === null) {
+          for (let i = 0; i < count; i++) {
+            target[kept] = i;
+            kept += values[i] ?? 0;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
+              target[kept] = i;
+              kept += values[i] ?? 0;
+            }
+          }
+        }
+      } else {
+        const source = rows.rows;
+        for (let k = 0; k < count; k++) {
+          const i = source[k] ?? 0;
+          if (validity === null || ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0) {
+            target[kept] = i;
+            kept += values[i] ?? 0;
+          }
+        }
+      }
+    } else if (value.form === "constant") {
+      const truth =
+        (value.value.validity === null || ((value.value.validity[0] ?? 0) & 1) !== 0) &&
+        (value.value.data as { values: Uint8Array }).values[0] === 1;
+      if (truth) {
+        for (let k = 0; k < count; k++) target[kept++] = rows === null ? k : (rows.rows[k] ?? 0);
+      }
+    }
+    out.count = kept;
+    return out;
+  }
+
+  #evaluateOperands(l: Vector, r: Vector, length: number, rows: Selection | null): Vector {
+    if (constantIsNull(l) || constantIsNull(r)) {
+      (this.#null as { length: number }).length = length;
       return this.#null;
     }
-    const length = batch.length;
     const active = rowsIn(rows);
     const count = countIn(rows, length);
     const out = (this.#out.data as { values: Uint8Array }).values;

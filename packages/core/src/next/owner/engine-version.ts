@@ -4,4 +4,4 @@
  * "Version skew"). A pre-release has the number of its release, so tabs never move the database
  * between the two. `scripts/version.mts` writes it and checks it.
  */
-export const ENGINE_VERSION = 1_000_000;
+export const ENGINE_VERSION = 1_000_001;

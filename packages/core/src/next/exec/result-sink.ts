@@ -83,7 +83,7 @@ export class ResultSink implements Operator {
   readonly #clock: TaskClock;
   readonly #onRefuse: ((needed: number, available: number) => never) | undefined;
   #zeroSent = 0;
-  readonly #dictionaries: ResultDictionaries;
+  #dictionaries: ResultDictionaries | null = null;
   #dictionaryPlan: DictionaryPlan | null = null;
   #abort: AbortController | null = null;
   #aborted = false;
@@ -92,7 +92,7 @@ export class ResultSink implements Operator {
   readonly #ownedAllocations = new Set<ResultBuffers>();
   readonly #creditWaiters = new Set<() => void>();
   readonly #metadataBytes: number;
-  readonly #rowsPerFrame: number;
+  #rowsPerFrame = 0;
   #target: number;
   #batch: Batch | null = null;
   #transfer: Transfer | null = null;
@@ -112,7 +112,6 @@ export class ResultSink implements Operator {
     options: ResultSinkOptions = {},
   ) {
     this.#requiresLsn = requiresLsn;
-    this.#dictionaries = new ResultDictionaries(grant);
     this.deferEnd = options.deferEnd ?? false;
     this.#maxRows = options.maxRows ?? null;
     this.#clock = clockFor(options.now);
@@ -121,15 +120,24 @@ export class ResultSink implements Operator {
       throw new TypeError("positive result frame row limit required");
     this.#metadataBytes = resultFrameMetadataBytes(types.length);
     this.#target = Math.min(RESULT_FRAME_TARGET_BYTES, channel.windowBytes);
+  }
+
+  #getDictionaries(): ResultDictionaries {
+    return (this.#dictionaries ??= new ResultDictionaries(this.grant));
+  }
+
+  #getRowsPerFrame(): number {
+    if (this.#rowsPerFrame > 0) return this.#rowsPerFrame;
     let rows = 1;
     const maximum = Math.min(BATCH_ROWS, this.#maxRows ?? BATCH_ROWS);
     while (2 * rows <= maximum) rows *= 2;
     for (;;) {
-      const fits = columnStoreFixedBytes(types, rows, 64) <= this.#target;
+      const fits = columnStoreFixedBytes(this.types, rows, 64) <= this.#target;
       if (fits || rows === 1) break;
       rows /= 2;
     }
     this.#rowsPerFrame = rows;
+    return rows;
   }
 
   get requiresLsn(): number {
@@ -150,7 +158,7 @@ export class ResultSink implements Operator {
       const free = () => this.grant.held - this.grant.allocated - this.grant.loaned;
       // What names the dictionaries sent before lies in the same room, admitted for this row alone.
       // They are sent once more if they come again.
-      if (free() < bytes && this.#frames.size === 0) this.#dictionaries.close();
+      if (free() < bytes && this.#frames.size === 0) this.#dictionaries?.close();
       if (free() >= bytes) {
         const owned = new ResultBuffers(this.grant, bytes, () =>
           this.#ownedAllocations.delete(owned),
@@ -190,7 +198,7 @@ export class ResultSink implements Operator {
   /** Stable per-stream admission used by a direct terminal source before output reservation. */
   admitDictionary(dictionary: FlatVector): boolean {
     this.#check();
-    return this.#dictionaries.admit(dictionary) !== null;
+    return this.#getDictionaries().admit(dictionary) !== null;
   }
 
   get rowCount(): number {
@@ -213,7 +221,7 @@ export class ResultSink implements Operator {
       await abortable(this.#credit(), this.#abortSignal());
     }
     this.#check();
-    this.#dictionaries.close();
+    this.#dictionaries?.close();
     if (this.grant.allocated !== 0 || this.grant.loaned !== 0)
       throw new TypeError("Result budget retained buffers at handoff");
   }
@@ -292,7 +300,16 @@ export class ResultSink implements Operator {
     this.#transfer = transfer ?? null;
     this.#at = 0;
     try {
-      this.#dictionaryPlan = this.#dictionaries.plan(this.types, batch.columns, count);
+      let hasDict = false;
+      for (const column of batch.columns) {
+        if (column.form === "dictionary") {
+          hasDict = true;
+          break;
+        }
+      }
+      this.#dictionaryPlan = hasDict
+        ? this.#getDictionaries().plan(this.types, batch.columns, count)
+        : null;
       return this.#drain();
     } catch (error) {
       this.abort(error);
@@ -373,7 +390,7 @@ export class ResultSink implements Operator {
   }
 
   #finishFrames(): void {
-    this.#dictionaries.close();
+    this.#dictionaries?.close();
     this.#finished = true;
     if (!this.deferEnd) this.complete();
   }
@@ -386,7 +403,7 @@ export class ResultSink implements Operator {
       this.#abort?.abort(reason);
     }
     this.#releaseInput();
-    this.#dictionaries.close();
+    this.#dictionaries?.close();
     for (const wake of this.#creditWaiters) wake();
     this.#creditWaiters.clear();
     if (this.#pending !== null) this.#free(this.#pending);
@@ -452,9 +469,10 @@ export class ResultSink implements Operator {
           const flat = { form, length, validity, data };
           return this.#dictionaryPlan === null
             ? flat
-            : this.#dictionaries.wire(this.#dictionaryPlan, flat, c);
+            : this.#getDictionaries().wire(this.#dictionaryPlan, flat, c);
         });
-      if (this.#dictionaryPlan !== null) this.#dictionaries.publish(this.#dictionaryPlan, frame);
+      if (this.#dictionaryPlan !== null)
+        this.#getDictionaries().publish(this.#dictionaryPlan, frame);
       return this.channel.offer({
         payload: {
           rowCount: rows,
@@ -474,19 +492,21 @@ export class ResultSink implements Operator {
    * The whole frame must fit the normal byte/row limits. Otherwise use the copying splitter.
    */
   #offerOwned(batch: Batch): PushResult | null {
+    if (this.#maxRows !== null && batch.length > this.#maxRows) return null;
     const plan = this.#dictionaryPlan;
-    if (plan === null || (this.#maxRows !== null && batch.length > this.#maxRows)) return null;
-    const columns = ownedResultColumns(batch, plan.ids, this.#transfer, this.grant);
+    const columns = ownedResultColumns(batch, plan?.ids ?? null, this.#transfer, this.grant);
     if (columns === null) return null;
-    const copies = plan.columns.filter((_, c) => columns[c] === null);
-    const types = plan.types.filter((_, c) => columns[c] === null);
+    const srcColumns = plan?.columns ?? batch.columns;
+    const srcTypes = plan?.types ?? this.types;
+    const copies = srcColumns.filter((_, c) => columns[c] === null);
+    const types = srcTypes.filter((_, c) => columns[c] === null);
     const frame = this.#make(2 ** Math.ceil(Math.log2(batch.length)), types);
     const frameStore = frame.store;
     if (frameStore === null) throw new TypeError("Missing result frame store");
     try {
       if (
         !frame.metadata ||
-        !this.#dictionaries.stage(plan, frame) ||
+        (plan !== null && !this.#getDictionaries().stage(plan, frame)) ||
         (copies.length > 0 && frameStore.append(copies, null, 0, batch.length) !== batch.length)
       ) {
         this.#free(frame);
@@ -496,7 +516,8 @@ export class ResultSink implements Operator {
       frame.columns = columns.map((column, c) => {
         if (column !== null) return column;
         const { form, length, validity, data } = frameStore.chunk(copied++, 0);
-        return this.#dictionaries.wire(plan, { form, length, validity, data }, c);
+        const flat = { form, length, validity, data };
+        return plan === null ? flat : this.#getDictionaries().wire(plan, flat, c);
       });
       const bytes = frameByteLength({
         rowCount: batch.length,
@@ -551,7 +572,7 @@ export class ResultSink implements Operator {
     }
     const input = this.#dictionaryPlan?.columns ?? batch.columns;
     const stage = (frame: FrameStore) =>
-      this.#dictionaryPlan === null || this.#dictionaries.stage(this.#dictionaryPlan, frame);
+      this.#dictionaryPlan === null || this.#getDictionaries().stage(this.#dictionaryPlan, frame);
     const count = batch.selection?.count ?? batch.length;
     const resolved = resolvePackColumns(input);
     const selection = batch.selection?.rows ?? null;
@@ -565,7 +586,7 @@ export class ResultSink implements Operator {
         const remaining = count - this.#at;
         const maxRows = Math.min(remaining, this.#maxRows ?? BATCH_ROWS);
         const dictNeeded =
-          this.#dictionaryPlan === null ? 0 : this.#dictionaries.needed(this.#dictionaryPlan);
+          this.#dictionaryPlan === null ? 0 : this.#getDictionaries().needed(this.#dictionaryPlan);
         const targetPayload = Math.max(0, this.#target - dictNeeded);
         let plan = planPackedFrame(resolved, selection, this.#at, maxRows, targetPayload);
         let total = this.#metadataBytes + dictNeeded + plan.payloadBytes;
@@ -609,7 +630,7 @@ export class ResultSink implements Operator {
               frame.columns =
                 dictPlan === null
                   ? flats
-                  : flats.map((flat, c) => this.#dictionaries.wire(dictPlan, flat, c));
+                  : flats.map((flat, c) => this.#getDictionaries().wire(dictPlan, flat, c));
               this.#at += plan.rows;
               this.#rows += plan.rows;
               if (this.#offer(frame, plan.rows) === "blocked") {
@@ -631,12 +652,13 @@ export class ResultSink implements Operator {
         }
       }
       const remaining = count - this.#at;
+      const rowsPerFrame = this.#getRowsPerFrame();
       let capacity =
         remaining === 1
           ? 1
-          : remaining < this.#rowsPerFrame
-            ? Math.min(this.#rowsPerFrame, 1 << (32 - Math.clz32(remaining - 1)))
-            : this.#rowsPerFrame;
+          : remaining < rowsPerFrame
+            ? Math.min(rowsPerFrame, 1 << (32 - Math.clz32(remaining - 1)))
+            : rowsPerFrame;
       let frame = this.#make(capacity);
       const appendFrame = (target: FrameStore, rows: number): number => {
         if (target.store === null) throw new TypeError("Missing result frame store");
@@ -680,7 +702,7 @@ export class ResultSink implements Operator {
         let needed =
           pendingStore.appendNeed(input, row) + (frame.metadata ? 0 : this.#metadataBytes);
         if (this.#dictionaryPlan !== null && frame.extraBytes === 0)
-          needed += this.#dictionaries.needed(this.#dictionaryPlan);
+          needed += this.#getDictionaries().needed(this.#dictionaryPlan);
         // An empty store may not yet have observed numeric input tiers. Allow fixed-width
         // promotions, and charge any wide decimal coefficient copied into its one row.
         needed += 32 * this.types.length;
@@ -781,7 +803,7 @@ export class ResultSink implements Operator {
 
   #releaseInput(): void {
     this.#batch = null;
-    if (this.#dictionaryPlan !== null) this.#dictionaries.abandon(this.#dictionaryPlan);
+    if (this.#dictionaryPlan !== null) this.#getDictionaries().abandon(this.#dictionaryPlan);
     this.#dictionaryPlan = null;
     const transfer = this.#transfer;
     this.#transfer = null;

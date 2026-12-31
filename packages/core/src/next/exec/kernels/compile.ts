@@ -177,6 +177,7 @@ export type CallResolver = (
 ) => ReturnType<typeof bindCall>;
 
 class ColumnNode implements Compiled {
+  readonly infallible = true as const;
   constructor(
     readonly type: PhysicalType,
     readonly index: number,
@@ -199,6 +200,7 @@ class RetypeNode implements Compiled {
 }
 
 class ConstantNode implements Compiled {
+  readonly infallible = true as const;
   readonly #vector: { form: "constant"; type: PhysicalType; length: number; value: FlatVector };
   constructor(
     readonly type: PhysicalType,
@@ -954,6 +956,10 @@ export function selectTrue(
   rows: Selection | null,
   out: Selection,
 ): Selection {
+  if (predicate.selectTrue !== undefined) {
+    const direct = predicate.selectTrue(batch, rows, out);
+    if (direct !== null) return direct;
+  }
   const value = predicate.evaluate(batch, rows);
   const count = rows === null ? batch.length : rows.count;
   let kept = 0;

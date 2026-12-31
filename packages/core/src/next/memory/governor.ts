@@ -481,6 +481,11 @@ export interface MemoryGovernor {
    * jumps a queued admission or loan and never asks other grants to reclaim.
    */
   tryAdmit(options: Omit<AdmitOptions, "signal">): Grant | null;
+  /** Atomic fast-path pair admission (equivalent to admitting total and splitting credit). */
+  tryAdmitPair?(
+    first: Omit<AdmitOptions, "signal">,
+    second: Omit<AdmitOptions, "signal">,
+  ): readonly [Grant, Grant] | null;
   /**
    * Checks holder growth (`holdsCredit`) as an admission would, before a facade serves it from
    * credit of its own: the holder-chain invariant and, in test builds, that it reports what it
@@ -5221,6 +5226,30 @@ export class Governor implements MemoryGovernor {
     this.#grants.add(grant);
     grant.held += options.minimumBytes;
     return grant;
+  }
+
+  tryAdmitPair(
+    first: Omit<AdmitOptions, "signal">,
+    second: Omit<AdmitOptions, "signal">,
+  ): readonly [Grant, Grant] | null {
+    this.assertMutable();
+    if (first.holdsCredit !== undefined) this.#checkHolder(first, first.holdsCredit);
+    if (second.holdsCredit !== undefined) this.#checkHolder(second, second.holdsCredit);
+    const total = first.minimumBytes + second.minimumBytes;
+    if (total > this.capBytes - this.reserveBytes)
+      throw this.#refusal(first.label, total, false, this.capBytes - this.reserveBytes);
+    if (this.#draining || this.queued) return null;
+    if (!this.#room(total, false)) return null;
+    this.#take(total);
+    this.#observeGrant(first.label, "tryAdmit", first.minimumBytes);
+    this.#observeGrant(second.label, "tryAdmit", second.minimumBytes);
+    const g1 = new GrantImpl(this, first.label, first.spillable);
+    const g2 = new GrantImpl(this, second.label, second.spillable);
+    this.#grants.add(g1);
+    this.#grants.add(g2);
+    g1.held += first.minimumBytes;
+    g2.held += second.minimumBytes;
+    return [g1, g2];
   }
 
   async lend(grant: GrantImpl, bytes: number, signal?: AbortSignal): Promise<void> {

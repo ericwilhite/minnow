@@ -238,23 +238,33 @@ export function catalogChangeByteLength(change: LoggedChange): number {
   return HEADER_BYTES + size;
 }
 export function writeCatalogChange(out: ByteSink, change: LoggedChange): void {
-  catalogChangeByteLength(change);
-  out.u32(grammar.changeMagic);
-  out.u16(grammar.version);
-  out.u16(0);
-  out.u32(HEADER_BYTES);
-  out.u32(grammar.expressionDialect);
-  writeCatalogRecord(out, "change", change);
+  writeCatalogRecord(
+    out,
+    "change",
+    change,
+    CATALOG_RECORD_BYTES,
+    "Catalog change exceeds its4MiB limit",
+    () => {
+      out.u32(grammar.changeMagic);
+      out.u16(grammar.version);
+      out.u16(0);
+      out.u32(HEADER_BYTES);
+      out.u32(grammar.expressionDialect);
+    },
+  );
 }
 export function encodeCatalogChange(change: LoggedChange, allocator?: BufferAllocator): Uint8Array {
-  check(
-    catalogRecordSize("change", change) <= CATALOG_RECORD_BYTES,
-    "Catalog change exceeds its4MiB limit",
-  );
   const first = header(grammar.changeMagic);
   try {
     // Transfer the exact allocation to the WAL caller; it releases through its allocator.
-    return encodeCatalogRecord("change", change, allocator, first.bytes).bytes;
+    return encodeCatalogRecord(
+      "change",
+      change,
+      allocator,
+      first.bytes,
+      CATALOG_RECORD_BYTES,
+      "Catalog change exceeds its4MiB limit",
+    ).bytes;
   } finally {
     first.close();
   }

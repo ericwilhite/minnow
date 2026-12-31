@@ -43,11 +43,11 @@ export function writeStepMinimum(
       groupBytes = 0;
     for (const def of catalog.tables) {
       largest = Math.max(largest, 512 + def.columns.length * 512);
-      yield;
+      if (taskClock.due()) yield;
     }
     for (const table of state.root.tables) {
       largest = Math.max(largest, table.groups.length, table.statistics?.length ?? 0);
-      yield;
+      if (taskClock.due()) yield;
     }
     for (const view of state.tables.values()) {
       // A fold may add several groups; deletion updates may copy every directory chunk.
@@ -57,15 +57,21 @@ export function writeStepMinimum(
       );
       for (let group = 0; group < view.groups.count; group++) {
         largest = Math.max(largest, view.groups.root(group).length);
-        yield;
+        if (taskClock.due()) yield;
       }
       for (const memtable of view.memtables) {
-        if (memtable.rowCount > 0 && memtable.published === null)
-          groupBytes = Math.max(
-            groupBytes,
-            groupWriterMinimum(yield* nativeGroupOptions(memtable)),
-          );
-        yield;
+        if (memtable.rowCount > 0 && memtable.published === null) {
+          // Step `nativeGroupOptions` manually: it yields per column chunk, so `yield*` would
+          // force a task turn per chunk even when `taskClock.due()` is false.
+          const options = nativeGroupOptions(memtable);
+          let next = options.next();
+          while (!next.done) {
+            if (taskClock.due()) yield;
+            next = options.next();
+          }
+          groupBytes = Math.max(groupBytes, groupWriterMinimum(next.value));
+        }
+        if (taskClock.due()) yield;
       }
       const definition = catalog.table(view.tableId);
       largest = Math.max(largest, 512 + (definition?.columns.length ?? 0) * 512);
@@ -84,7 +90,7 @@ export function writeStepMinimum(
           }
           mergeBytes = Math.max(mergeBytes, mergeInputBytes(ref));
           keyBytes = Math.max(keyBytes, runKeyBytes(ref));
-          yield;
+          if (taskClock.due()) yield;
         }
         for (const memtable of view.memtables) {
           pending++; // A delta run, in addition to any already published staged runs.
@@ -97,16 +103,16 @@ export function writeStepMinimum(
             }
             mergeBytes = Math.max(mergeBytes, mergeInputBytes(ref));
             keyBytes = Math.max(keyBytes, runKeyBytes(ref));
-            yield;
+            if (taskClock.due()) yield;
           }
-          yield;
+          if (taskClock.due()) yield;
         }
         runs = Math.max(runs, refs.length + pending);
         // One lookup opens one run at a time; a merge opens its inputs together, up to its bound.
         runMetadata = Math.max(runMetadata, largestRun, Math.min(missing, mergeReaders));
-        yield;
+        if (taskClock.due()) yield;
       }
-      yield;
+      if (taskClock.due()) yield;
     }
     return {
       metadata: Math.max(
@@ -135,12 +141,10 @@ export function writeStepMinimum(
   }
   const work = calculate();
   const advance = (): MaybePromise<WriteStepMinimum> => {
-    for (;;) {
-      check();
-      const step = work.next();
-      if (step.done) return step.value;
-      if (taskClock.due()) return yieldTask().then(advance);
-    }
+    check();
+    const step = work.next();
+    if (step.done) return step.value;
+    return yieldTask().then(advance);
   };
   return advance();
 }

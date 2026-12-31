@@ -73,9 +73,7 @@ it.each(seedsFor("next-source-midscan-lifetime", [0xb748, 0xb749]))(
               if (got instanceof Promise) throw new Error("Expected native synchronous table");
               for (const segment of got.segments)
                 if (segment.kind === "memory") {
-                  const chunk = segment.chunk.bind(segment);
-                  segment.chunk = async (...args) => {
-                    const result = await chunk(...args);
+                  const onRead = async () => {
                     if (!seen && reads++ === pauseColumn) {
                       seen = true;
                       const memtable = (segment as unknown as { memtable: Memtable }).memtable;
@@ -132,8 +130,21 @@ it.each(seedsFor("next-source-midscan-lifetime", [0xb748, 0xb749]))(
                       }
                     }
                     transitioned ||= seen;
+                  };
+                  const chunk = segment.chunk.bind(segment);
+                  segment.chunk = async (...args) => {
+                    const result = await chunk(...args);
+                    await onRead();
                     return result;
                   };
+                  if (segment.portableChunk !== undefined) {
+                    const portable = segment.portableChunk.bind(segment);
+                    segment.portableChunk = async (...args) => {
+                      const result = await portable(...args);
+                      await onRead();
+                      return result;
+                    };
+                  }
                 }
               return got;
             };

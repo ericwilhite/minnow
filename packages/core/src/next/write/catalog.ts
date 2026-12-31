@@ -284,8 +284,10 @@ export class Catalog implements CatalogView {
     });
     const next = logged.reduce<Catalog>((catalog, entry) => catalog.#apply(entry, version), this);
     try {
-      validateStoredCatalog(next.#data());
-      validateRelationalCatalog(next.#data());
+      const nextData = next.#data();
+      const unchangedTables = new Set<TableDef>(this.tables);
+      validateStoredCatalog(nextData, unchangedTables);
+      validateRelationalCatalog(nextData);
     } catch (error) {
       if (error instanceof StoreCorruptionError) throw new CatalogChangeError(error.message);
       throw error;
@@ -1367,7 +1369,7 @@ function enumLabelCount(value: unknown): number {
 }
 
 /** Validate the complete stored graph, never a transient drop/recreate during ALTER replay. */
-function validateStoredCatalog(data: CatalogData): void {
+function validateStoredCatalog(data: CatalogData, knownValidTables?: ReadonlySet<TableDef>): void {
   const check = (ok: boolean, message: string) => {
     if (!ok) throw new StoreCorruptionError(message);
   };
@@ -1390,130 +1392,192 @@ function validateStoredCatalog(data: CatalogData): void {
     }
   };
   ids(data.tables, data.counters.nextTableId, "table");
-  ids(
-    data.tables.flatMap((t) => t.columns),
-    data.counters.nextColumnId,
-    "column",
-  );
-  ids(
-    data.tables.flatMap((t) => t.indexes),
-    data.counters.nextIndexId,
-    "index",
-  );
-  ids(
-    data.tables.flatMap((t) => [...t.checks, ...t.foreignKeys]),
-    data.counters.nextConstraintId,
-    "constraint",
-  );
+  {
+    const seenColumns = new Set<number>();
+    const seenIndexes = new Set<number>();
+    const seenConstraints = new Set<number>();
+    const colCounter = data.counters.nextColumnId;
+    const idxCounter = data.counters.nextIndexId;
+    const conCounter = data.counters.nextConstraintId;
+    for (const table of data.tables) {
+      for (const value of table.columns) {
+        check(
+          value.id > 0 && value.id < colCounter && !seenColumns.has(value.id),
+          "Invalid/duplicate stored column id",
+        );
+        seenColumns.add(value.id);
+      }
+      for (const value of table.indexes) {
+        check(
+          value.id > 0 && value.id < idxCounter && !seenIndexes.has(value.id),
+          "Invalid/duplicate stored index id",
+        );
+        seenIndexes.add(value.id);
+      }
+      for (const value of table.checks) {
+        check(
+          value.id > 0 && value.id < conCounter && !seenConstraints.has(value.id),
+          "Invalid/duplicate stored constraint id",
+        );
+        seenConstraints.add(value.id);
+      }
+      for (const value of table.foreignKeys) {
+        check(
+          value.id > 0 && value.id < conCounter && !seenConstraints.has(value.id),
+          "Invalid/duplicate stored constraint id",
+        );
+        seenConstraints.add(value.id);
+      }
+    }
+    check(colCounter >= 1 && colCounter <= RESERVED_TABLE_IDS, "Invalid stored column counter");
+    check(idxCounter >= 1 && idxCounter <= RESERVED_TABLE_IDS, "Invalid stored index counter");
+    check(conCounter >= 1 && conCounter <= RESERVED_TABLE_IDS, "Invalid stored constraint counter");
+  }
   ids(data.sequences, data.counters.nextSequenceId, "sequence");
   ids(data.views, data.counters.nextViewId, "view");
   ids(data.types, data.counters.nextTypeId, "type");
   ids(data.fts, data.counters.nextFtsId, "FTS");
   ids(data.triggers, data.counters.nextTriggerId, "trigger");
   for (const trigger of data.triggers)
-    for (const body of trigger.statements)
-      for (const ref of [...body.bindings, ...body.columns]) validateCatalogType(ref.type);
-  validateTriggerCatalog(data);
-  const bindings = new Set<string>();
-  let previousFtsId = 0;
-  for (const def of data.fts) {
-    validateFtsDef(def);
-    const key = `${String(def.tableId)}:${String(def.columnId)}`;
-    check(
-      def.id > previousFtsId &&
-        !bindings.has(key) &&
-        data.tables.some(
-          (table) => table.id === def.tableId && table.columns.some((c) => c.id === def.columnId),
-        ),
-      "Invalid stored FTS order or column binding",
-    );
-    previousFtsId = def.id;
-    bindings.add(key);
+    for (const body of trigger.statements) {
+      for (const ref of body.bindings) validateCatalogType(ref.type);
+      for (const ref of body.columns) validateCatalogType(ref.type);
+    }
+  if (data.triggers.length > 0) validateTriggerCatalog(data);
+  if (data.fts.length > 0) {
+    const bindings = new Set<string>();
+    let previousFtsId = 0;
+    for (const def of data.fts) {
+      validateFtsDef(def);
+      const key = `${String(def.tableId)}:${String(def.columnId)}`;
+      check(
+        def.id > previousFtsId &&
+          !bindings.has(key) &&
+          data.tables.some(
+            (table) => table.id === def.tableId && table.columns.some((c) => c.id === def.columnId),
+          ),
+        "Invalid stored FTS order or column binding",
+      );
+      previousFtsId = def.id;
+      bindings.add(key);
+    }
   }
-  names([...data.tables, ...data.views]);
-  names(data.sequences);
-  names(data.types);
-  const tables = new Map(data.tables.map((t) => [t.id, t]));
-  const sequences = new Set(data.sequences.map((s) => s.id));
+  {
+    const seen = new Set<string>();
+    for (const table of data.tables) {
+      check(!seen.has(table.name), "Duplicate stored catalog name");
+      seen.add(table.name);
+    }
+    for (const view of data.views) {
+      check(!seen.has(view.name), "Duplicate stored catalog name");
+      seen.add(view.name);
+    }
+  }
+  if (data.sequences.length > 0) names(data.sequences);
+  if (data.types.length > 0) names(data.types);
+  const tables = new Map<number, TableDef>();
+  for (const table of data.tables) tables.set(table.id, table);
+  const sequences = data.sequences.length > 0 ? new Set(data.sequences.map((s) => s.id)) : null;
   for (const table of data.tables) {
-    validateStoredTable(table);
-    check(table.schemaVersion > 0, "Invalid stored schema version");
-    names(table.columns);
-    names(table.indexes);
-    names([...table.foreignKeys, ...table.checks]);
-    const columns = new Set(table.columns.map((c) => c.id));
+    const knownTable = knownValidTables?.has(table) === true;
+    let columns: Set<number> | null = null;
+    if (!knownTable) {
+      validateStoredTable(table);
+      check(table.schemaVersion > 0, "Invalid stored schema version");
+      names(table.columns);
+      names(table.indexes);
+      if (table.foreignKeys.length > 0 || table.checks.length > 0) {
+        const seen = new Set<string>();
+        for (const fk of table.foreignKeys) {
+          check(!seen.has(fk.name), "Duplicate stored catalog name");
+          seen.add(fk.name);
+        }
+        for (const condition of table.checks) {
+          check(!seen.has(condition.name), "Duplicate stored catalog name");
+          seen.add(condition.name);
+        }
+      }
+      const tableColumns = new Set<number>();
+      for (const column of table.columns) tableColumns.add(column.id);
+      columns = tableColumns;
+      for (const index of table.indexes)
+        check(
+          index.tableId === table.id &&
+            index.columnIds.length > 0 &&
+            index.columnIds.every((id) => tableColumns.has(id)),
+          "Invalid stored index references",
+        );
+      check(
+        table.primaryKey === null ||
+          table.indexes.some((i) => i.id === table.primaryKey && i.unique && i.role === "primary"),
+        "Missing stored primary key",
+      );
+      for (const condition of table.checks)
+        check(
+          condition.columnIds.every((id) => tableColumns.has(id)),
+          "Invalid stored check dependency",
+        );
+    }
     for (const column of table.columns)
-      check(
-        column.identitySequence === null || sequences.has(column.identitySequence),
-        "Missing stored identity sequence",
-      );
-    for (const index of table.indexes)
-      check(
-        index.tableId === table.id &&
-          index.columnIds.length > 0 &&
-          index.columnIds.every((id) => columns.has(id)),
-        "Invalid stored index references",
-      );
-    check(
-      table.primaryKey === null ||
-        table.indexes.some((i) => i.id === table.primaryKey && i.unique && i.role === "primary"),
-      "Missing stored primary key",
-    );
-    for (const condition of table.checks)
-      check(
-        condition.columnIds.every((id) => columns.has(id)),
-        "Invalid stored check dependency",
-      );
-    for (const fk of table.foreignKeys) {
-      const parentTable = tables.get(fk.parentTableId);
-      const parent = parentTable?.indexes.find((i) => i.id === fk.parentIndexId);
-      check(
-        fk.columnIds.length > 0 && fk.columnIds.every((id) => columns.has(id)),
-        "Invalid stored foreign-key columns",
-      );
-      // Informational relationships survive the deliberate drop of their parent (shipped contract).
-      // An id outside the allocated namespace was never a valid parent, even informationally.
-      check(
-        fk.parentTableId < data.counters.nextTableId &&
-          fk.parentIndexId < data.counters.nextIndexId,
-        "Unknown stored foreign-key identity",
-      );
-      if (fk.enforced || parentTable !== undefined)
+      if (column.identitySequence !== null)
+        check(sequences?.has(column.identitySequence) === true, "Missing stored identity sequence");
+    if (table.foreignKeys.length > 0) {
+      let fkColumns = columns;
+      if (fkColumns === null) {
+        fkColumns = new Set<number>();
+        for (const column of table.columns) fkColumns.add(column.id);
+      }
+      for (const fk of table.foreignKeys) {
+        const parentTable = tables.get(fk.parentTableId);
+        const parent = parentTable?.indexes.find((i) => i.id === fk.parentIndexId);
         check(
-          parent !== undefined &&
-            parent.unique &&
-            parent.columnIds.length === fk.columnIds.length &&
-            parent.columnIds.every((id, position) => {
-              const p = parentTable?.columns.find((c) => c.id === id);
-              const c = table.columns.find((c) => c.id === fk.columnIds[position]);
-              return p !== undefined && c !== undefined && samePhysicalType(p.type, c.type);
-            }),
-          "Invalid stored foreign-key references",
+          fk.columnIds.length > 0 && fk.columnIds.every((id) => fkColumns.has(id)),
+          "Invalid stored foreign-key columns",
         );
-      if (
-        fk.parentName !== undefined ||
-        fk.parentColumnNames !== undefined ||
-        parentTable === undefined
-      )
+        // Informational relationships survive the deliberate drop of their parent (shipped contract).
+        // An id outside the allocated namespace was never a valid parent, even informationally.
         check(
-          !fk.enforced &&
-            typeof fk.parentName === "string" &&
-            fk.parentName.length > 0 &&
-            Array.isArray(fk.parentColumnNames) &&
-            fk.parentColumnNames.length === fk.columnIds.length &&
-            fk.parentColumnNames.every((name) => typeof name === "string" && name.length > 0) &&
-            new Set(fk.parentColumnNames).size === fk.parentColumnNames.length,
-          "Invalid stored informational target names",
+          fk.parentTableId < data.counters.nextTableId &&
+            fk.parentIndexId < data.counters.nextIndexId,
+          "Unknown stored foreign-key identity",
         );
-      const support = table.indexes.find((i) => i.id === fk.supportIndexId);
-      check(!fk.enforced || support !== undefined, "Missing stored foreign-key support index");
-      check(
-        fk.supportIndexId === null ||
-          (support !== undefined &&
-            support.columnIds.length >= fk.columnIds.length &&
-            fk.columnIds.every((id, position) => support.columnIds[position] === id)),
-        "Invalid stored foreign-key support columns",
-      );
+        if (fk.enforced || parentTable !== undefined)
+          check(
+            parent !== undefined &&
+              parent.unique &&
+              parent.columnIds.length === fk.columnIds.length &&
+              parent.columnIds.every((id, position) => {
+                const p = parentTable?.columns.find((c) => c.id === id);
+                const c = table.columns.find((c) => c.id === fk.columnIds[position]);
+                return p !== undefined && c !== undefined && samePhysicalType(p.type, c.type);
+              }),
+            "Invalid stored foreign-key references",
+          );
+        if (
+          fk.parentName !== undefined ||
+          fk.parentColumnNames !== undefined ||
+          parentTable === undefined
+        )
+          check(
+            !fk.enforced &&
+              typeof fk.parentName === "string" &&
+              fk.parentName.length > 0 &&
+              Array.isArray(fk.parentColumnNames) &&
+              fk.parentColumnNames.length === fk.columnIds.length &&
+              fk.parentColumnNames.every((name) => typeof name === "string" && name.length > 0) &&
+              new Set(fk.parentColumnNames).size === fk.parentColumnNames.length,
+            "Invalid stored informational target names",
+          );
+        const support = table.indexes.find((i) => i.id === fk.supportIndexId);
+        check(!fk.enforced || support !== undefined, "Missing stored foreign-key support index");
+        check(
+          fk.supportIndexId === null ||
+            (support !== undefined &&
+              support.columnIds.length >= fk.columnIds.length &&
+              fk.columnIds.every((id, position) => support.columnIds[position] === id)),
+          "Invalid stored foreign-key support columns",
+        );
+      }
     }
   }
   for (const sequence of data.sequences) {

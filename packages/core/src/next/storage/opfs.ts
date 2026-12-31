@@ -579,13 +579,6 @@ async function snapshotFile(
   }
   if (handle.getFile === undefined) return "raw";
   const file = await handle.getFile();
-  const slices = (step: number, length: number): Promise<Uint8Array[]> =>
-    Promise.all(
-      [0, 1].map(
-        async (slot) =>
-          new Uint8Array(await file.slice(slot * step, slot * step + length).arrayBuffer()),
-      ),
-    );
   switch (name) {
     case "root-0":
     case "root-1":
@@ -597,18 +590,31 @@ async function snapshotFile(
             : new Uint8Array(await file.arrayBuffer()),
         slots: [],
       };
-    case "epoch":
+    case "epoch": {
+      // One read covers both 40-byte identity slots (552 bytes), sparing a second Blob round trip.
+      const bytes = new Uint8Array(
+        await file.slice(0, EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES).arrayBuffer(),
+      );
       return {
         size: file.size,
         root: null,
-        slots: await slices(EPOCH_SLOT_BYTES, OWNER_IDENTITY_BYTES),
+        slots: [
+          bytes.subarray(0, OWNER_IDENTITY_BYTES),
+          bytes.subarray(EPOCH_SLOT_BYTES, EPOCH_SLOT_BYTES + OWNER_IDENTITY_BYTES),
+        ],
       };
-    case "log":
+    }
+    case "log": {
+      const bytes = new Uint8Array(await file.slice(0, 2 * LOG_HEADER_SLOT_BYTES).arrayBuffer());
       return {
         size: file.size,
         root: null,
-        slots: await slices(LOG_HEADER_SLOT_BYTES, LOG_HEADER_SLOT_BYTES),
+        slots: [
+          bytes.subarray(0, LOG_HEADER_SLOT_BYTES),
+          bytes.subarray(LOG_HEADER_SLOT_BYTES, 2 * LOG_HEADER_SLOT_BYTES),
+        ],
       };
+    }
     case "data":
       return { size: file.size, root: null, slots: [] };
   }

@@ -4,7 +4,7 @@ import { commerceEntities } from "./benchmark";
 import { newDatasetRecord } from "./worker/datasets";
 import { runHomeReads } from "./worker/home-reads";
 import { withIndexedDbReads } from "./worker/home-indexeddb";
-import { referenceQueryDefinitions } from "./worker/reference-suite";
+import { measureRead, referenceAnswer, referenceQueryDefinitions } from "./worker/reference-suite";
 import { indexedDbRequest, indexedDbTransactionDone } from "./worker/support";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -62,20 +62,49 @@ it("deletes a partially loaded IndexedDB copy on cancellation", async () => {
   expect(await indexedDB.databases()).toEqual([]);
 });
 
-it("runs the small comparison once and verifies all three raw IndexedDB queries", async () => {
+it("verifies all three raw IndexedDB queries directly and rejects indexeddb in runHomeReads", async () => {
   vi.stubGlobal("indexedDB", new IDBFactory());
   vi.stubGlobal("self", { postMessage: vi.fn() });
-  const result = await runHomeReads("test", { engine: "indexeddb", size: "small" });
-  expect(result.rows).toBe(50_000);
-  expect(result.samples).toBe(1);
-  expect(result.queries.map(({ id, sql, verified }) => [id, sql, verified])).toEqual([
-    ["q4", null, true],
-    ["q5", null, true],
-    ["q7", null, true],
-  ]);
+  await expect(runHomeReads("test", { engine: "indexeddb", size: "small" })).rejects.toThrow(
+    /engine/,
+  );
+
+  const definitions = referenceQueryDefinitions(100).filter(({ id }) =>
+    ["q4", "q5", "q7"].includes(id),
+  );
+  const tables = new Set(definitions.flatMap((query) => query.tables));
+  const entities = commerceEntities
+    .filter((entity) => tables.has(entity.name))
+    .map((entity) =>
+      entity.name === "payments" ? { ...entity, rows: (factor: number) => 600 * factor } : entity,
+    );
+  const record = newDatasetRecord(
+    {
+      scale: 0.1,
+      compression: "gzip",
+      targetBlockBytes: 1_048_576,
+      durability: "relaxed",
+      secondaryIndexes: "none",
+      engines: [],
+    },
+    entities,
+  );
+  const context = { record, entities, checkCancelled: vi.fn(), report: vi.fn() };
+  await withIndexedDbReads(context, async (prepare) => {
+    for (const query of definitions) {
+      const measurement = await measureRead(
+        () => prepare(query),
+        query,
+        referenceAnswer(query, 0.1, entities),
+        { single: true, checkCancelled: context.checkCancelled },
+      );
+      expect(measurement.supported).toBe(true);
+      expect(measurement.verified).toBe(true);
+    }
+  });
   expect(await indexedDB.databases()).toEqual([]);
 });
 
 it("rejects invalid scales before starting work", async () => {
-  await expect(runHomeReads("test", { engine: "indexeddb", size: "huge" })).rejects.toThrow(/size/);
+  await expect(runHomeReads("test", { engine: "minnow", size: "huge" })).rejects.toThrow(/size/);
 });

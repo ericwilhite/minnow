@@ -409,10 +409,24 @@ class CountAccumulator implements Accumulator {
     if (validity === null) {
       if (scalar) counts[0] = (counts[0] ?? 0) + count;
       else if (rows === IDENTITY) {
-        for (let i = 0; i < count; i++) {
-          const g = gids[i] ?? 0;
-          counts[g] = (counts[g] ?? 0) + 1;
+        /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+        let i = 0;
+        const limit = count - 3;
+        for (; i < limit; i += 4) {
+          const g0 = gids[i] as number;
+          counts[g0] = (counts[g0] as number) + 1;
+          const g1 = gids[i + 1] as number;
+          counts[g1] = (counts[g1] as number) + 1;
+          const g2 = gids[i + 2] as number;
+          counts[g2] = (counts[g2] as number) + 1;
+          const g3 = gids[i + 3] as number;
+          counts[g3] = (counts[g3] as number) + 1;
         }
+        for (; i < count; i++) {
+          const g = gids[i] as number;
+          counts[g] = (counts[g] as number) + 1;
+        }
+        /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
       } else {
         for (let k = 0; k < count; k++) {
           const g = gids[rows[k] ?? 0] ?? 0;
@@ -1479,6 +1493,76 @@ function exactSumValid(
 }
 
 /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+function sumDenseNoHas(
+  sums: Float64Array,
+  values: Float64Array,
+  gids: Int32Array,
+  rows: Uint16Array,
+  count: number,
+): number {
+  if (count === 0) return 0;
+  let k = 0;
+  if (rows === IDENTITY) {
+    const end4 = count - 3;
+    for (; k < end4; k += 4) {
+      const g0 = gids[k] as number;
+      const n0 = (sums[g0] as number) + (values[k] as number);
+      if (n0 - n0 !== 0) return k;
+      sums[g0] = n0;
+      const g1 = gids[k + 1] as number;
+      const n1 = (sums[g1] as number) + (values[k + 1] as number);
+      if (n1 - n1 !== 0) return k + 1;
+      sums[g1] = n1;
+      const g2 = gids[k + 2] as number;
+      const n2 = (sums[g2] as number) + (values[k + 2] as number);
+      if (n2 - n2 !== 0) return k + 2;
+      sums[g2] = n2;
+      const g3 = gids[k + 3] as number;
+      const n3 = (sums[g3] as number) + (values[k + 3] as number);
+      if (n3 - n3 !== 0) return k + 3;
+      sums[g3] = n3;
+    }
+    for (; k < count; k++) {
+      const g = gids[k] as number;
+      const next = (sums[g] as number) + (values[k] as number);
+      if (next - next !== 0) return k;
+      sums[g] = next;
+    }
+    return count;
+  }
+  const end4 = count - 3;
+  for (; k < end4; k += 4) {
+    const i0 = rows[k] as number;
+    const g0 = gids[i0] as number;
+    const n0 = (sums[g0] as number) + (values[i0] as number);
+    if (n0 - n0 !== 0) return k;
+    sums[g0] = n0;
+    const i1 = rows[k + 1] as number;
+    const g1 = gids[i1] as number;
+    const n1 = (sums[g1] as number) + (values[i1] as number);
+    if (n1 - n1 !== 0) return k + 1;
+    sums[g1] = n1;
+    const i2 = rows[k + 2] as number;
+    const g2 = gids[i2] as number;
+    const n2 = (sums[g2] as number) + (values[i2] as number);
+    if (n2 - n2 !== 0) return k + 2;
+    sums[g2] = n2;
+    const i3 = rows[k + 3] as number;
+    const g3 = gids[i3] as number;
+    const n3 = (sums[g3] as number) + (values[i3] as number);
+    if (n3 - n3 !== 0) return k + 3;
+    sums[g3] = n3;
+  }
+  for (; k < count; k++) {
+    const i = rows[k] as number;
+    const g = gids[i] as number;
+    const next = (sums[g] as number) + (values[i] as number);
+    if (next - next !== 0) return k;
+    sums[g] = next;
+  }
+  return count;
+}
+
 /** Float sums of grouped rows without NULLs until the first non-finite sum; returns that row. */
 function sumDense(
   sums: Float64Array,
@@ -1996,6 +2080,7 @@ class FloatSumAccumulator implements Accumulator {
     this.grow(group + 1);
     row.float64(this.#sums, group);
     const count = row.number();
+    this.#allHas = false;
     if (this.average) {
       this.#counts[group] = count;
       if (this.safeAverage) row.number();
@@ -2015,6 +2100,8 @@ class FloatSumAccumulator implements Accumulator {
   /** AVG: the count per group. SUM keeps only `#has` (1 byte a group: it stays in cache). */
   #counts: Float64Array = new Float64Array(0);
   #has: Uint8Array = new Uint8Array(0);
+  #activeGroups = 0;
+  #allHas = false;
   /**
    * AVG only: the sum of squared deviations (float8_accum's Sxx, Youngs–Cramer). AVG does not
    * output it, but PostgreSQL raises 22003 when it overflows from finite inputs.
@@ -2036,6 +2123,10 @@ class FloatSumAccumulator implements Accumulator {
     this.#memory = new Charged(charge);
   }
   grow(groups: number): void {
+    if (groups > this.#activeGroups) {
+      this.#activeGroups = groups;
+      this.#allHas = false;
+    }
     const before = this.#sums.length;
     if (groups <= before) return;
     let capacity: number;
@@ -2095,9 +2186,26 @@ class FloatSumAccumulator implements Accumulator {
         }
         sums[0] = sum;
         if (k > 0) has[0] = 1;
-      } else k = sumDense(sums, has, values, gids, rows, count);
+      } else {
+        if (!this.#allHas && this.#activeGroups > 0 && this.#activeGroups <= 64) {
+          let all = true;
+          for (let g = 0; g < this.#activeGroups; g++) {
+            if (has[g] !== 1) {
+              all = false;
+              break;
+            }
+          }
+          if (all) this.#allHas = true;
+        }
+        k = this.#allHas
+          ? sumDenseNoHas(sums, values, gids, rows, count)
+          : sumDense(sums, has, values, gids, rows, count);
+      }
     }
-    if (k < count) this.#exact(values, validity, gids, rows, k, count, scalar, float32);
+    if (k < count) {
+      this.#allHas = false;
+      this.#exact(values, validity, gids, rows, k, count, scalar, float32);
+    }
   }
   /** COUNT(*) plus SUM(float8), with independent state and the original row order. */
   updateCounted(

@@ -1,3 +1,4 @@
+import { sharedError } from "../errors.js";
 import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
 import {
@@ -101,7 +102,6 @@ import type { EncodedPageCheck } from "../page/consume.js";
 import { readRefused } from "../page/read-ahead.js";
 import { blobOf, DecodeFact } from "../page/reader.js";
 import { LOCATOR_POSITIONS } from "../vector/locator.js";
-import { allocateSelection } from "../vector/validity.js";
 import {
   BATCH_ROWS,
   BATCH_TARGET_BYTES,
@@ -385,7 +385,7 @@ type Step<T> = Generator<Promise<unknown>, T, unknown>;
 
 /** Thrown into a step resumed after `abort`: it unwinds (closing what it opened) to `next`. */
 class ScanAborted extends Error {}
-const ABORTED = new ScanAborted("The scan was aborted");
+const scanAborted = sharedError(() => new ScanAborted("The scan was aborted"));
 
 // ── Group segments ──────────────────────────────────────────────────────────────────────────
 
@@ -648,6 +648,13 @@ interface PageLoad {
   readonly pages: readonly number[];
 }
 
+const SCAN_SCRATCH_POOL: ArrayBuffer[] = [];
+const MAX_SCAN_SCRATCH_POOL = 8;
+
+function acquireScanScratch(): ArrayBuffer {
+  return SCAN_SCRATCH_POOL.pop() ?? new ArrayBuffer(BATCH_ROWS * 10);
+}
+
 export class TableScan implements BatchSource {
   readonly stats: ScanStats = {
     pagesRead: 0,
@@ -690,8 +697,15 @@ export class TableScan implements BatchSource {
   readonly #all: readonly number[];
   readonly #memory: ScanMemory;
   readonly #ownedMemory: ScanMemory;
-  readonly #targets: ColumnTarget[];
+  #targets: ColumnTarget[] | null = null;
+  #ensureTargets(): ColumnTarget[] {
+    return (this.#targets ??= this.#types.map(
+      (type) => new ColumnTarget(type, BATCH_ROWS, this.#memory),
+    ));
+  }
   readonly #scratchBytes: number;
+  readonly #scratchBuf: ArrayBuffer;
+  #scratchReleased = false;
   readonly #positions: Uint16Array;
   readonly #survivors: Uint16Array;
   /** The open group's positions still to emit (one group is open at a time). */
@@ -875,12 +889,12 @@ export class TableScan implements BatchSource {
       options.outputBudget === undefined || options.outputBudget === options.budget
         ? this.#memory
         : new ScanMemory(options.outputBudget, options.outputBuffers);
-    this.#targets = this.#types.map((type) => new ColumnTarget(type, BATCH_ROWS, this.#memory));
     // The scratch is charged before it is built (a refusal throws, holding nothing).
     const scratch = scanScratchBytes(options.emitLocator);
     this.#memory.take(scratch);
     try {
-      const scratchBuf = new ArrayBuffer(BATCH_ROWS * 10);
+      const scratchBuf = acquireScanScratch();
+      this.#scratchBuf = scratchBuf;
       this.#positions = new Uint16Array(scratchBuf, 0, BATCH_ROWS);
       this.#survivors = new Uint16Array(scratchBuf, BATCH_ROWS * 2, BATCH_ROWS);
       this.#pending = new Uint16Array(scratchBuf, BATCH_ROWS * 4, BATCH_ROWS);
@@ -913,7 +927,8 @@ export class TableScan implements BatchSource {
     reserveBytes: number;
   } {
     return {
-      reusedDecodeBytes: this.#targets.reduce((n, t) => n + t.chargedBytes, 0),
+      reusedDecodeBytes:
+        this.#targets === null ? 0 : this.#targets.reduce((n, t) => n + t.chargedBytes, 0),
       ownedOutputBytes: this.#ownedBytes,
       ownedOutputInQueryBytes: this.#ownedMemory === this.#memory ? this.#ownedBytes : 0,
       outputReserveBytes: this.#ownedMemory === this.#memory ? 0 : this.#ownedMemory.reserve,
@@ -983,11 +998,11 @@ export class TableScan implements BatchSource {
         prepayOk = this.#memory.prepay(colBytes);
       }
     } else {
+      const targets = this.#ensureTargets();
       let grow = 0;
       for (let c = 0; c < this.#types.length; c++) {
         const pages = cols[c]?.pages;
-        if (pages !== null && pages !== undefined)
-          grow += at(this.#targets, c).growthFor(pages, spec);
+        if (pages !== null && pages !== undefined) grow += at(targets, c).growthFor(pages, spec);
       }
       prepayOk = this.#memory.prepay(grow);
     }
@@ -1012,9 +1027,9 @@ export class TableScan implements BatchSource {
             value: column.missing ?? nullOf(at(this.#types, c)),
           };
         } else if (owned === undefined) {
-          out[c] = at(this.#targets, c).decode(column.pages, spec);
+          out[c] = at(this.#ensureTargets(), c).decode(column.pages, spec);
         } else {
-          const decoded = at(this.#targets, c).decodeOwned(
+          const decoded = at(this.#ensureTargets(), c).decodeOwned(
             column.pages,
             spec,
             this.#dictionaryCodes(group, c),
@@ -1062,7 +1077,7 @@ export class TableScan implements BatchSource {
 
   /**
    * Runs a step generator, synchronously until it yields a Promise. After `abort`, a resumed step
-   * is thrown `ABORTED` (a rejection, often the abort's own doing, too), so it unwinds through its
+   * is thrown `scanAborted()` (a rejection, often the abort's own doing, too), so it unwinds through its
    * cleanup and `next` ends with null.
    */
   #run(
@@ -1073,10 +1088,10 @@ export class TableScan implements BatchSource {
     let result: IteratorResult<Promise<unknown>, SourceItem | null>;
     this.#inFlight = null;
     try {
-      if (failure !== undefined) result = step.throw(this.#aborted ? ABORTED : failure.error);
+      if (failure !== undefined) result = step.throw(this.#aborted ? scanAborted() : failure.error);
       else result = step.next(input);
     } catch (error) {
-      if (error !== ABORTED) throw error;
+      if (error !== scanAborted()) throw error;
       this.#settleAborted();
       return null;
     }
@@ -1103,7 +1118,7 @@ export class TableScan implements BatchSource {
     const resolved = (yield value) as T;
     if (this.#aborted) {
       dispose?.(resolved);
-      throw ABORTED;
+      throw scanAborted();
     }
     return resolved;
   }
@@ -1223,7 +1238,7 @@ export class TableScan implements BatchSource {
     this.#memory.settle();
     // A locator run is funded for one row. Its output must not overlap the next row's page reads.
     if (this.#loan !== null || this.#locatorRun !== undefined)
-      for (const target of this.#targets) target.shrink();
+      if (this.#targets !== null) for (const target of this.#targets) target.shrink();
     if (this.#loan !== null) {
       try {
         this.#repay();
@@ -1268,7 +1283,7 @@ export class TableScan implements BatchSource {
           codes: new Int32Array(BATCH_ROWS),
           varlen: null,
         })),
-        selection: allocateSelection(MEMORY_CHUNK_ROWS),
+        selection: this.#selection,
         bytes,
       };
     } catch (error) {
@@ -1309,8 +1324,7 @@ export class TableScan implements BatchSource {
   *#fromMemory(segment: MemorySegment): Step<SourceItem | null> {
     if (this.#memoryScan === null) {
       // The read bound funds a step of a stored group or one of a memtable, not both.
-      for (const target of this.#targets) target.shrink();
-      const { out, selection } = this.#memoryBuffers();
+      if (this.#targets !== null) for (const target of this.#targets) target.shrink();
       const filterCols =
         this.#options.filter === null ||
         this.#sequenceAttempt !== null ||
@@ -1321,8 +1335,8 @@ export class TableScan implements BatchSource {
       this.#memoryScan = new MemorySegmentScan(
         [segment],
         this.#options.columns,
-        out,
-        selection,
+        () => this.#memoryBuffers().out,
+        this.#selection,
         this.#options.filter === null || this.#sequenceAttempt !== null
           ? undefined
           : (batch) => {
@@ -1377,7 +1391,7 @@ export class TableScan implements BatchSource {
             this.#memoryFilterRetired = 0;
             const resolve = this.#options.context.resolveInitPlan;
             if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-              yield resolve(error.slot);
+              yield* this.#wait(resolve(error.slot));
               continue;
             }
             if (error instanceof ExpressionMemoryError) {
@@ -2269,7 +2283,7 @@ export class TableScan implements BatchSource {
    */
   #oneInterval(group: OpenGroup): void {
     this.#dropPages(group);
-    for (const target of this.#targets) target.shrink();
+    if (this.#targets !== null) for (const target of this.#targets) target.shrink();
     this.#memory.settle();
     group.windowRows = 0;
     group.oneInterval = true;
@@ -2388,7 +2402,7 @@ export class TableScan implements BatchSource {
     const lo = "from" in spec ? spec.from : (spec.rows[0] ?? 0);
     const hi = "from" in spec ? spec.to : (spec.rows[Math.max(0, spec.count - 1)] ?? 0) + 1;
     const cols = group.columns;
-    const targets = this.#targets;
+    const targets = this.#ensureTargets();
     for (let c = 0; c < this.#types.length; c++) {
       const column = cols[c];
       if (column === undefined) continue;
@@ -2514,7 +2528,7 @@ export class TableScan implements BatchSource {
     let input = 0,
       output = 0;
     const cols = group.columns;
-    const targets = this.#targets;
+    const targets = this.#ensureTargets();
     const owned = group.owned;
     const separateOutput = owned && this.#ownedMemory !== this.#memory;
     const outSize = this.#ownedMemory.outputSize;
@@ -2577,7 +2591,7 @@ export class TableScan implements BatchSource {
     if (rowsIn(spec) > 1) return false;
     // The buffers that earlier batches grew are free. One row is promised its own bytes alone, and a
     // buffer that starts empty takes no slack.
-    for (const target of this.#targets) target.shrink();
+    if (this.#targets !== null) for (const target of this.#targets) target.shrink();
     ({ input: need, output } = this.#workingSet(group, spec));
     if (this.#memory.prepay(need)) return yield* this.#reserveOutput(output, spec);
     const loans = this.#options.loans;
@@ -2614,9 +2628,9 @@ export class TableScan implements BatchSource {
               value: column.missing ?? nullOf(at(this.#types, c)),
             }
           : owned === undefined || !group.owned
-            ? at(this.#targets, c).decode(column.pages, spec)
+            ? at(this.#ensureTargets(), c).decode(column.pages, spec)
             : (() => {
-                const decoded = at(this.#targets, c).decodeOwned(
+                const decoded = at(this.#ensureTargets(), c).decodeOwned(
                   column.pages,
                   spec,
                   this.#dictionaryCodes(group, c),
@@ -2674,11 +2688,11 @@ export class TableScan implements BatchSource {
         arena.retireVarlen();
         const resolve = this.#options.context.resolveInitPlan;
         if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-          yield resolve(error.slot);
+          yield* this.#wait(resolve(error.slot));
           continue;
         }
         if (error instanceof PendingSequenceError) {
-          yield error.wait;
+          yield* this.#wait(error.wait);
           continue;
         }
         if (error instanceof ExpressionMemoryError) {
@@ -2706,11 +2720,11 @@ export class TableScan implements BatchSource {
           const liveVarlen = arena.retireVarlenBytes();
           const resolve = this.#options.context.resolveInitPlan;
           if (error instanceof DeferredInitPlanError && resolve !== undefined) {
-            yield resolve(error.slot);
+            yield* this.#wait(resolve(error.slot));
             continue;
           }
           if (error instanceof PendingSequenceError) {
-            yield error.wait;
+            yield* this.#wait(error.wait);
             continue;
           }
           if (error instanceof ExpressionMemoryError) {
@@ -2955,7 +2969,7 @@ export class TableScan implements BatchSource {
   /** Decoded output bytes for a subset of columns (non-owned, no locators). */
   #bytesForCols(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): number {
     let colBytes = 0;
-    const targets = this.#targets;
+    const targets = this.#ensureTargets();
     for (const c of cols) {
       const pages = group.columns[c]?.pages;
       if (pages === null || pages === undefined) continue;
@@ -2967,7 +2981,7 @@ export class TableScan implements BatchSource {
   /** Reserves the working set for decoding `cols` at `spec` (non-owned path). */
   #prepayCols(group: OpenGroup, spec: DecodeSpec, cols: readonly number[]): boolean {
     let need = 0;
-    const targets = this.#targets;
+    const targets = this.#ensureTargets();
     for (const c of cols) {
       const col = group.columns[c];
       const pages = col?.pages;
@@ -3627,12 +3641,19 @@ export class TableScan implements BatchSource {
       this.#closeSegment();
       this.#memory.settle();
       if (this.#ownedMemory !== this.#memory) this.#ownedMemory.settle();
-      for (const target of this.#targets) target.close();
+      if (this.#targets !== null) for (const target of this.#targets) target.close();
       for (const links of this.#groupLinks.values()) for (const link of links) link.release();
       this.#groupLinks.clear();
       if (this.#memoryOut !== null) this.#memory.give(this.#memoryOut.bytes);
       this.#memoryOut = null;
       this.#memory.give(this.#scratchBytes);
+      if (!this.#scratchReleased) {
+        this.#scratchReleased = true;
+        // Only recycle when no suspended generator step is still in flight on `#scratchBuf`.
+        if (this.#inFlight === null && SCAN_SCRATCH_POOL.length < MAX_SCAN_SCRATCH_POOL) {
+          SCAN_SCRATCH_POOL.push(this.#scratchBuf);
+        }
+      }
     }
     // A read still in flight may hold loan-backed bytes until it settles: then the suspended
     // step's unwinding repays (`#settleAborted`).
@@ -3648,7 +3669,7 @@ export class TableScan implements BatchSource {
     // A step still reading: what it holds comes back when it unwinds (`retire`).
     if (this.#inFlight !== null && !this.#aborted) this.#options.retire?.(this.#inFlight);
     this.#aborted = true;
-    this.#readAbort.abort(SCAN_ABORTED);
+    this.#readAbort.abort(scanAbortReason());
     for (const wake of this.#ownedWaiters) wake();
     this.#ownedWaiters.clear();
     this.#release();
@@ -3671,7 +3692,9 @@ export class TableScan implements BatchSource {
  * open and close a scan per row, and a reasonless `abort()` builds a new DOMException, with its
  * stack, every time.
  */
-const SCAN_ABORTED = new DOMException("The table scan was aborted", "AbortError");
+const scanAbortReason = sharedError(
+  () => new DOMException("The table scan was aborted", "AbortError"),
+);
 
 function rowsIn(spec: DecodeSpec): number {
   return "from" in spec ? spec.to - spec.from : spec.count;

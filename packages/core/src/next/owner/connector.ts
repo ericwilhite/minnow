@@ -5,6 +5,8 @@ import { validateStoreName } from "../store-name.js";
  * database's owner, electing this context when there is none.
  *
  * ## Connecting
+ * A page's first connection claims the host lock if it is free (`ifAvailable`) and starts an owner,
+ * without waiting for the broker's SharedWorker to load. Otherwise, and on every later connection:
  * 1. Ask the broker for a port. `port`: connect (the first time) or reconnect (resending what is
  *    unanswered).
  * 2. `noOwner`: if this context may host (`canHost`), take the host lock if it is free, start an
@@ -163,7 +165,8 @@ export interface OwnerHandle {
   file?(enough: AbortSignal, quietMs: number, firstMs: number): Promise<boolean | null>;
   /** Connects `port` to the running owner: how its own page reaches it again without a broker. */
   attachClient?(port: MessagePort): void;
-  /** Sends a fresh broker port to the running owner worker (WebKit 26.6 SharedWorker replacement). */
+  /** Sends a fresh broker port to the running owner worker (after a first-connection host-lock
+   * claim whose broker answered in parallel, or on WebKit 26.6 SharedWorker replacement). */
   reattachBroker?(brokerPort: MessagePort): void;
   /** Calls `listener` when the owner worker asks for a fresh broker port for `instance`. */
   onReattachBroker?(listener: (instance: string) => void): void;
@@ -186,6 +189,25 @@ export interface OwnerHandle {
 
 /** `fileHangs`: the last worker did not get its file, so a browser may let the next one wait for it. */
 export type StartOwner = (init: Omit<OwnerHostInit, "t">, fileHangs?: boolean) => OwnerHandle;
+
+/**
+ * `StartOwner` factories whose handles implement `reattachBroker`, so a page's first connection
+ * can claim a free host lock and start the owner with `brokerPort: null` while the broker loads
+ * in parallel. Custom `StartOwner`s that omit the optional `reattachBroker` keep asking the
+ * broker first so their owners always receive `init.brokerPort`.
+ */
+const deferredBrokerOwners = new WeakSet<StartOwner>();
+
+/** Marks `start` as supporting deferred broker attachment via `OwnerHandle.reattachBroker`. */
+export function markDeferredBrokerOwner(start: StartOwner): StartOwner {
+  deferredBrokerOwners.add(start);
+  return start;
+}
+
+/** Whether `start` supports starting with `brokerPort: null` and attaching via `reattachBroker`. */
+export function supportsDeferredBroker(start: StartOwner | null): boolean {
+  return start !== null && deferredBrokerOwners.has(start);
+}
 
 export interface ConnectorOptions {
   readonly database: string;
@@ -1069,6 +1091,13 @@ export class OwnerConnector {
   async #connect(): Promise<void> {
     const retryMs = this.#options.retryMs ?? 1_000;
     let stale = 0;
+    // Once: when this page's own owner supports deferred broker attachment (`reattachBroker`),
+    // claim a free host lock and start the owner while the broker boots in parallel.
+    let mayClaim =
+      this.#openBroker !== null &&
+      this.#broker === null &&
+      !this.#everConnected &&
+      supportsDeferredBroker(this.#options.startOwner);
     for (;;) {
       this.#throwIfClosed();
       if (this.#status === "superseded") return;
@@ -1081,6 +1110,13 @@ export class OwnerConnector {
         // With a broker, asking it finds that owner again.
         if (this.#openBroker === null && (await this.#attachHosted())) return;
         continue;
+      }
+      if (mayClaim) {
+        mayClaim = false;
+        if (this.#mayHost()) {
+          if (await this.#host(true)) return;
+          this.#throwIfClosed();
+        }
       }
       const registeredEpoch = this.#registeredEpoch;
       let answer: OwnerAnswer;
@@ -1523,12 +1559,15 @@ export class OwnerConnector {
     };
   }
 
-  /** Takes the host lock if it is free, starts an owner and connects. False: someone else has it. */
-  async #host(): Promise<boolean> {
+  /** Takes the host lock if it is free, starts an owner and connects. False: someone else has it.
+   * When `claim` is true (a page's first connection, before asking the broker), a taken or refused
+   * lock falls straight through to the broker without waiting or throwing. */
+  async #host(claim = false): Promise<boolean> {
     const database = this.#options.database;
     if (this.#status === "closed") return false;
     const pause = this.#ownStartAt - performance.now();
     if (pause > 0) {
+      if (claim) return false;
       await this.#untilClosed(this.#nextRegistration(pause));
       return false;
     }
@@ -1536,15 +1575,32 @@ export class OwnerConnector {
     this.#starting = starting;
     let lock: HeldLock;
     try {
-      const steal = this.#steals && (await this.#holderStopped());
-      this.#steals = false;
-      lock = await webLocks(this.#options.locks).request(
+      const steal = !claim && this.#steals && (await this.#holderStopped());
+      if (!claim) this.#steals = false;
+      const request = webLocks(this.#options.locks).request(
         hostLockName(database),
         steal ? { steal } : { ifAvailable: true },
       );
+      if (claim) {
+        try {
+          lock = await this.#untilClosed(request);
+        } catch (error) {
+          // Closed, out of time, or refused: release any grant that arrives later.
+          void request.then(
+            (late) => {
+              late.release();
+            },
+            () => undefined,
+          );
+          throw error;
+        }
+      } else {
+        lock = await request;
+      }
     } catch (error) {
       if (this.#starting === starting) this.#starting = null;
       this.#throwIfClosed();
+      if (claim) return false;
       if (error instanceof LockTakenError) {
         await this.#untilHostEnds();
         return false;
@@ -1561,6 +1617,20 @@ export class OwnerConnector {
       return false;
     }
     starting.lock = lock;
+    // The page may have been hidden while it claimed the lock (or `context()` may fail).
+    if (claim) {
+      try {
+        if (!canHost(this.#options.context())) {
+          this.#starting = null;
+          lock.release();
+          return false;
+        }
+      } catch (error) {
+        this.#starting = null;
+        lock.release();
+        throw error;
+      }
+    }
     // Its owner would have had the lock.
     this.#endHosted();
     const channel = new MessageChannel();
@@ -1572,7 +1642,27 @@ export class OwnerConnector {
     // Asked for in the same turn as the start, so no page can stop between the two.
     const startOver = this.#holdStartLock(ownerId);
     try {
-      brokerPort = this.#openBroker?.() ?? null;
+      if (claim && this.#brokerInstance === null && this.#openBroker !== null) {
+        // Start the SharedWorker broker on the page's own port in parallel with the owner worker
+        // without handing the owner an unverified port: a silent or incompatible broker must not
+        // make a healthy owner step down after 15 s. Once the broker announces a compatible
+        // instance, `#brokerMessage` attaches a fresh port to the owner via `reattachBroker`.
+        try {
+          this.#brokerPort();
+        } catch (error) {
+          if (sharedWorkerMissing(error)) this.#openBroker = null;
+          else throw error;
+        }
+      } else {
+        try {
+          brokerPort = this.#openBroker?.() ?? null;
+        } catch (error) {
+          if (sharedWorkerMissing(error)) {
+            this.#openBroker = null;
+            brokerPort = null;
+          } else throw error;
+        }
+      }
       this.#pace.started();
       const init = {
         database,
@@ -1615,6 +1705,12 @@ export class OwnerConnector {
       });
     });
     this.#hostingBrokerInstance = null;
+    if (brokerPort !== null) {
+      this.#hostingBrokerInstance = this.#brokerInstance;
+    } else if (this.#brokerInstance !== null && this.#openBroker !== null) {
+      this.#hostingBrokerInstance = this.#brokerInstance;
+      this.#pushFreshOwnerBroker(handle);
+    }
     // Only this startup's progress counts: a failed owner's late report must not renew the next.
     let watch = null as ReturnType<typeof watchLock> | null;
     handle.progress?.((phase) => {
@@ -1910,10 +2006,13 @@ export class OwnerConnector {
       // its first announcement is the new instance's, so no id change would show it. The
       // broker answers a request id once, so the repeat costs one message.
       for (const pending of this.#brokerReplies.values()) pending.resend(resendPort);
-      if (previous === message.instance || (previous === null && !late)) return;
-      // Also refresh the hosted (or starting) owner worker's broker port on replacement if the page
-      // saw the new instance before (or even if) the owner worker's reattached port did (WebKit 26.6).
       const ownerHandle = this.#hosting?.handle ?? this.#starting?.handle ?? null;
+      const attachUnregistered =
+        ownerHandle !== null && this.#hostingBrokerInstance !== message.instance;
+      if (previous === message.instance || (previous === null && !late && !attachUnregistered))
+        return;
+      // Also refresh the hosted (or starting) owner worker's broker port on replacement, or attach
+      // it once a first-connection claim's broker announces its instance.
       if (ownerHandle !== null && this.#hostingBrokerInstance !== message.instance) {
         this.#hostingBrokerInstance = message.instance;
         this.#pushFreshOwnerBroker(ownerHandle);
@@ -2704,7 +2803,7 @@ export function workerOwner(
   platform: HostContext["platform"],
 ): StartOwner {
   let url: string | null = null;
-  return (init, fileHangs = false) => {
+  return markDeferredBrokerOwner((init, fileHangs = false) => {
     // The ports go to the worker only once `minnow:host` is posted. A worker that cannot be
     // created, or a post that throws (a port already transferred, a detached buffer in the
     // settings), leaves no worker running and no port open behind the thrown error.
@@ -2900,7 +2999,7 @@ export function workerOwner(
         return stepping;
       },
     };
-  };
+  });
 }
 
 /** Tells `relay` the page's lifecycle events, until the returned function is called. */

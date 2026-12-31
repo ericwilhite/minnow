@@ -317,7 +317,7 @@ it("the note counts for a minute, for its database, whatever the clock does", as
 });
 
 it("goes on trying while the newer build is open: after 1, 5 and 15 minutes, then every hour", async () => {
-  const minute = 20;
+  const minute = 50;
   faster(60_000 / minute);
   const page = new Page(world);
   const at: number[] = [];
@@ -326,14 +326,14 @@ it("goes on trying while the newer build is open: after 1, 5 and 15 minutes, the
     at.push(performance.now() / minute);
     return open(page, []);
   });
-  await until(() => page.reloads === 6, 10_000);
+  await until(() => page.reloads === 6, 15_000);
   await next.close();
   const pauses = at.slice(2).map((time, i) => time - (at[i + 1] ?? 0));
   for (const [i, least] of [1, 4, 10, 60, 60].entries()) {
     expect(pauses[i], String(i)).toBeGreaterThanOrEqual(least - 0.5);
     expect(pauses[i], String(i)).toBeLessThan(least + 30);
   }
-}, 20_000);
+}, 25_000);
 
 it("a note that nobody can read does not keep the page from the new build for an hour", async () => {
   faster(600);

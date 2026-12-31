@@ -671,23 +671,38 @@ export class OrderedEntries {
     const total = held + added;
     const host = this.host;
     if (total <= LEAF) {
-      // In place, from the back: entries move once.
+      // In place, from the back: entries move once. Dense batches use a linear backwards
+      // two-pointer merge; sparse batches binary-search to skip untouched prefixes.
       const slab = this.#slab(id),
         base = this.#base(id) + 1;
-      let end = held;
-      for (let k = to - 1; k >= from; k--) {
-        const entry = entries[k] ?? 0;
-        let a = 0,
-          b = end;
-        while (a < b) {
-          const m = (a + b) >>> 1;
-          if (host.orderCompare(slab[base + m] ?? 0, entry) < 0) a = m + 1;
-          else b = m;
+      if (added * 4 >= held) {
+        let ai = held - 1;
+        let bi = to - 1;
+        let dst = total - 1;
+        while (bi >= from) {
+          const bEntry = entries[bi] ?? 0;
+          while (ai >= 0 && host.orderCompare(slab[base + ai] ?? 0, bEntry) > 0) {
+            slab[base + dst--] = slab[base + ai--] ?? 0;
+          }
+          slab[base + dst--] = bEntry;
+          bi--;
         }
-        const moved = k - from + 1;
-        for (let at = end - 1; at >= a; at--) slab[base + at + moved] = slab[base + at] ?? 0;
-        slab[base + a + moved - 1] = entry;
-        end = a;
+      } else {
+        let end = held;
+        for (let k = to - 1; k >= from; k--) {
+          const entry = entries[k] ?? 0;
+          let a = 0,
+            b = end;
+          while (a < b) {
+            const m = (a + b) >>> 1;
+            if (host.orderCompare(slab[base + m] ?? 0, entry) < 0) a = m + 1;
+            else b = m;
+          }
+          const moved = k - from + 1;
+          for (let at = end - 1; at >= a; at--) slab[base + at + moved] = slab[base + at] ?? 0;
+          slab[base + a + moved - 1] = entry;
+          end = a;
+        }
       }
       slab[base - 1] = total;
       this.#lastLeaf = i;

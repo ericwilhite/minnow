@@ -3,7 +3,7 @@
  * chunk per segment (the double poisons a chunk's vectors as soon as another chunk is asked for),
  * deletions as the selection, and re-pointed segments whose `chunk()` is async.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
@@ -13,6 +13,7 @@ import {
   type ChunkResult,
   type DeletionVector,
   type MemorySegment,
+  type PortableChunk,
 } from "../access/snapshot.js";
 import type { PhysicalType } from "../types.js";
 import { decodeUtf8, VarlenBuilder, type ByteCharge } from "../vector/varlen.js";
@@ -25,7 +26,7 @@ import {
 } from "../vector/vector.js";
 import { UnsupportedPlanError } from "./errors.js";
 import { MemorySegmentScan } from "./memory-scan.js";
-import { drive, type Operator, type PushResult } from "./pipeline.js";
+import { drive, taskClock, type Operator, type PushResult } from "./pipeline.js";
 
 const INT = { kind: "int32", bits: 32 } as const;
 const TEXT: PhysicalType = { kind: "text" };
@@ -481,6 +482,7 @@ it("ends segment borrow when pre-filtering finishes a segment with zero matches 
   const residentVec = allocateFlat(INT, rows);
   if (residentVec.data.layout !== "i32") throw new Error("int32");
   for (let i = 0; i < rows; i++) residentVec.data.values[i] = i;
+  residentVec.length = rows;
 
   const segment: MemorySegment & { readonly borrowing: boolean; endBorrow(): void } = {
     kind: "memory",
@@ -554,7 +556,7 @@ it("ends segment borrow when pre-filtering finishes a segment with zero matches 
   };
   const emptySel: Selection = { rows: new Uint16Array(MEMORY_CHUNK_ROWS), count: 0 };
 
-  // Unbounded scan with zero matches: pre-filters via portableChunk and MUST end borrow!
+  // Unbounded scan with zero matches on the zero-copy fast path: ends borrow cleanly.
   const unbounded = new MemorySegmentScan(
     [segment],
     [1],
@@ -574,6 +576,31 @@ it("ends segment borrow when pre-filtering finishes a segment with zero matches 
     expect(borrowing).toBe(false);
   } finally {
     unbounded.close();
+  }
+
+  // Unbounded scan whose chunk exceeds `targetBytes` (256 > 64): zero-copy fast path declines
+  // it, then the pre-filter path runs via `portableChunk` and MUST end its borrow on zero matches.
+  portableCalls = 0;
+  endBorrowCalls = 0;
+  const prefilterScan = new MemorySegmentScan(
+    [segment],
+    [1],
+    outputs(1),
+    undefined,
+    () => {
+      emptySel.count = 0;
+      return emptySel;
+    },
+    { ...bounded, targetBytes: 64 },
+    [0],
+  );
+  try {
+    expect(await prefilterScan.next(MEMORY_CHUNK_ROWS)).toBeNull();
+    expect(portableCalls).toBe(2);
+    expect(endBorrowCalls).toBe(2);
+    expect(borrowing).toBe(false);
+  } finally {
+    prefilterScan.close();
   }
 
   // Bounded scan (`maxRows = 1`): must NOT invoke whole-chunk pre-filter (`portableChunk`).
@@ -794,4 +821,296 @@ it("compact-copies sparse resident MemorySegment selections without full-span re
     withLoc.close();
   }
   expect(allocated).toBe(0);
+});
+
+it("zero-copy resident borrow releases on next, abort, close, async abort, and async stored fallback", async () => {
+  const rows = 16;
+  const v0 = allocateFlat(INT, rows);
+  const v1 = allocateFlat(INT, rows);
+  if (v0.data.layout !== "i32" || v1.data.layout !== "i32") throw new Error("int32");
+  for (let i = 0; i < rows; i++) {
+    v0.data.values[i] = i;
+    v1.data.values[i] = i * 10;
+  }
+  v0.length = rows;
+  v1.length = rows;
+
+  let borrowing = false;
+  let endBorrowCalls = 0;
+  let readHintCalls = 0;
+  let portableImpl: (columnId: number, chunk: number) => PortableChunk | Promise<PortableChunk> = (
+    columnId,
+    chunk,
+  ) => {
+    borrowing = true;
+    return {
+      kind: "resident",
+      vector: columnId === 1 ? v0 : v1,
+      firstRow: chunk * MEMORY_CHUNK_ROWS,
+    };
+  };
+
+  const segment: MemorySegment & { readonly borrowing: boolean; endBorrow(): void } = {
+    kind: "memory",
+    index: 0,
+    rowCount: rows,
+    liveRowCount: rows,
+    get borrowing() {
+      return borrowing;
+    },
+    endBorrow() {
+      endBorrowCalls++;
+      borrowing = false;
+    },
+    deletions: () => null,
+    statistics: () => null,
+    pages: () => [],
+    portableChunk: (columnId, chunk) => portableImpl(columnId, chunk),
+    readHint(request) {
+      readHintCalls++;
+      return {
+        request,
+        rowCount: rows,
+        outputBytes: rows * 8,
+        outputs: request.columns.map((columnId) => ({
+          columnId,
+          row: request.startRow,
+          rows,
+          varlenBytes: 0,
+          bytes: rows * 4,
+          shape: {
+            layout: "i32" as const,
+            validity: false,
+            integer: null,
+            scales: false,
+            scale: null,
+            specials: false,
+          },
+        })),
+        residentBytes: 0,
+        scratchBytes: 0,
+        ioBytes: 0,
+        oversized: false,
+        token: {},
+      };
+    },
+    chunk(columnId, _chunk, out, startRow = 0) {
+      const target = out.flat;
+      if (target.data.layout !== "i32") throw new Error("int32");
+      const count = rows - startRow;
+      for (let i = 0; i < count; i++) {
+        target.data.values[i] = columnId === 1 ? startRow + i : (startRow + i) * 10;
+      }
+      target.length = count;
+      return { vector: target, firstRow: startRow, rowCount: count, complete: true, reason: null };
+    },
+  };
+
+  const budget: ByteCharge = { allocate: () => true, free: () => undefined };
+  const bounded = {
+    context: {
+      pages: {
+        peek: () => null,
+        read: () => Promise.resolve({ bytes: [], release: () => undefined }),
+      },
+      budget,
+      signal: new AbortController().signal,
+    },
+    targetBytes: 64 * 1024,
+  };
+
+  const origNow = performance.now.bind(performance);
+  performance.now = () => 1000;
+  taskClock.begin();
+  try {
+    // 1. Sync zero-copy emit -> stays borrowed while batch is live, released on next()
+    const scan1 = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    const first = await scan1.next(MEMORY_CHUNK_ROWS);
+    expect(first?.batch.columns[0]).toBe(v0);
+    expect(readHintCalls).toBe(0);
+    expect(borrowing).toBe(true);
+    expect(endBorrowCalls).toBe(0);
+    expect(await scan1.next(MEMORY_CHUNK_ROWS)).toBeNull();
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+    scan1.close();
+
+    // 2. Sync zero-copy emit followed by abort() / close() releases borrow
+    endBorrowCalls = 0;
+    const scanAbort = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    expect(await scanAbort.next(MEMORY_CHUNK_ROWS)).not.toBeNull();
+    expect(borrowing).toBe(true);
+    scanAbort.abort();
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+    scanAbort.close();
+
+    endBorrowCalls = 0;
+    const scanClose = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    expect(await scanClose.next(MEMORY_CHUNK_ROWS)).not.toBeNull();
+    expect(borrowing).toBe(true);
+    scanClose.close();
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+
+    // 3. Async portableChunk aborted mid-await -> releases borrow and returns null
+    endBorrowCalls = 0;
+    let releaseAsync!: (value: PortableChunk) => void;
+    portableImpl = () => {
+      borrowing = true;
+      return new Promise<PortableChunk>((resolve) => {
+        releaseAsync = resolve;
+      });
+    };
+    const scanAsyncAbort = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    const pending = scanAsyncAbort.next(MEMORY_CHUNK_ROWS);
+    expect(borrowing).toBe(true);
+    scanAsyncAbort.abort();
+    releaseAsync({ kind: "resident", vector: v0, firstRow: 0 });
+    expect(await pending).toBeNull();
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+    scanAsyncAbort.close();
+
+    // 4. Async portableChunk returning "stored" on col 2 -> releases borrow and falls back to readHint
+    endBorrowCalls = 0;
+    readHintCalls = 0;
+    portableImpl = (columnId) => {
+      if (columnId === 1) {
+        borrowing = true;
+        return Promise.resolve({ kind: "resident", vector: v0, firstRow: 0 });
+      }
+      return Promise.resolve({
+        kind: "stored",
+        chunk: {} as never,
+        firstRow: 0,
+      });
+    };
+    const scanFallback = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    const fallbackItem = await scanFallback.next(MEMORY_CHUNK_ROWS);
+    expect(fallbackItem?.batch.length).toBe(rows);
+    expect(readHintCalls).toBe(1);
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+    scanFallback.close();
+
+    // 5. When taskClock is due, yields a task and still stays on the zero-copy fast path (0 readHints)
+    endBorrowCalls = 0;
+    readHintCalls = 0;
+    portableImpl = (columnId) => {
+      borrowing = true;
+      return { kind: "resident", vector: columnId === 1 ? v0 : v1, firstRow: 0 };
+    };
+    performance.now = () => 2000;
+    const scanYield = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    const nextSpy = vi.spyOn(MemorySegmentScan.prototype, "next");
+    try {
+      const yielded = scanYield.next(MEMORY_CHUNK_ROWS);
+      expect(yielded).toBeInstanceOf(Promise);
+      const yieldedItem = await yielded;
+      expect(yieldedItem?.batch.columns[0]).toBe(v0);
+      expect(nextSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      nextSpy.mockRestore();
+    }
+    expect(readHintCalls).toBe(0);
+    expect(borrowing).toBe(true);
+    scanYield.close();
+    expect(borrowing).toBe(false);
+    expect(endBorrowCalls).toBe(1);
+
+    // 6. Abort, close, or signal abort during the cooperative yield leaves nothing borrowed
+    endBorrowCalls = 0;
+    performance.now = () => 3000;
+    const scanYieldAbort = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    const pendingAbort = scanYieldAbort.next(MEMORY_CHUNK_ROWS);
+    expect(pendingAbort).toBeInstanceOf(Promise);
+    scanYieldAbort.abort();
+    expect(await pendingAbort).toBeNull();
+    expect(borrowing).toBe(false);
+    scanYieldAbort.close();
+
+    performance.now = () => 4000;
+    const scanYieldClose = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      bounded,
+    );
+    const pendingClose = scanYieldClose.next(MEMORY_CHUNK_ROWS);
+    expect(pendingClose).toBeInstanceOf(Promise);
+    scanYieldClose.close();
+    expect(await pendingClose).toBeNull();
+    expect(borrowing).toBe(false);
+
+    const controller = new AbortController();
+    performance.now = () => 5000;
+    const scanYieldSignal = new MemorySegmentScan(
+      [segment],
+      [1, 2],
+      outputs(2),
+      undefined,
+      undefined,
+      { ...bounded, context: { ...bounded.context, signal: controller.signal } },
+    );
+    const pendingSignal = scanYieldSignal.next(MEMORY_CHUNK_ROWS);
+    expect(pendingSignal).toBeInstanceOf(Promise);
+    controller.abort(new Error("yield-cancelled"));
+    await expect(pendingSignal).rejects.toThrow("yield-cancelled");
+    expect(borrowing).toBe(false);
+    scanYieldSignal.close();
+  } finally {
+    performance.now = origNow;
+  }
 });

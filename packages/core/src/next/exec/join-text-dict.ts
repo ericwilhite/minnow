@@ -175,24 +175,36 @@ export class BuildTextDict {
     let rowToCode: Int32Array = deferRowToCode ? EMPTY_I32 : new Int32Array(rows);
     const slots = new Int32Array(DICT_SLOTS).fill(-1);
     const offsets = new Int32Array(MAX_JOIN_DICT_ENTRIES + 1);
-    let bytes = new Uint8Array(bufCap);
-    let dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let size = 0;
-    let used = 0;
-    let hasNulls = false;
+    const state = {
+      bytes: new Uint8Array(bufCap),
+      dictView: EMPTY_VIEW,
+      bufCap,
+      charged,
+      size: 0,
+      used: 0,
+      hasNulls: false,
+    };
+    state.dictView = new DataView(
+      state.bytes.buffer,
+      state.bytes.byteOffset,
+      state.bytes.byteLength,
+    );
 
-    const chunkRows = store.chunkRows;
-    for (let k = 0; k < store.chunkCount; k++) {
-      const vec = store.chunk(column, k);
-      if (vec.data.layout !== "varlen") return cleanup();
+    // Run each chunk's per-row hash-probe loop outside the generator body so V8 keeps hot
+    // local variables in registers instead of heap-allocated generator context slots.
+    const processChunk = (vec: FlatVector, dstCodes: Int32Array, dstBase: number): boolean => {
+      if (vec.data.layout !== "varlen") return false;
       const srcBytes = vec.data.bytes;
       const srcView = new DataView(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
       const srcOffsets = vec.data.offsets;
       const validity = vec.validity;
       const len = vec.length;
-      const base = k * chunkRows;
-      const dstCodes = deferRowToCode && k === 0 ? outCodes : rowToCode;
-      const dstBase = deferRowToCode && k === 0 ? 0 : base;
+      let bytes = state.bytes;
+      let dictView = state.dictView;
+      let bufCapLocal = state.bufCap;
+      let size = state.size;
+      let used = state.used;
+      let hasNulls = state.hasNulls;
 
       for (let i = 0; i < len; i++) {
         if (validity !== null && ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) {
@@ -209,21 +221,24 @@ export class BuildTextDict {
           const cand = slots[s] ?? -1;
           if (cand < 0) {
             if (size >= MAX_JOIN_DICT_ENTRIES || used + vLen > MAX_JOIN_DICT_BYTES) {
-              return cleanup();
+              return false;
             }
-            if (used + vLen > bufCap) {
-              let nextCap = bufCap * 2;
+            if (used + vLen > bufCapLocal) {
+              let nextCap = bufCapLocal * 2;
               while (nextCap < used + vLen) nextCap *= 2;
               if (nextCap > MAX_JOIN_DICT_BYTES) nextCap = MAX_JOIN_DICT_BYTES;
-              if (!charge.allocate(nextCap)) return cleanup();
-              charged += nextCap;
+              if (!charge.allocate(nextCap)) return false;
+              state.charged += nextCap;
               const next = new Uint8Array(nextCap);
               next.set(bytes.subarray(0, used));
-              charge.free(bufCap);
-              charged -= bufCap;
+              charge.free(bufCapLocal);
+              state.charged -= bufCapLocal;
               bytes = next;
               dictView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-              bufCap = nextCap;
+              bufCapLocal = nextCap;
+              state.bytes = bytes;
+              state.dictView = dictView;
+              state.bufCap = bufCapLocal;
             }
             code = size++;
             slots[s] = code;
@@ -248,14 +263,39 @@ export class BuildTextDict {
         }
         dstCodes[dstBase + i] = code;
       }
+      state.size = size;
+      state.used = used;
+      state.hasNulls = hasNulls;
+      return true;
+    };
+
+    const chunkRows = store.chunkRows;
+    for (let k = 0; k < store.chunkCount; k++) {
+      const vec = store.chunk(column, k);
+      const base = k * chunkRows;
+      const dstCodes = deferRowToCode && k === 0 ? outCodes : rowToCode;
+      const dstBase = deferRowToCode && k === 0 ? 0 : base;
+      if (!processChunk(vec, dstCodes, dstBase)) {
+        charged = state.charged;
+        return cleanup();
+      }
       if (deferRowToCode && k === 0) {
-        if (!charge.allocate(rowBytes)) return cleanup();
-        charged += rowBytes;
+        if (!charge.allocate(rowBytes)) {
+          charged = state.charged;
+          return cleanup();
+        }
+        state.charged += rowBytes;
         rowToCode = new Int32Array(rows);
-        rowToCode.set(outCodes.subarray(0, len), 0);
+        rowToCode.set(outCodes.subarray(0, vec.length), 0);
       }
       if (k + 1 < store.chunkCount && slice.due()) yield;
     }
+    charged = state.charged;
+    const bytes = state.bytes;
+    bufCap = state.bufCap;
+    const size = state.size;
+    const used = state.used;
+    const hasNulls = state.hasNulls;
 
     // Release temporary hash slots now that build is finished.
     charge.free(slotBytes);
@@ -539,6 +579,24 @@ export class BuildTextDict {
       charge,
       charged,
     );
+  }
+
+  /** Reusable code buffer (`BATCH_ROWS` entries) for fused single-pass direct probes. */
+  get outCodes(): Int32Array {
+    return this.#outCodes;
+  }
+
+  /** Wraps `outCodes` as a non-null `DictionaryVector` of `length` rows (requires `!hasNulls`). */
+  dictVector(length: number): DictionaryVector {
+    return {
+      form: "dictionary",
+      type: this.#type,
+      length,
+      validity: null,
+      codes: this.#outCodes,
+      dictionary: this.vector,
+      dictionaryId: this.id,
+    };
   }
 
   /** Gathers `count` build rows from `pairBuild[0 .. count)` into a `DictionaryVector`. */

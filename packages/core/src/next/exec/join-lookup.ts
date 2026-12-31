@@ -1231,8 +1231,121 @@ export class DirectUniqueJoin {
     const { spec, grant } = this.context;
     const count = batch.selection?.count ?? batch.length;
     const active = batch.selection?.rows ?? null;
-    const rowToDistinct = new Int32Array(count).fill(-1);
     const columns = spec.probeKeyIndexes.map((col) => columnOf(batch, col));
+
+    // Zero-allocation fast numeric bailout for single-column non-null flat numeric keys:
+    // detect `distinct > most` in ~2us before allocating rowToDistinct/nonNullRows/KeyBatch.
+    if (columns.length === 1) {
+      const col0 = columns[0];
+      if (col0?.form === "flat" && col0.validity === null) {
+        const d0 = col0.data;
+        const numVals: Float64Array | Int32Array | null =
+          d0.layout === "f64" || d0.layout === "i32"
+            ? d0.values
+            : d0.layout === "int64" && d0.values.repr === "safe"
+              ? d0.values.values
+              : null;
+        if (numVals !== null) {
+          if (count === 0) return { keys: [], rowToDistinct: new Int32Array(0) };
+          const seenNum = new Map<number, number>();
+          let uniqueCount = 0;
+          if (count > most) {
+            // Probe for early bailout first without allocating any typed arrays.
+            if (active === null) {
+              for (let i = 0; i < count; i++) {
+                const raw = numVals[i] ?? 0;
+                const keyVal = raw === 0 ? 0 : raw;
+                if (!seenNum.has(keyVal)) {
+                  if (uniqueCount === most) return null;
+                  seenNum.set(keyVal, uniqueCount++);
+                }
+              }
+            } else {
+              for (let k = 0; k < count; k++) {
+                const raw = numVals[active[k] ?? 0] ?? 0;
+                const keyVal = raw === 0 ? 0 : raw;
+                if (!seenNum.has(keyVal)) {
+                  if (uniqueCount === most) return null;
+                  seenNum.set(keyVal, uniqueCount++);
+                }
+              }
+            }
+          }
+          // Distinct count fits within `most`: populate `rowToDistinct` and `uniqueRows`.
+          const rowToDistinct = new Int32Array(count);
+          const uniqueRows = new Uint16Array(Math.min(count, most));
+          if (seenNum.size > 0) {
+            let filled = 0;
+            const picked = new Uint8Array(uniqueCount);
+            for (let k = 0; k < count; k++) {
+              const row = active === null ? k : (active[k] ?? 0);
+              const raw = numVals[row] ?? 0;
+              const idx = seenNum.get(raw === 0 ? 0 : raw) ?? 0;
+              rowToDistinct[k] = idx;
+              if (picked[idx] === 0) {
+                picked[idx] = 1;
+                uniqueRows[idx] = row;
+                filled++;
+              }
+            }
+            if (filled !== uniqueCount) return null;
+          } else {
+            for (let k = 0; k < count; k++) {
+              const row = active === null ? k : (active[k] ?? 0);
+              const raw = numVals[row] ?? 0;
+              const keyVal = raw === 0 ? 0 : raw;
+              let idx = seenNum.get(keyVal);
+              if (idx === undefined) {
+                if (uniqueCount === most) return null;
+                idx = uniqueCount++;
+                seenNum.set(keyVal, idx);
+                uniqueRows[idx] = row;
+              }
+              rowToDistinct[k] = idx;
+            }
+          }
+          const room = freeRoom(grant);
+          if (room < 1024) return null;
+          let encoded: KeyBatch;
+          try {
+            encoded = new KeyBatch(
+              grant,
+              Math.min(KEY_BYTES, room),
+              Math.max(256, uniqueCount * 16),
+            );
+          } catch (error) {
+            if (error instanceof RangeError) return null;
+            throw error;
+          }
+          try {
+            const keyCols: KeyColumn[] = [
+              { vector: col0, direction: "asc" as const, nulls: "last" as const },
+            ];
+            const res = encodeKeyBatch(
+              "equality",
+              keyCols,
+              { length: batch.length, selection: { rows: uniqueRows, count: uniqueCount } },
+              encoded,
+            );
+            if (!res.done || res.encoded !== uniqueCount) return null;
+            const keys = new Array<Uint8Array>(uniqueCount);
+            let totalBytes = 0;
+            for (let i = 0; i < uniqueCount; i++) {
+              const key = encoded.key(i);
+              if (key.length > MAX_KEY_BYTES) return null;
+              totalBytes += key.length;
+              if (totalBytes > KEY_BYTES) return null;
+              keys[i] = Uint8Array.from(key);
+            }
+            return { keys, rowToDistinct };
+          } finally {
+            encoded.close();
+          }
+        }
+      }
+    }
+
+    const rowToDistinct = new Int32Array(count).fill(-1);
 
     const nonNullRows = new Uint16Array(count);
     const nonNullPos = new Int32Array(count);
@@ -1253,6 +1366,76 @@ export class DirectUniqueJoin {
       }
     }
     if (nnCount === 0) return { keys: [], rowToDistinct };
+
+    // Fast numeric pre-dedup for single-column nullable flat numeric keys.
+    if (columns.length === 1) {
+      const col0 = columns[0];
+      if (col0?.form === "flat") {
+        const d0 = col0.data;
+        const numVals: Float64Array | Int32Array | null =
+          d0.layout === "f64" || d0.layout === "i32"
+            ? d0.values
+            : d0.layout === "int64" && d0.values.repr === "safe"
+              ? d0.values.values
+              : null;
+        if (numVals !== null) {
+          const seenNum = new Map<number, number>();
+          const uniqueRows = new Uint16Array(Math.min(nnCount, most));
+          let uniqueCount = 0;
+          for (let i = 0; i < nnCount; i++) {
+            const row = nonNullRows[i] ?? 0;
+            const raw = numVals[row] ?? 0;
+            // Normalize -0 to +0 to match SQL equality semantics; Map treats all NaNs as equal.
+            const keyVal = raw === 0 ? 0 : raw;
+            let idx = seenNum.get(keyVal);
+            if (idx === undefined) {
+              if (uniqueCount === most) return null;
+              idx = uniqueCount++;
+              seenNum.set(keyVal, idx);
+              uniqueRows[idx] = row;
+            }
+            rowToDistinct[nonNullPos[i] ?? 0] = idx;
+          }
+          const room = freeRoom(grant);
+          if (room < 1024) return null;
+          let encoded: KeyBatch;
+          try {
+            encoded = new KeyBatch(
+              grant,
+              Math.min(KEY_BYTES, room),
+              Math.max(256, uniqueCount * 16),
+            );
+          } catch (error) {
+            if (error instanceof RangeError) return null;
+            throw error;
+          }
+          try {
+            const keyCols: KeyColumn[] = [
+              { vector: col0, direction: "asc" as const, nulls: "last" as const },
+            ];
+            const res = encodeKeyBatch(
+              "equality",
+              keyCols,
+              { length: batch.length, selection: { rows: uniqueRows, count: uniqueCount } },
+              encoded,
+            );
+            if (!res.done || res.encoded !== uniqueCount) return null;
+            const keys = new Array<Uint8Array>(uniqueCount);
+            let totalBytes = 0;
+            for (let i = 0; i < uniqueCount; i++) {
+              const key = encoded.key(i);
+              if (key.length > MAX_KEY_BYTES) return null;
+              totalBytes += key.length;
+              if (totalBytes > KEY_BYTES) return null;
+              keys[i] = Uint8Array.from(key);
+            }
+            return { keys, rowToDistinct };
+          } finally {
+            encoded.close();
+          }
+        }
+      }
+    }
 
     const room = freeRoom(grant);
     if (room < 1024) return null;
@@ -1426,39 +1609,92 @@ export class DirectUniqueJoin {
         }
         while (fillFrom <= length) dd.offsets[fillFrom++] = used;
       } else {
-        for (let k = 0; k < count; k++) {
-          const dstRow = active === null ? k : (active[k] ?? 0);
-          const d = rowToDistinct[k] ?? -1;
-          const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
-          if (f < 0 || (src.validity !== null && !isValid(src.validity, f))) {
-            allValid = false;
-            continue;
+        const srcVal = src.validity;
+        switch (dd.layout) {
+          case "bool":
+          case "i32":
+          case "f32":
+          case "f64": {
+            const dstArr = dd.values;
+            const srcArr = (sd as typeof dd).values;
+            if (active === null && srcVal === null) {
+              for (let k = 0; k < count; k++) {
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) dstVal[k >>> 5] = (dstVal[k >>> 5] ?? 0) | (1 << (k & 31));
+                dstArr[k] = srcArr[f] ?? 0;
+              }
+            } else {
+              for (let k = 0; k < count; k++) {
+                const dstRow = active === null ? k : (active[k] ?? 0);
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) setValid(dstVal, dstRow, true);
+                dstArr[dstRow] = srcArr[f] ?? 0;
+              }
+            }
+            break;
           }
-          if (dstVal !== null) setValid(dstVal, dstRow, true);
-          switch (dd.layout) {
-            case "bool":
-            case "i32":
-            case "f32":
-            case "f64":
-              dd.values[dstRow] = (sd as typeof dd).values[f] ?? 0;
-              break;
-            case "int64": {
-              const sv = (sd as typeof dd).values;
-              if (dd.values.repr === "safe") {
-                if (sv.repr !== "safe") return null;
-                dd.values.values[dstRow] = sv.values[f] ?? 0;
-              } else {
-                dd.values.values[dstRow] =
+          case "int64": {
+            const sv = (sd as typeof dd).values;
+            if (dd.values.repr === "safe") {
+              if (sv.repr !== "safe") return null;
+              const dstArr = dd.values.values;
+              const srcArr = sv.values;
+              for (let k = 0; k < count; k++) {
+                const dstRow = active === null ? k : (active[k] ?? 0);
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) setValid(dstVal, dstRow, true);
+                dstArr[dstRow] = srcArr[f] ?? 0;
+              }
+            } else {
+              const dstArr = dd.values.values;
+              for (let k = 0; k < count; k++) {
+                const dstRow = active === null ? k : (active[k] ?? 0);
+                const d = rowToDistinct[k] ?? -1;
+                const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+                if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                  allValid = false;
+                  continue;
+                }
+                if (dstVal !== null) setValid(dstVal, dstRow, true);
+                dstArr[dstRow] =
                   sv.repr === "safe" ? BigInt(sv.values[f] ?? 0) : (sv.values[f] ?? 0n);
               }
-              break;
             }
-            case "fixed16":
-              dd.bytes.set((sd as typeof dd).bytes.subarray(f * 16, f * 16 + 16), dstRow * 16);
-              break;
-            default:
-              return null;
+            break;
           }
+          case "fixed16": {
+            const srcBytes = (sd as typeof dd).bytes;
+            const dstBytes = dd.bytes;
+            for (let k = 0; k < count; k++) {
+              const dstRow = active === null ? k : (active[k] ?? 0);
+              const d = rowToDistinct[k] ?? -1;
+              const f = d >= 0 ? (distinctToFetched[d] ?? -1) : -1;
+              if (f < 0 || (srcVal !== null && !isValid(srcVal, f))) {
+                allValid = false;
+                continue;
+              }
+              if (dstVal !== null) setValid(dstVal, dstRow, true);
+              dstBytes.set(srcBytes.subarray(f * 16, f * 16 + 16), dstRow * 16);
+            }
+            break;
+          }
+          default:
+            return null;
         }
       }
       if (allValid) dst.validity = null;

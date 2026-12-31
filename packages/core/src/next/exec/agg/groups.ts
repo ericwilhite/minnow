@@ -3636,6 +3636,9 @@ class TupleKeys {
   get direct(): boolean {
     return this.#direct !== null;
   }
+  get primaryCol(): number {
+    return this.#primary !== null ? this.#primaryCol : -1;
+  }
 
   /** Migrates all existing groups from `#direct` or `#primary` into `#slots` open-addressed hashing. */
   #toHash(): void {
@@ -3911,6 +3914,207 @@ class TupleKeys {
         const g1 = direct[(x1 - 1) | (y << shift1)] as number;
         if (g1 === 0) return false;
         gids[row] = g1 - 1;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    return true;
+  }
+
+  /**
+   * Read-only fused probe for 2-key `(dict, direct-f64)` or `(direct-f64, dict)` when the
+   * numeric key column is direct-mapped and the tuple table is in primary-column mode on that
+   * numeric column (e.g. `GROUP BY category, product_id` or `GROUP BY customer_id, segment`).
+   * Returns false without mutating any state if any row is unseen, out of span, or violates
+   * the 1-to-1 primary functional dependency.
+   */
+  probeDictAndDirectF64Primary(
+    dictMap: Int32Array,
+    codes: Int32Array,
+    dictFullIdentity: boolean,
+    numDirect: Int32Array,
+    numBase: number,
+    numValues: Float64Array,
+    dictFirst: boolean,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): boolean {
+    const primary = this.#primary;
+    const numCol = dictFirst ? 1 : 0;
+    if (primary === null || this.#primaryCol !== numCol) return false;
+    const pLen = primary.length;
+    const otherIds = this.columnIds[dictFirst ? 0 : 1];
+    if (otherIds === undefined) return false;
+    const span = numDirect.length;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (rows === IDENTITY) {
+      if (dictFullIdentity) {
+        for (let row = 0; row < count; row++) {
+          const v = numValues[row] as number;
+          const iv = v | 0;
+          if (iv !== v) return false;
+          const nSlot = iv - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const pv1 = numDirect[nSlot] as number;
+          if (pv1 === 0) return false;
+          const pv = pv1 - 1;
+          if (pv >= pLen) return false;
+          const g1 = primary[pv] as number;
+          if (g1 === 0) return false;
+          const g = g1 - 1;
+          if (otherIds[g] !== (codes[row] as number)) return false;
+          gids[row] = g;
+        }
+      } else {
+        for (let row = 0; row < count; row++) {
+          const d = dictMap[codes[row] as number] as number;
+          if (d < 0) return false;
+          const v = numValues[row] as number;
+          const iv = v | 0;
+          if (iv !== v) return false;
+          const nSlot = iv - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const pv1 = numDirect[nSlot] as number;
+          if (pv1 === 0) return false;
+          const pv = pv1 - 1;
+          if (pv >= pLen) return false;
+          const g1 = primary[pv] as number;
+          if (g1 === 0) return false;
+          const g = g1 - 1;
+          if (otherIds[g] !== d) return false;
+          gids[row] = g;
+        }
+      }
+    } else if (dictFullIdentity) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const v = numValues[row] as number;
+        const iv = v | 0;
+        if (iv !== v) return false;
+        const nSlot = iv - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const pv1 = numDirect[nSlot] as number;
+        if (pv1 === 0) return false;
+        const pv = pv1 - 1;
+        if (pv >= pLen) return false;
+        const g1 = primary[pv] as number;
+        if (g1 === 0) return false;
+        const g = g1 - 1;
+        if (otherIds[g] !== (codes[row] as number)) return false;
+        gids[row] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const d = dictMap[codes[row] as number] as number;
+        if (d < 0) return false;
+        const v = numValues[row] as number;
+        const iv = v | 0;
+        if (iv !== v) return false;
+        const nSlot = iv - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const pv1 = numDirect[nSlot] as number;
+        if (pv1 === 0) return false;
+        const pv = pv1 - 1;
+        if (pv >= pLen) return false;
+        const g1 = primary[pv] as number;
+        if (g1 === 0) return false;
+        const g = g1 - 1;
+        if (otherIds[g] !== d) return false;
+        gids[row] = g;
+      }
+    }
+    /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
+    return true;
+  }
+
+  /**
+   * Read-only fused probe for 2-key `(dict, direct-i32)` or `(direct-i32, dict)` when the
+   * int32 key column is direct-mapped and the tuple table is in primary-column mode on it.
+   */
+  probeDictAndDirectI32Primary(
+    dictMap: Int32Array,
+    codes: Int32Array,
+    dictFullIdentity: boolean,
+    numDirect: Int32Array,
+    numBase: number,
+    numValues: Int32Array,
+    dictFirst: boolean,
+    rows: Uint16Array,
+    count: number,
+    gids: Int32Array,
+  ): boolean {
+    const primary = this.#primary;
+    const numCol = dictFirst ? 1 : 0;
+    if (primary === null || this.#primaryCol !== numCol) return false;
+    const pLen = primary.length;
+    const otherIds = this.columnIds[dictFirst ? 0 : 1];
+    if (otherIds === undefined) return false;
+    const span = numDirect.length;
+    /* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
+    if (rows === IDENTITY) {
+      if (dictFullIdentity) {
+        for (let row = 0; row < count; row++) {
+          const nSlot = (numValues[row] as number) - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const pv1 = numDirect[nSlot] as number;
+          if (pv1 === 0) return false;
+          const pv = pv1 - 1;
+          if (pv >= pLen) return false;
+          const g1 = primary[pv] as number;
+          if (g1 === 0) return false;
+          const g = g1 - 1;
+          if (otherIds[g] !== (codes[row] as number)) return false;
+          gids[row] = g;
+        }
+      } else {
+        for (let row = 0; row < count; row++) {
+          const d = dictMap[codes[row] as number] as number;
+          if (d < 0) return false;
+          const nSlot = (numValues[row] as number) - numBase;
+          if (nSlot >>> 0 >= span) return false;
+          const pv1 = numDirect[nSlot] as number;
+          if (pv1 === 0) return false;
+          const pv = pv1 - 1;
+          if (pv >= pLen) return false;
+          const g1 = primary[pv] as number;
+          if (g1 === 0) return false;
+          const g = g1 - 1;
+          if (otherIds[g] !== d) return false;
+          gids[row] = g;
+        }
+      }
+    } else if (dictFullIdentity) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const nSlot = (numValues[row] as number) - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const pv1 = numDirect[nSlot] as number;
+        if (pv1 === 0) return false;
+        const pv = pv1 - 1;
+        if (pv >= pLen) return false;
+        const g1 = primary[pv] as number;
+        if (g1 === 0) return false;
+        const g = g1 - 1;
+        if (otherIds[g] !== (codes[row] as number)) return false;
+        gids[row] = g;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] as number;
+        const d = dictMap[codes[row] as number] as number;
+        if (d < 0) return false;
+        const nSlot = (numValues[row] as number) - numBase;
+        if (nSlot >>> 0 >= span) return false;
+        const pv1 = numDirect[nSlot] as number;
+        if (pv1 === 0) return false;
+        const pv = pv1 - 1;
+        if (pv >= pLen) return false;
+        const g1 = primary[pv] as number;
+        if (g1 === 0) return false;
+        const g = g1 - 1;
+        if (otherIds[g] !== d) return false;
+        gids[row] = g;
       }
     }
     /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
@@ -5602,6 +5806,38 @@ export class GroupTable {
     return this.#tuple !== null ? this.#tuple.count : (this.#columns[0]?.count ?? 0);
   }
 
+  /**
+   * Like `assign`, but when `dictionaryNative` is enabled and the single grouping key is an
+   * already-translated identity dictionary with no nulls and no selection, returns `key.codes`
+   * directly without copying into `gids`.
+   */
+  assignOrBorrow(
+    keys: readonly Vector[],
+    length: number,
+    rows: Selection | null,
+    gids: Int32Array,
+  ): Int32Array {
+    if (this.dictionaryNative && this.#columns.length === 1 && rows === null) {
+      const a = this.#columns[0];
+      const ka = keys[0];
+      if (
+        a instanceof ByteKeys &&
+        ka?.form === "dictionary" &&
+        ka.validity === null &&
+        ka.dictionary.validity === null &&
+        ka.codes.length >= length
+      ) {
+        a.prepareDictionary(ka);
+        if (a.dictionaryIsFullIdentity) {
+          this.dictionaryRows += length;
+          return ka.codes;
+        }
+      }
+    }
+    this.assign(keys, length, rows, gids);
+    return gids;
+  }
+
   /** Writes the group id of each active row into `gids[row]`, creating groups for new keys. */
   assign(keys: readonly Vector[], length: number, rows: Selection | null, gids: Int32Array): void {
     const a = this.#columns[0],
@@ -5610,6 +5846,120 @@ export class GroupTable {
       ka = keys[0],
       kb = keys[1],
       kc = keys[2];
+    if (
+      this.dictionaryNative &&
+      this.#columns.length === 2 &&
+      this.#tuple !== null &&
+      this.#tuple.primaryCol >= 0
+    ) {
+      if (
+        this.#tuple.primaryCol === 1 &&
+        a instanceof ByteKeys &&
+        b !== undefined &&
+        ka?.form === "dictionary" &&
+        kb?.form === "flat" &&
+        ka.validity === null &&
+        ka.dictionary.validity === null &&
+        kb.validity === null
+      ) {
+        if (b instanceof NumberKeys && kb.data.layout === "f64" && b.directTable !== null) {
+          const ac = a.prepareDictionary(ka);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectF64Primary(
+              ac,
+              ka.codes,
+              a.dictionaryIsFullIdentity,
+              b.directTable,
+              b.directBase,
+              kb.data.values,
+              true,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        } else if (b instanceof Int32Keys && kb.data.layout === "i32" && b.directTable !== null) {
+          const ac = a.prepareDictionary(ka);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectI32Primary(
+              ac,
+              ka.codes,
+              a.dictionaryIsFullIdentity,
+              b.directTable,
+              b.directBase,
+              kb.data.values,
+              true,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        }
+      } else if (
+        this.#tuple.primaryCol === 0 &&
+        b instanceof ByteKeys &&
+        a !== undefined &&
+        kb?.form === "dictionary" &&
+        ka?.form === "flat" &&
+        kb.validity === null &&
+        kb.dictionary.validity === null &&
+        ka.validity === null
+      ) {
+        if (a instanceof NumberKeys && ka.data.layout === "f64" && a.directTable !== null) {
+          const bc = b.prepareDictionary(kb);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectF64Primary(
+              bc,
+              kb.codes,
+              b.dictionaryIsFullIdentity,
+              a.directTable,
+              a.directBase,
+              ka.data.values,
+              false,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        } else if (a instanceof Int32Keys && ka.data.layout === "i32" && a.directTable !== null) {
+          const bc = b.prepareDictionary(kb);
+          const rRows = rows === null ? IDENTITY : rows.rows;
+          const rCount = rows === null ? length : rows.count;
+          if (
+            this.#tuple.probeDictAndDirectI32Primary(
+              bc,
+              kb.codes,
+              b.dictionaryIsFullIdentity,
+              a.directTable,
+              a.directBase,
+              ka.data.values,
+              false,
+              rRows,
+              rCount,
+              gids,
+            )
+          ) {
+            this.dictionaryRows += rCount;
+            return;
+          }
+        }
+      }
+    }
     if (
       this.dictionaryNative &&
       this.#columns.length === 2 &&

@@ -49,7 +49,7 @@ export class DeltaRangeInput implements RangeInput {
     readonly bound: number,
     readonly range: KeyRange,
     readonly direction: number,
-    readonly signal?: AbortSignal,
+    readonly signal?: { readonly aborted: boolean },
     retained?: RetainedDeltaInput,
   ) {
     if (retained && retained.delta !== delta)

@@ -60,6 +60,9 @@ export class MetadataWorkspace {
   #memory: CacheMemory | null = null;
   #frames = EMPTY;
   #frameViews: DataView[] = [];
+  /** Pooled 60 KiB backing buffers (at most 4, prepaid inside METADATA_WORKSPACE_BYTES). Each
+   * phase wraps them in fresh Uint8Array views so escaped frames still fail `assertFrame`. */
+  #pool: ArrayBuffer[] = [];
   #io = new Uint8Array(METADATA_SMALL_BYTES);
   #controls = new Uint8Array(8 * METADATA_SMALL_BYTES);
   #controlHandles = new Float64Array(8);
@@ -115,13 +118,20 @@ export class MetadataWorkspace {
     this.#epoch++;
     try {
       const count = phase === "source" ? 3 : phase === "merge" ? 4 : 2;
-      this.#frames = Array.from({ length: count }, () => new Uint8Array(METADATA_PAGE_BYTES));
-      // Fixed header/view allowance, admitted with W before the frames exist. These views
-      // belong to the phase, not a potentially escaped writer.
-      this.#frameViews = this.#frames.map(viewOf);
+      while (this.#pool.length < count) this.#pool.push(new ArrayBuffer(METADATA_PAGE_BYTES));
+      const frames: Uint8Array[] = [];
+      const views: DataView[] = [];
+      for (let i = 0; i < count; i++) {
+        const buffer = this.#pool[i];
+        if (buffer === undefined) throw new TypeError("Missing pooled metadata frame");
+        frames.push(new Uint8Array(buffer));
+        views.push(new DataView(buffer));
+      }
+      this.#frames = frames;
+      this.#frameViews = views;
       return await work();
     } finally {
-      // Drop all references before a different phase allocates its frames: no old/new overlap.
+      // Drop all phase views before a different phase runs: no escaped frame passes assertFrame.
       this.#frameViews.length = 0;
       this.#frames = EMPTY;
       this.#borrowed = 0;
@@ -206,7 +216,8 @@ export class MetadataWorkspace {
     this.assertFrame(target);
     const index = handle % 8;
     if (this.#controlHandles[index] !== handle) return false;
-    target.fill(0);
+    // Cached entries always have span === METADATA_SMALL_BYTES; overwriting [0..span) replaces
+    // every byte read or checksummed by MetadataJournal.read().
     target.set(
       this.#controls.subarray(index * METADATA_SMALL_BYTES, (index + 1) * METADATA_SMALL_BYTES),
     );
@@ -240,6 +251,7 @@ export class MetadataWorkspace {
     if (this.#active) throw new TypeError("Cannot close an active workspace");
     if (this.#closed) return;
     this.#frames = EMPTY;
+    this.#pool.length = 0;
     this.#io = new Uint8Array(0);
     this.#controls = new Uint8Array(0);
     this.#controlHandles = new Float64Array(0);
@@ -255,9 +267,11 @@ export class MetadataWorkspace {
 const viewOf = (frame: Uint8Array) =>
   new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
 function initialize(frame: Uint8Array, kind: number): void {
-  frame.fill(0);
-  viewOf(frame).setUint32(0, MAGIC, true);
-  viewOf(frame).setUint32(4, kind, true);
+  if (kind === DESCRIPTOR || kind === FREE) frame.fill(0, 0, METADATA_SMALL_BYTES);
+  else frame.fill(0);
+  const view = viewOf(frame);
+  view.setUint32(0, MAGIC, true);
+  view.setUint32(4, kind, true);
 }
 function safe(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;

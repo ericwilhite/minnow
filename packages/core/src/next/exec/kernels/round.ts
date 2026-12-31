@@ -2,7 +2,7 @@
 import type { PhysicalType } from "../../types.js";
 import type { Batch, Selection, Vector } from "../../vector/vector.js";
 import { NumericOutOfRangeError } from "../errors.js";
-import { DecimalOutputBuffer, coefficientAt, scaleAt, specialAt } from "./numeric.js";
+import { DecimalOutputBuffer, POW10, coefficientAt, scaleAt, specialAt } from "./numeric.js";
 import {
   countIn,
   flatOf,
@@ -24,23 +24,28 @@ function digitsOf(value: bigint): number {
   return value.toString().length - (value < 0n ? 1 : 0);
 }
 
+/* eslint-disable @typescript-eslint/non-nullable-type-assertion-style */
 /** Exact safe-coefficient path: every retained integer operation stays inside the safe range. */
 function safeRound(value: number, from: number, to: number, trunc: boolean): number | null {
   if (value === 0) return 0;
   if (to >= from) {
-    if (to - from > 15) return null;
-    const out = value * 10 ** (to - from);
+    const diff = to - from;
+    if (diff > 15) return null;
+    const out = diff === 0 ? value : value * (POW10[diff] as number);
     return Number.isSafeInteger(out) ? out : null;
   }
   const removed = from - to;
   if (removed > 16) return 0;
-  const divisor = 10 ** removed;
+  const divisor = removed <= 15 ? (POW10[removed] as number) : 1e16;
   const whole = Math.trunc(value / divisor);
   const remainder = value - whole * divisor;
   const rounded = trunc
     ? whole
     : whole + (Math.abs(remainder) * 2 >= divisor ? (value < 0 ? -1 : 1) : 0);
-  const out = to < 0 ? rounded * 10 ** -to : rounded;
+  if (to >= 0) return Number.isSafeInteger(rounded) ? rounded + 0 : null;
+  const shift = -to;
+  if (shift > 15) return null;
+  const out = rounded * (POW10[shift] as number);
   return Number.isSafeInteger(out) ? out + 0 : null;
 }
 
@@ -90,18 +95,57 @@ class NumericRound implements Compiled {
       const outSafe = out.safe;
       const outScales = out.scales;
       let allSafe = true;
-      for (let row = 0; row < len; row++) {
-        const from = uniform ?? inScales?.[row] ?? 0;
-        if (from > MAX_SCALE) throw new NumericOutOfRangeError("value overflows numeric format");
-        const result = safeRound(inVals[row] ?? 0, from, to, this.trunc);
-        if (result === null) {
-          allSafe = false;
-          break;
+      if (to >= 0 && !this.trunc) {
+        for (let row = 0; row < len; row++) {
+          const from = uniform ?? inScales?.[row] ?? 0;
+          if (from > MAX_SCALE) throw new NumericOutOfRangeError("value overflows numeric format");
+          const value = inVals[row] ?? 0;
+          let result: number;
+          if (value === 0) {
+            result = 0;
+          } else if (to >= from) {
+            const diff = to - from;
+            if (diff > 15) {
+              allSafe = false;
+              break;
+            }
+            const scaled = diff === 0 ? value : value * (POW10[diff] as number);
+            if (!Number.isSafeInteger(scaled)) {
+              allSafe = false;
+              break;
+            }
+            result = scaled;
+          } else {
+            const removed = from - to;
+            if (removed > 16) {
+              result = 0;
+            } else {
+              const divisor = removed <= 15 ? (POW10[removed] as number) : 1e16;
+              const whole = Math.trunc(value / divisor);
+              const rem = value - whole * divisor;
+              const absRem = rem < 0 ? -rem : rem;
+              const rounded = absRem * 2 >= divisor ? whole + (value < 0 ? -1 : 1) : whole;
+              result = rounded + 0;
+            }
+          }
+          outSafe[row] = result;
+          outScales[row] = display;
         }
-        outSafe[row] = result;
-        outScales[row] = display;
+      } else {
+        for (let row = 0; row < len; row++) {
+          const from = uniform ?? inScales?.[row] ?? 0;
+          if (from > MAX_SCALE) throw new NumericOutOfRangeError("value overflows numeric format");
+          const result = safeRound(inVals[row] ?? 0, from, to, this.trunc);
+          if (result === null) {
+            allSafe = false;
+            break;
+          }
+          outSafe[row] = result;
+          outScales[row] = display;
+        }
       }
       if (allSafe) return out.finishDenseSafe(len);
+      /* eslint-enable @typescript-eslint/non-nullable-type-assertion-style */
     }
     out.validity.fill(0);
     const active = rowsIn(selection),

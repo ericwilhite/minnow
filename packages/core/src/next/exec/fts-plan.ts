@@ -24,7 +24,8 @@ import { drive, isPromise, type Operator, type BatchSource, type SourceItem } fr
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 
 export function configurePlanFtsArena(runtime: QueryRuntime, arena: OutputArena): void {
-  configureFtsWorkspace(arena, ftsRuntimeBytes.get(runtime) ?? FTS_WORKSPACE_BYTES);
+  const bytes = ftsRuntimeBytes.get(runtime);
+  if (bytes !== undefined) configureFtsWorkspace(arena, bytes);
 }
 interface FtsOwner {
   readonly closed: Promise<void>;

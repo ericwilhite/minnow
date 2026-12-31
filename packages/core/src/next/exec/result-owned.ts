@@ -74,7 +74,7 @@ function ownsFlat(
 
 export function ownedResultColumns(
   batch: Batch,
-  ids: ReadonlyArray<number | null>,
+  ids: ReadonlyArray<number | null> | null,
   transfer: Transfer | null,
   budget: ByteBudget,
 ): Array<WireVector | null> | null {
@@ -91,7 +91,7 @@ export function ownedResultColumns(
   const columns = batch.columns.map((v, c): WireVector | null => {
     if (v.form === "flat" && ownsFlat(v, n, allowed, capacity))
       return { form: "flat", length: n, data: v.data, validity: v.validity };
-    const id = ids[c];
+    const id = ids?.[c];
     if (
       v.form === "dictionary" &&
       id !== null &&

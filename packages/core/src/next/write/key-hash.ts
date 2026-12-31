@@ -1028,23 +1028,47 @@ export class KeyDelta implements OrderHost {
     const computed = this._computed;
     const contiguous = typeof rowIds === "number";
     const baseRowId = contiguous ? rowIds + rowOffset : 0;
-    for (let k = 0; k < count; k++) {
-      if (skip?.(k) === true) continue;
-      const start = offsets[k] ?? 0;
-      const end = offsets[k + 1] ?? 0;
-      hashKey(bytes, start, end, computed);
-      const hash = computed.first | 0;
-      const bloomHash = computed.second | 0;
-      let keySlot = this.find(bytes, start, end, hash);
-      if (keySlot < 0) keySlot = this.#insertKey(bytes, start, end, hash, bloomHash);
-      const entry = this.entryCount;
-      this._rowIds[entry] = contiguous ? baseRowId + k : (rowIds[rowOffset + k] ?? 0);
-      this._seqs[entry] = seq;
-      this._tombstones[entry] = 0;
-      this._next[entry] = this._head[keySlot] ?? -1;
-      this._keyOf[entry] = keySlot;
-      this._head[keySlot] = entry;
-      this.entryCount = entry + 1;
+    const entryRowIds = this._rowIds;
+    const entrySeqs = this._seqs;
+    const entryTombstones = this._tombstones;
+    const entryNext = this._next;
+    const entryKeyOf = this._keyOf;
+    let entry = this.entryCount;
+    try {
+      for (let k = 0; k < count; k++) {
+        if (skip?.(k) === true) continue;
+        const start = offsets[k] ?? 0;
+        const end = offsets[k + 1] ?? 0;
+        hashKey(bytes, start, end, computed);
+        const hash = computed.first | 0;
+        const bloomHash = computed.second | 0;
+        const slots = this._slots;
+        const hashes = this._hashes;
+        const mask = this._mask;
+        let slot = hash & mask;
+        let keySlot = -1;
+        for (;;) {
+          const existing = slots[slot] ?? 0;
+          if (existing === 0) break;
+          const idx = existing - 1;
+          if (hashes[idx] === hash && this.#sameKey(idx, bytes, start, end)) {
+            keySlot = idx;
+            break;
+          }
+          slot = (slot + 1) & mask;
+        }
+        if (keySlot < 0)
+          keySlot = this.#insertKey(bytes, start, end, hash, bloomHash, false, false, slot);
+        entryRowIds[entry] = contiguous ? baseRowId + k : (rowIds[rowOffset + k] ?? 0);
+        entrySeqs[entry] = seq;
+        entryTombstones[entry] = 0;
+        entryNext[entry] = this._head[keySlot] ?? -1;
+        entryKeyOf[entry] = keySlot;
+        this._head[keySlot] = entry;
+        entry++;
+      }
+    } finally {
+      this.entryCount = entry;
     }
     if (this.entryCount > entryBase) this.#recordSeq(entryBase, seq);
   }
@@ -1162,7 +1186,32 @@ export class KeyDelta implements OrderHost {
       ordered.appendSortedBatch(SLICE_ORDER, count);
       return;
     }
-    this.#sortSlice(base, count);
+    let preSorted = true;
+    if (this._ascendingKeys) {
+      const keyOf = this._keyOf;
+      let prevKey = keyOf[base] ?? 0;
+      for (let k = 1; k < count; k++) {
+        const entry = base + k;
+        const key = keyOf[entry] ?? 0;
+        if (key < prevKey || (key === prevKey && this.#compareEntry(entry - 1, entry) > 0)) {
+          preSorted = false;
+          break;
+        }
+        prevKey = key;
+      }
+    } else {
+      for (let k = 1; k < count; k++) {
+        if (this.#compareEntry(base + k - 1, base + k) > 0) {
+          preSorted = false;
+          break;
+        }
+      }
+    }
+    if (preSorted) {
+      for (let k = 0; k < count; k++) SLICE_ORDER[k] = base + k;
+    } else {
+      this.#sortSlice(base, count);
+    }
     // Repeats of one key in row order are an implicit run too, as `OrderedEntries.add` keeps them.
     if (ordered.canAddLinear(base) && (base === 0 || this.#compareEntry(base - 1, base) < 0)) {
       let k = 0;
@@ -1174,36 +1223,43 @@ export class KeyDelta implements OrderHost {
 
   /**
    * Leaves entries `base … base + count − 1` in key order in `SLICE_ORDER`. Each sorts as one
-   * number: the five bytes after the prefix every key of the slice shares, then its place in the
-   * slice. Entries those bytes do not tell apart are compared whole.
+   * number: when keys were inserted in ascending order, `keyOf` itself is monotonic; otherwise the
+   * five bytes after the prefix every key of the slice shares, then its place in the slice.
+   * Entries those numbers do not tell apart are compared whole.
    */
   #sortSlice(base: number, count: number): void {
-    const arena = this._arena,
-      starts = this._keyStart,
-      ends = this._keyEnd,
-      keyOf = this._keyOf;
-    const first = keyOf[base] ?? 0,
-      firstStart = starts[first] ?? 0;
-    let shared = (ends[first] ?? 0) - firstStart;
-    for (let k = 1; k < count && shared > 0; k++) {
-      const slot = keyOf[base + k] ?? 0,
-        start = starts[slot] ?? 0;
-      const most = Math.min(shared, (ends[slot] ?? 0) - start);
-      let same = 0;
-      while (same < most && arena[start + same] === arena[firstStart + same]) same++;
-      shared = same;
-    }
-    for (let k = 0; k < count; k++) {
-      const slot = keyOf[base + k] ?? 0,
-        end = ends[slot] ?? 0,
-        at = (starts[slot] ?? 0) + shared;
-      const high = at < end ? (arena[at] ?? 0) : 0;
-      const low =
-        ((at + 1 < end ? (arena[at + 1] ?? 0) : 0) << 24) |
-        ((at + 2 < end ? (arena[at + 2] ?? 0) : 0) << 16) |
-        ((at + 3 < end ? (arena[at + 3] ?? 0) : 0) << 8) |
-        (at + 4 < end ? (arena[at + 4] ?? 0) : 0);
-      SLICE_KEYS[k] = (high * 0x1_0000_0000 + (low >>> 0)) * BATCH_ENTRIES + k;
+    const keyOf = this._keyOf;
+    if (this._ascendingKeys && this.keyCount <= 4_194_303) {
+      for (let k = 0; k < count; k++) {
+        SLICE_KEYS[k] = (keyOf[base + k] ?? 0) * BATCH_ENTRIES + k;
+      }
+    } else {
+      const arena = this._arena,
+        starts = this._keyStart,
+        ends = this._keyEnd;
+      const first = keyOf[base] ?? 0,
+        firstStart = starts[first] ?? 0;
+      let shared = (ends[first] ?? 0) - firstStart;
+      for (let k = 1; k < count && shared > 0; k++) {
+        const slot = keyOf[base + k] ?? 0,
+          start = starts[slot] ?? 0;
+        const most = Math.min(shared, (ends[slot] ?? 0) - start);
+        let same = 0;
+        while (same < most && arena[start + same] === arena[firstStart + same]) same++;
+        shared = same;
+      }
+      for (let k = 0; k < count; k++) {
+        const slot = keyOf[base + k] ?? 0,
+          end = ends[slot] ?? 0,
+          at = (starts[slot] ?? 0) + shared;
+        const high = at < end ? (arena[at] ?? 0) : 0;
+        const low =
+          ((at + 1 < end ? (arena[at + 1] ?? 0) : 0) << 24) |
+          ((at + 2 < end ? (arena[at + 2] ?? 0) : 0) << 16) |
+          ((at + 3 < end ? (arena[at + 3] ?? 0) : 0) << 8) |
+          (at + 4 < end ? (arena[at + 4] ?? 0) : 0);
+        SLICE_KEYS[k] = (high * 0x1_0000_0000 + (low >>> 0)) * BATCH_ENTRIES + k;
+      }
     }
     SLICE_KEYS.subarray(0, count).sort();
     let runFrom = 0,
@@ -1323,73 +1379,117 @@ export class KeyDelta implements OrderHost {
       const initialChainBytes = 64 * 4;
       this.#reserve(initialChainBytes);
       scratchBytes += initialChainBytes;
-      let chain = new Int32Array(64);
       const flushBufBytes = 1024 * 4;
       this.#reserve(flushBufBytes);
       scratchBytes += flushBufBytes;
       const flushBuf = new Int32Array(1024);
-      let flushLen = 0;
-      for (let i = 0; i < keyCount; i++) {
-        const keySlot = keyOrder[i] ?? 0;
-        let len = 0;
-        let ascendingRev = true;
-        let prevRowId = Infinity;
-        let prevEntry = Infinity;
-        for (let e = heads[keySlot] ?? -1; e >= 0; e = nexts[e] ?? -1) {
-          if (len === chain.length) {
-            const nextLen = chain.length * 2;
-            const nextBytes = nextLen * 4;
-            this.#reserve(nextBytes);
-            scratchBytes += nextBytes;
-            const grown = new Int32Array(nextLen);
-            grown.set(chain);
-            const prevBytes = chain.byteLength;
-            chain = grown;
-            this.#free(prevBytes);
-            scratchBytes -= prevBytes;
-          }
-          chain[len++] = e;
-          const r = rowIds[e] ?? 0;
-          if (r > prevRowId || (r === prevRowId && e > prevEntry)) ascendingRev = false;
-          prevRowId = r;
-          prevEntry = e;
-        }
-        if (len === 0) continue;
-        if (len === 1) {
-          flushBuf[flushLen++] = chain[0] ?? 0;
-          if (flushLen === flushBuf.length) {
-            ordered.appendSortedBatch(flushBuf, flushLen);
-            flushLen = 0;
-            yield;
-          }
-        } else if (ascendingRev) {
-          for (let j = len - 1; j >= 0; j--) {
-            flushBuf[flushLen++] = chain[j] ?? 0;
-            if (flushLen === flushBuf.length) {
-              ordered.appendSortedBatch(flushBuf, flushLen);
-              flushLen = 0;
-              yield;
+      const state = {
+        chain: new Int32Array(64),
+        scratchBytes,
+        keyIdx: 0,
+        pendingChainLen: 0,
+        pendingChainPos: 0,
+        pendingAscendingRev: false,
+      };
+      const growChain = (): void => {
+        const nextLen = state.chain.length * 2;
+        const nextBytes = nextLen * 4;
+        this.#reserve(nextBytes);
+        state.scratchBytes += nextBytes;
+        const grown = new Int32Array(nextLen);
+        grown.set(state.chain);
+        const prevBytes = state.chain.byteLength;
+        state.chain = grown;
+        this.#free(prevBytes);
+        state.scratchBytes -= prevBytes;
+      };
+      const fillChunk = (): number => {
+        let flushLen = 0;
+        const flushCap = flushBuf.length;
+        // Drain any remainder of a multi-entry chain that filled the previous flushBuf.
+        if (state.pendingChainLen > 0) {
+          const chain = state.chain;
+          if (state.pendingAscendingRev) {
+            let j = state.pendingChainPos;
+            while (j >= 0 && flushLen < flushCap) flushBuf[flushLen++] = chain[j--] ?? 0;
+            if (j >= 0) {
+              state.pendingChainPos = j;
+              return flushLen;
+            }
+          } else {
+            let j = state.pendingChainPos;
+            const end = state.pendingChainLen;
+            while (j < end && flushLen < flushCap) flushBuf[flushLen++] = chain[j++] ?? 0;
+            if (j < end) {
+              state.pendingChainPos = j;
+              return flushLen;
             }
           }
-        } else {
-          const slice = chain.subarray(0, len);
-          slice.sort(
-            (a, b) =>
-              (rowIds[a] ?? 0) - (rowIds[b] ?? 0) ||
-              (tombstones[a] ?? 0) - (tombstones[b] ?? 0) ||
-              a - b,
-          );
-          for (let j = 0; j < len; j++) {
-            flushBuf[flushLen++] = slice[j] ?? 0;
-            if (flushLen === flushBuf.length) {
-              ordered.appendSortedBatch(flushBuf, flushLen);
-              flushLen = 0;
-              yield;
+          state.pendingChainLen = 0;
+        }
+        let i = state.keyIdx;
+        while (i < keyCount && flushLen < flushCap) {
+          const keySlot = keyOrder[i++] ?? 0;
+          const head = heads[keySlot] ?? -1;
+          if (head < 0) continue;
+          const second = nexts[head] ?? -1;
+          if (second < 0) {
+            flushBuf[flushLen++] = head;
+            continue;
+          }
+          let len = 0;
+          let ascendingRev = true;
+          let prevRowId = Infinity;
+          let prevEntry = Infinity;
+          for (let e = head; e >= 0; e = nexts[e] ?? -1) {
+            if (len === state.chain.length) growChain();
+            state.chain[len++] = e;
+            const r = rowIds[e] ?? 0;
+            if (r > prevRowId || (r === prevRowId && e > prevEntry)) ascendingRev = false;
+            prevRowId = r;
+            prevEntry = e;
+          }
+          const chain = state.chain;
+          if (ascendingRev) {
+            let j = len - 1;
+            while (j >= 0 && flushLen < flushCap) flushBuf[flushLen++] = chain[j--] ?? 0;
+            if (j >= 0) {
+              state.pendingChainLen = len;
+              state.pendingChainPos = j;
+              state.pendingAscendingRev = true;
+              break;
+            }
+          } else {
+            const slice = chain.subarray(0, len);
+            slice.sort(
+              (a, b) =>
+                (rowIds[a] ?? 0) - (rowIds[b] ?? 0) ||
+                (tombstones[a] ?? 0) - (tombstones[b] ?? 0) ||
+                a - b,
+            );
+            let j = 0;
+            while (j < len && flushLen < flushCap) flushBuf[flushLen++] = slice[j++] ?? 0;
+            if (j < len) {
+              state.pendingChainLen = len;
+              state.pendingChainPos = j;
+              state.pendingAscendingRev = false;
+              break;
             }
           }
         }
+        state.keyIdx = i;
+        return flushLen;
+      };
+      try {
+        for (;;) {
+          const flushLen = fillChunk();
+          if (flushLen === 0) break;
+          ordered.appendSortedBatch(flushBuf, flushLen);
+          if (flushLen === flushBuf.length) yield;
+        }
+      } finally {
+        scratchBytes = state.scratchBytes;
       }
-      if (flushLen > 0) ordered.appendSortedBatch(flushBuf, flushLen);
       complete = true;
     } finally {
       // Refused memory, or given up at a slice point.

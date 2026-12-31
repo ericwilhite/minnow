@@ -13,6 +13,7 @@ const LOOP_COPY_BYTES = 4096;
 const SMALL_COPY = 16;
 
 type Varlen = Extract<VectorData, { layout: "varlen" }>;
+type Decimal = Extract<VectorData, { layout: "decimal" }>;
 type Int64Values = Extract<VectorData, { layout: "int64" }>["values"];
 
 interface ResolvedColumn {
@@ -33,6 +34,9 @@ export interface PackedFramePlan {
   readonly varlenBytes: Int32Array;
   readonly hasNulls: Uint8Array;
   readonly nullsEmpty: Uint8Array;
+  readonly hasSpecials: Uint8Array;
+  /** Minimum decimal coefficient tier for each column (0 = safe, 1 = int64, 2 = int128). */
+  readonly decimalTier: Uint8Array;
 }
 
 function fixedRowBytes(data: VectorData): number {
@@ -152,22 +156,66 @@ function copyValidityRange(src: Validity, from: number, n: number, dst: Uint32Ar
   }
 }
 
+function int128SlotTier(limbs: Uint32Array, slot: number): 0 | 1 | 2 {
+  const base = slot * 4;
+  const w0 = (limbs[base] ?? 0) | 0;
+  const w1 = (limbs[base + 1] ?? 0) | 0;
+  const sign = w1 >> 31;
+  if (((limbs[base + 2] ?? 0) | 0) !== sign || ((limbs[base + 3] ?? 0) | 0) !== sign) return 2;
+  return Number.isNaN(safeFromWords(w0, w1)) ? 1 : 0;
+}
+
 function measureColumn(
   col: ResolvedColumn,
   selection: Uint16Array | null,
   at: number,
   n: number,
-): { readonly varlenBytes: number; readonly hasNulls: boolean; readonly nullsEmpty: boolean } {
+): {
+  readonly varlenBytes: number;
+  readonly hasNulls: boolean;
+  readonly nullsEmpty: boolean;
+  readonly hasSpecials: boolean;
+  readonly decimalTier: 0 | 1 | 2;
+} {
   const { form, flat, validity, codes, layout } = col;
   if (form === 1) {
     const isNull = validity !== null && !isValidBit(validity, 0);
-    if (isNull) return { varlenBytes: 0, hasNulls: true, nullsEmpty: true };
-    if (layout !== "varlen") return { varlenBytes: 0, hasNulls: false, nullsEmpty: true };
+    if (isNull)
+      return {
+        varlenBytes: 0,
+        hasNulls: true,
+        nullsEmpty: true,
+        hasSpecials: false,
+        decimalTier: 0,
+      };
+    if (layout === "decimal") {
+      const dec = flat.data as Decimal;
+      const hasSpecials = dec.specials !== null && (dec.specials[0] ?? 0) !== 0;
+      const decimalTier: 0 | 1 | 2 =
+        hasSpecials || dec.coefficients.repr === "safe"
+          ? 0
+          : dec.coefficients.repr === "int64"
+            ? 1
+            : dec.coefficients.repr === "int128"
+              ? int128SlotTier(dec.coefficients.limbs, 0)
+              : 2;
+      return { varlenBytes: 0, hasNulls: false, nullsEmpty: true, hasSpecials, decimalTier };
+    }
+    if (layout !== "varlen")
+      return {
+        varlenBytes: 0,
+        hasNulls: false,
+        nullsEmpty: true,
+        hasSpecials: false,
+        decimalTier: 0,
+      };
     const offsets = (flat.data as Varlen).offsets;
     return {
       varlenBytes: n * ((offsets[1] ?? 0) - (offsets[0] ?? 0)),
       hasNulls: false,
       nullsEmpty: true,
+      hasSpecials: false,
+      decimalTier: 0,
     };
   }
   if (form === 0) {
@@ -184,7 +232,30 @@ function measureColumn(
         }
       }
     }
-    if (layout !== "varlen") return { varlenBytes: 0, hasNulls, nullsEmpty: true };
+    if (layout === "decimal") {
+      const dec = flat.data as Decimal;
+      const sp = dec.specials;
+      const limbs = dec.coefficients.repr === "int128" ? dec.coefficients.limbs : null;
+      let hasSpecials = false;
+      let decimalTier: 0 | 1 | 2 = dec.coefficients.repr === "int64" ? 1 : 0;
+      if (sp !== null || limbs !== null) {
+        for (let i = 0; i < n; i++) {
+          const row = selection === null ? at + i : (selection[at + i] ?? 0);
+          if (hasNulls && validity !== null && !isValidBit(validity, row)) continue;
+          if (sp !== null && (sp[row] ?? 0) !== 0) {
+            hasSpecials = true;
+            continue;
+          }
+          if (limbs !== null && decimalTier < 2) {
+            const t = int128SlotTier(limbs, row);
+            if (t > decimalTier) decimalTier = t;
+          }
+        }
+      }
+      return { varlenBytes: 0, hasNulls, nullsEmpty: true, hasSpecials, decimalTier };
+    }
+    if (layout !== "varlen")
+      return { varlenBytes: 0, hasNulls, nullsEmpty: true, hasSpecials: false, decimalTier: 0 };
     const offsets = (flat.data as Varlen).offsets;
     if (!hasNulls || validity === null) {
       if (selection === null) {
@@ -192,6 +263,8 @@ function measureColumn(
           varlenBytes: (offsets[at + n] ?? 0) - (offsets[at] ?? 0),
           hasNulls: false,
           nullsEmpty: true,
+          hasSpecials: false,
+          decimalTier: 0,
         };
       }
       let bytes = 0;
@@ -199,7 +272,13 @@ function measureColumn(
         const row = selection[at + i] ?? 0;
         bytes += (offsets[row + 1] ?? 0) - (offsets[row] ?? 0);
       }
-      return { varlenBytes: bytes, hasNulls: false, nullsEmpty: true };
+      return {
+        varlenBytes: bytes,
+        hasNulls: false,
+        nullsEmpty: true,
+        hasSpecials: false,
+        decimalTier: 0,
+      };
     }
     let bytes = 0;
     let nullsEmpty = true;
@@ -220,11 +299,22 @@ function measureColumn(
         }
       }
     }
-    return { varlenBytes: bytes, hasNulls: true, nullsEmpty };
+    return {
+      varlenBytes: bytes,
+      hasNulls: true,
+      nullsEmpty,
+      hasSpecials: false,
+      decimalTier: 0,
+    };
   }
   // Dictionary source
   const offsets = layout === "varlen" ? (flat.data as Varlen).offsets : null;
+  const dec = layout === "decimal" ? (flat.data as Decimal) : null;
+  const sp = dec?.specials ?? null;
+  const limbs = dec !== null && dec.coefficients.repr === "int128" ? dec.coefficients.limbs : null;
   let hasNulls = false;
+  let hasSpecials = false;
+  let decimalTier: 0 | 1 | 2 = dec !== null && dec.coefficients.repr === "int64" ? 1 : 0;
   let bytes = 0;
   for (let i = 0; i < n; i++) {
     const row = selection === null ? at + i : (selection[at + i] ?? 0);
@@ -232,11 +322,16 @@ function measureColumn(
       hasNulls = true;
       continue;
     }
-    if (offsets === null) continue;
     const code = codes?.[row] ?? 0;
-    bytes += (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
+    if (sp !== null && (sp[code] ?? 0) !== 0) {
+      hasSpecials = true;
+    } else if (limbs !== null && decimalTier < 2) {
+      const t = int128SlotTier(limbs, code);
+      if (t > decimalTier) decimalTier = t;
+    }
+    if (offsets !== null) bytes += (offsets[code + 1] ?? 0) - (offsets[code] ?? 0);
   }
-  return { varlenBytes: bytes, hasNulls, nullsEmpty: false };
+  return { varlenBytes: bytes, hasNulls, nullsEmpty: false, hasSpecials, decimalTier };
 }
 
 /**
@@ -342,6 +437,8 @@ export function planPackedFrame(
   const varlenBytes = new Int32Array(width);
   const hasNulls = new Uint8Array(width);
   const nullsEmpty = new Uint8Array(width);
+  const hasSpecials = new Uint8Array(width);
+  const decimalTier = new Uint8Array(width);
   const validWordBytes = 4 * ((n + 31) >>> 5);
   let payloadBytes = 0;
   for (let c = 0; c < width; c++) {
@@ -351,12 +448,30 @@ export function planPackedFrame(
     varlenBytes[c] = m.varlenBytes;
     hasNulls[c] = m.hasNulls ? 1 : 0;
     nullsEmpty[c] = m.nullsEmpty ? 1 : 0;
+    hasSpecials[c] = m.hasSpecials ? 1 : 0;
+    decimalTier[c] = m.decimalTier;
+    let omitted = 0;
+    if (col.layout === "decimal") {
+      const dec = col.flat.data as Decimal;
+      if (dec.specials !== null && !m.hasSpecials) omitted += n;
+      if (dec.coefficients.repr === "int128" && m.decimalTier < 2) omitted += 8 * n;
+    }
     payloadBytes +=
-      n * col.fixedPerRow +
+      n * col.fixedPerRow -
+      omitted +
       (col.layout === "varlen" ? 4 + m.varlenBytes : 0) +
       (m.hasNulls ? validWordBytes : 0);
   }
-  return { rows: n, payloadBytes, columns, varlenBytes, hasNulls, nullsEmpty };
+  return {
+    rows: n,
+    payloadBytes,
+    columns,
+    varlenBytes,
+    hasNulls,
+    nullsEmpty,
+    hasSpecials,
+    decimalTier,
+  };
 }
 
 function packValidity(
@@ -587,7 +702,7 @@ export function materializePackedFrame(
       case "decimal": {
         const srcDec = srcData;
         const scales = srcDec.scales !== null ? new Uint16Array(n) : null;
-        const specials = srcDec.specials !== null ? new Uint8Array(n) : null;
+        const specials = (plan.hasSpecials[c] ?? 0) !== 0 ? new Uint8Array(n) : null;
         if (scales !== null && srcDec.scales !== null) {
           if (col.form === 1) {
             if (!hasNulls) scales.fill(srcDec.scales[0] ?? 0);
@@ -632,41 +747,94 @@ export function materializePackedFrame(
             specials,
           };
         } else if (srcC.repr === "int128") {
-          const dst = new Uint32Array(n * 4);
+          const tier = plan.decimalTier[c] ?? 2;
           const src = srcC.limbs;
-          if (col.form === 1) {
-            if (!hasNulls) {
-              const l0 = src[0] ?? 0,
-                l1 = src[1] ?? 0,
-                l2 = src[2] ?? 0,
-                l3 = src[3] ?? 0;
+          if (tier === 0) {
+            const dst = new Float64Array(n);
+            if (col.form === 1) {
+              if (!hasNulls && (srcDec.specials?.[0] ?? 0) === 0)
+                dst.fill(safeFromWords((src[0] ?? 0) | 0, (src[1] ?? 0) | 0));
+            } else {
               for (let i = 0; i < n; i++) {
-                const d = i * 4;
-                dst[d] = l0;
-                dst[d + 1] = l1;
-                dst[d + 2] = l2;
-                dst[d + 3] = l3;
+                if (validity !== null && !isValidBit(validity, i)) continue;
+                const slot = packSlot(col, selection, at, i);
+                if (srcDec.specials !== null && (srcDec.specials[slot] ?? 0) !== 0) continue;
+                const base = slot * 4;
+                dst[i] = safeFromWords((src[base] ?? 0) | 0, (src[base + 1] ?? 0) | 0);
               }
             }
-          } else if (flatDense) {
-            dst.set(src.subarray(at * 4, (at + n) * 4), 0);
-          } else {
-            for (let i = 0; i < n; i++) {
-              const s = packSlot(col, selection, at, i) * 4;
-              const d = i * 4;
-              dst[d] = src[s] ?? 0;
-              dst[d + 1] = src[s + 1] ?? 0;
-              dst[d + 2] = src[s + 2] ?? 0;
-              dst[d + 3] = src[s + 3] ?? 0;
+            data = {
+              layout: "decimal",
+              scale: srcDec.scale,
+              scales,
+              coefficients: { repr: "safe", values: dst },
+              specials,
+            };
+          } else if (tier === 1) {
+            const dst = new BigInt64Array(n);
+            const dstWords = wordsOf(dst);
+            if (col.form === 1) {
+              if (!hasNulls && (srcDec.specials?.[0] ?? 0) === 0) {
+                const lo = (src[0] ?? 0) | 0;
+                const hi = (src[1] ?? 0) | 0;
+                for (let i = 0; i < n; i++) {
+                  dstWords[i * 2] = lo;
+                  dstWords[i * 2 + 1] = hi;
+                }
+              }
+            } else {
+              for (let i = 0; i < n; i++) {
+                if (validity !== null && !isValidBit(validity, i)) continue;
+                const slot = packSlot(col, selection, at, i);
+                if (srcDec.specials !== null && (srcDec.specials[slot] ?? 0) !== 0) continue;
+                const base = slot * 4;
+                dstWords[i * 2] = (src[base] ?? 0) | 0;
+                dstWords[i * 2 + 1] = (src[base + 1] ?? 0) | 0;
+              }
             }
+            data = {
+              layout: "decimal",
+              scale: srcDec.scale,
+              scales,
+              coefficients: { repr: "int64", values: dst },
+              specials,
+            };
+          } else {
+            const dst = new Uint32Array(n * 4);
+            if (col.form === 1) {
+              if (!hasNulls) {
+                const l0 = src[0] ?? 0,
+                  l1 = src[1] ?? 0,
+                  l2 = src[2] ?? 0,
+                  l3 = src[3] ?? 0;
+                for (let i = 0; i < n; i++) {
+                  const d = i * 4;
+                  dst[d] = l0;
+                  dst[d + 1] = l1;
+                  dst[d + 2] = l2;
+                  dst[d + 3] = l3;
+                }
+              }
+            } else if (flatDense) {
+              dst.set(src.subarray(at * 4, (at + n) * 4), 0);
+            } else {
+              for (let i = 0; i < n; i++) {
+                const s = packSlot(col, selection, at, i) * 4;
+                const d = i * 4;
+                dst[d] = src[s] ?? 0;
+                dst[d + 1] = src[s + 1] ?? 0;
+                dst[d + 2] = src[s + 2] ?? 0;
+                dst[d + 3] = src[s + 3] ?? 0;
+              }
+            }
+            data = {
+              layout: "decimal",
+              scale: srcDec.scale,
+              scales,
+              coefficients: { repr: "int128", limbs: dst },
+              specials,
+            };
           }
-          data = {
-            layout: "decimal",
-            scale: srcDec.scale,
-            scales,
-            coefficients: { repr: "int128", limbs: dst },
-            specials,
-          };
         } else {
           throw new TypeError("Wide decimal must use ColumnStore path");
         }

@@ -393,4 +393,114 @@ describe("decimal arithmetic: exact, per-slot scales, every tier (generated)", (
       [-1n, 4],
     ]);
   });
+
+  it("fused float64 (a * b) * (c ± d) matches exact IEEE-754 semantics and preserves left-to-right error order", () => {
+    // 1. Constant c: (a * b) * (1 - d) and (a * b) * (1 + d) including 4x unroll tail, 0, -0, NaN, NULL.
+    const a = numbers(F64, [2, 3, 4, 5, 6, 0, -0, Number.NaN, 10]);
+    const b = numbers(F64, [10, 20, 30, 40, 50, 7, 8, 9, null]);
+    const d = numbers(F64, [0.1, 0.2, 0.25, 0.5, 0.0, 0.3, 0.4, 0.5, 0.1]);
+    const subExpr = call(
+      "mul",
+      F64,
+      call("mul", F64, col(0, F64), col(1, F64)),
+      call("sub", F64, lit(numbers(F64, [1])), col(2, F64)),
+    );
+    const addExpr = call(
+      "mul",
+      F64,
+      call("mul", F64, col(0, F64), col(1, F64)),
+      call("add", F64, lit(numbers(F64, [1])), col(2, F64)),
+    );
+    const batch = batchOf([a, b, d]);
+    const gotSub = evaluate(subExpr, batch);
+    const gotAdd = evaluate(addExpr, batch);
+    const aVals = [2, 3, 4, 5, 6, 0, -0, Number.NaN, 10];
+    const bVals = [10, 20, 30, 40, 50, 7, 8, 9, null];
+    const dVals = [0.1, 0.2, 0.25, 0.5, 0.0, 0.3, 0.4, 0.5, 0.1];
+    for (let i = 0; i < aVals.length; i++) {
+      const av = aVals[i] ?? 0;
+      const bv = bVals[i];
+      const dv = dVals[i] ?? 0;
+      if (bv === null || bv === undefined) {
+        expect(gotSub[i]).toBeNull();
+        expect(gotAdd[i]).toBeNull();
+      } else {
+        expect(Object.is(gotSub[i], av * bv * (1 - dv))).toBe(true);
+        expect(Object.is(gotAdd[i], av * bv * (1 + dv))).toBe(true);
+      }
+    }
+
+    // 2. Flat c: (a * b) * (c - d) overflow & underflow still raise NumericOutOfRangeError (22003).
+    const flatSubExpr = call(
+      "mul",
+      F64,
+      call("mul", F64, col(0, F64), col(1, F64)),
+      call("sub", F64, col(2, F64), col(3, F64)),
+    );
+    expect(() =>
+      evaluate(
+        flatSubExpr,
+        batchOf([
+          numbers(F64, [1e200]),
+          numbers(F64, [1e200]),
+          numbers(F64, [2]),
+          numbers(F64, [1]),
+        ]),
+      ),
+    ).toThrow(NumericOutOfRangeError);
+    expect(() =>
+      evaluate(
+        flatSubExpr,
+        batchOf([
+          numbers(F64, [1e-200]),
+          numbers(F64, [1e-200]),
+          numbers(F64, [2]),
+          numbers(F64, [1]),
+        ]),
+      ),
+    ).toThrow(NumericOutOfRangeError);
+
+    // 3. Error order regression: an error in `right` (`c - 1.0 / d` or `c - sqrt(d - 1)`) must NOT
+    //    mask an overflow raised by `left` (`a * b`).
+    const divRightExpr = call(
+      "mul",
+      F64,
+      call("mul", F64, col(0, F64), col(1, F64)),
+      call("sub", F64, col(2, F64), call("div", F64, lit(numbers(F64, [1])), col(3, F64))),
+    );
+    expect(() =>
+      evaluate(
+        divRightExpr,
+        batchOf([
+          numbers(F64, [1e308]),
+          numbers(F64, [1e308]),
+          numbers(F64, [1]),
+          numbers(F64, [0]),
+        ]),
+      ),
+    ).toThrow(NumericOutOfRangeError);
+
+    const sqrtRightExpr = call(
+      "mul",
+      F64,
+      call("mul", F64, col(0, F64), col(1, F64)),
+      call(
+        "sub",
+        F64,
+        col(2, F64),
+        call("sqrt", F64, call("sub", F64, col(3, F64), lit(numbers(F64, [1])))),
+      ),
+    );
+    expect(() =>
+      evaluate(
+        sqrtRightExpr,
+        batchOf([
+          numbers(F64, [1e308]),
+          numbers(F64, [1e308]),
+          numbers(F64, [1]),
+          numbers(F64, [0]),
+        ]),
+      ),
+    ).toThrow(NumericOutOfRangeError);
+  });
 });

@@ -3,7 +3,9 @@ import { reportListenerError } from "../report-error.js";
 import { ProtocolClient, nextTask, type ProtocolClientOptions } from "./client.js";
 import {
   OwnerConnector,
+  markDeferredBrokerOwner,
   relayPageLifecycle,
+  supportsDeferredBroker,
   type ConnectorOptions,
   type OwnerHandle,
 } from "./connector.js";
@@ -150,6 +152,8 @@ export function connectClient(options: ClientConnectionOptions): MinnowDatabaseC
           }
           return handle;
         };
+  if (startOwner !== null && supportsDeferredBroker(originalStart))
+    markDeferredBrokerOwner(startOwner);
   const tellSuperseded = (reloading: boolean): void => {
     if (!reloading) protocol.endLives();
     try {

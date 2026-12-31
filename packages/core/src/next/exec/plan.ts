@@ -257,7 +257,13 @@ import {
 } from "./agg/ordered-set.js";
 import { ExecutionError, UnsupportedPlanError } from "./errors.js";
 import { stackDepthError } from "../planning-error.js";
-import { conjuncts, FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
+import {
+  conjuncts,
+  FilterOperator,
+  ProjectOperator,
+  PageProjectOperator,
+  TransferHold,
+} from "./filter.js";
 import {
   HashJoin,
   hashJoinMinimumBytes,
@@ -297,7 +303,7 @@ import {
 } from "./key-slots.js";
 import { rowsBudget, runCtePlan } from "./cte-rows.js";
 import { runPageAttempt } from "./page-attempt.js";
-import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
+import { drive, isPromise, type BatchSource, type Operator, type PushResult } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
 import {
@@ -743,6 +749,50 @@ class BoundedGrant implements Grant {
   close(): void {
     this.#target.close();
   }
+}
+
+export function pureColumnProject(columns: readonly number[], downstream: Operator): Operator {
+  const out = new Array<Vector>(columns.length);
+  const hold = new TransferHold();
+  return {
+    get reclassifiesTransfers() {
+      return downstream.reclassifiesTransfers === true;
+    },
+    push(batch, transfer) {
+      if (transfer?.detachableBuffers) {
+        const cols = columns.map((index) => {
+          const v = batch.columns[index];
+          if (v === undefined) throw new TypeError("Missing projected column");
+          return v;
+        });
+        return downstream.push({ ...batch, columns: cols }, transfer);
+      }
+      const src = batch.columns;
+      for (let c = 0; c < columns.length; c++) {
+        const v = src[columns[c] ?? -1];
+        if (v === undefined) throw new TypeError("Missing projected column");
+        out[c] = v;
+      }
+      let result: PushResult;
+      try {
+        result = downstream.push({
+          length: batch.length,
+          columns: out,
+          selection: batch.selection,
+        });
+      } catch (error) {
+        transfer?.release();
+        throw error;
+      }
+      return hold.after(result, transfer);
+    },
+    ready: () => hold.ready(downstream),
+    finish: () => downstream.finish(),
+    abort(reason) {
+      hold.abort();
+      downstream.abort(reason);
+    },
+  };
 }
 
 function instantiate<T>(
@@ -3908,18 +3958,42 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
         );
         const exprCache = arrayQuantifiedCacheSpec(exprs);
         const least = Math.max(4096, minimum + exprCache.literalBytes);
-        fixed(
-          rel,
-          hasJsonExpr || computes || keySlots.size > 0
-            ? (_cap, runtime) =>
-                least +
-                (hasJsonExpr || computes ? expansionStepBytes(runtime, rel.id, computes) : 0) +
-                keySlotCache(exprCache, 1, runtime.governor.capBytes)
-            : least,
-          rel.id,
-          0,
-          arrayCacheParamExtra(exprCache),
-        );
+        const pureMap =
+          rel.op === "project" &&
+          !encoded &&
+          !hasJsonExpr &&
+          !hasSlicedInspect &&
+          !computes &&
+          exprCache.literalBytes === 0 &&
+          keySlots.size === 0 &&
+          rel.exprs.length === rel.output.length &&
+          rel.exprs.every((expr, k) => {
+            if (expr.op !== "column") return false;
+            const before = rel.input.output[expr.index];
+            const after = rel.output[k];
+            return (
+              before !== undefined &&
+              after !== undefined &&
+              samePhysicalType(before.type, expr.type) &&
+              samePhysicalType(expr.type, after.type)
+            );
+          })
+            ? rel.exprs.map((expr) => (expr as Extract<ScalarExpr, { op: "column" }>).index)
+            : null;
+        if (pureMap === null) {
+          fixed(
+            rel,
+            hasJsonExpr || computes || keySlots.size > 0
+              ? (_cap, runtime) =>
+                  least +
+                  (hasJsonExpr || computes ? expansionStepBytes(runtime, rel.id, computes) : 0) +
+                  keySlotCache(exprCache, 1, runtime.governor.capBytes)
+              : least,
+            rel.id,
+            0,
+            arrayCacheParamExtra(exprCache),
+          );
+        }
         const identity =
           rel.op === "project" &&
           rel.exprs.length === rel.input.output.length &&
@@ -3948,6 +4022,15 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
             const output = count(runtime, rel, downstream);
             exportOwners.set(output, owner);
             return child(runtime, output, stops, rowsNeeded);
+          }
+          if (pureMap !== null) {
+            const output = count(runtime, rel, downstream);
+            return child(
+              runtime,
+              identity ? output : pureColumnProject(pureMap, output),
+              stops,
+              rowsNeeded,
+            );
           }
           return instantiate(
             runtime,
@@ -7427,7 +7510,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
       };
       const currentExpansion = expansionReserve(runtime);
       const currentExpansionTightens = expansionTightens(runtime);
-      const finishSized = (): SlicedJob<void> =>
+      const finishSized = (knownMinimum?: number): SlicedJob<void> =>
         (function* () {
           // The optional recipe must fit what admission can ever grant this statement
           // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
@@ -7435,7 +7518,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
           const smaller = smallerProgram(
             () =>
               options.spooled === undefined
-                ? runtime.requiredBytes(entries)
+                ? (knownMinimum ?? runtime.requiredBytes(entries))
                 : expansionMinimumBytes(runtime, entries),
             aggregatePlanners.size === 0 ? fallback : null,
           );
@@ -7550,6 +7633,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 matched.expansionProgress,
                 matched.operatorInputs,
               );
+              let cachedMin: number | undefined;
               if (useProbeFirst) {
                 const probeMin = runtime.requiredBytes(entries);
                 const servableNow =
@@ -7577,6 +7661,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 }
                 choicesReady = true;
                 const aggMin = runtime.requiredBytes(entries);
+                cachedMin = aggMin;
                 if (aggMin > runtime.sizingBytes) return false;
                 if (compactSavings.size > 0 && aggMin * FULL_JOIN_SHARE > unusedRoom())
                   return false;
@@ -7585,7 +7670,8 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               } else {
                 fitJoins();
               }
-              const minimum = runtime.requiredBytes(entries);
+              const minimum = cachedMin ?? runtime.requiredBytes(entries);
+              lastCachedMin = minimum;
               const servable = runtime.servableBytes();
               const room = Math.min(unusedRoom(), servable);
               const overCap = minimum > room;
@@ -7597,6 +7683,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
               if (matched.coarseValues && 2 * (minimum + matched.progress) > room) return false;
               return true;
             };
+            let lastCachedMin: number | undefined;
             let hitOk = applyAndCheckHeadroom();
             if (hitOk && matched.retainedTableIds.length > 0) {
               yield* readValue(
@@ -7627,7 +7714,7 @@ function compileRecipe(plan: PhysicalPlan, options: RecipeOptions, inputOnly: bo
                 matched.jsonWidth,
                 matched.hasMemorySegmentScan,
               );
-              return yield* finishSized();
+              return yield* finishSized(lastCachedMin);
             }
             resetForFresh();
           }

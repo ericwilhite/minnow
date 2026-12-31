@@ -5,6 +5,7 @@
  * same rows then take several times as much, here and in the page. The rows, their order and every
  * value stay as they were; only where one frame ends and the next begins changes.
  */
+import { sharedError } from "../errors.js";
 import type { FramePayload, WireFlat, WireVector } from "../owner/frame.js";
 import { frameDataBytes, JOINED_BYTES, LIVE_FRAME_BYTES, valueBytes } from "./result-size.js";
 import type { Frame } from "./tight-frame.js";
@@ -15,16 +16,16 @@ type Values =
 type Layout<L extends Data["layout"]> = Extract<Data, { layout: L }>;
 
 /** Thrown inside for columns that no array can hold together; the frames then stay as they are. */
-const APART = new Error("These frames cannot be one");
+const apart = sharedError(() => new Error("These frames cannot be one"));
 
 function there<T>(value: T | null | undefined): T {
-  if (value === null || value === undefined) throw APART;
+  if (value === null || value === undefined) throw apart();
   return value;
 }
 /** The values of `parts`, all of the kind of the first, or none of them. */
 function same<T, K extends keyof T>(parts: readonly T[], key: K): T[K] {
   const value = (parts[0] as T)[key];
-  if (parts.some((part) => part[key] !== value)) throw APART;
+  if (parts.some((part) => part[key] !== value)) throw apart();
   return value;
 }
 
@@ -138,7 +139,7 @@ class Joined {
           scale = same(decimals, "scale"),
           coefficients = decimals.map((part) => part.coefficients),
           repr = same(coefficients, "repr");
-        if (repr === "wide") throw APART;
+        if (repr === "wide") throw apart();
         return {
           layout,
           scale,
@@ -184,7 +185,7 @@ class Joined {
   column(parts: readonly WireVector[]): WireVector {
     const form = same(parts, "form"),
       length = this.rows;
-    if (form === "constant") throw APART;
+    if (form === "constant") throw apart();
     const validity = this.valid(
       (parts as ReadonlyArray<Exclude<WireVector, { form: "constant" }>>).map(
         (part) => part.validity,
@@ -237,7 +238,7 @@ export function joinFrames(frames: readonly Frame[]): Frame | null {
       ],
     };
   } catch (error) {
-    if (error === APART) return null;
+    if (error === apart()) return null;
     throw error;
   }
 }

@@ -390,3 +390,42 @@ for (const seed of seedsFor("next-column-gather", [0xc021, 0x154]))
     source.close();
     expect(ledger.held).toBe(0);
   });
+
+it("closing a BATCH_ROWS store never recycles buffers held by a caller past close()", () => {
+  const ledger = new Ledger();
+  const types: PhysicalType[] = [DBL, INT, BIG];
+  const rows = 2048;
+
+  // Callers such as row-rules.ts (#storeGenerated) retain a chunk's FlatVector data and validity
+  // arrays past `store.close()`. Subsequent stores must allocate fresh backing buffers so earlier
+  // retained arrays are never overwritten.
+  const first = new ColumnStore(types, ledger, { chunkRows: rows });
+  const f1 = vectorOf(DBL, [1.5, null, 3.5]);
+  const i1 = vectorOf(INT, [10, 20, 30]);
+  const b1 = vectorOf(BIG, [100n, 200n, 300n]);
+  expect(first.append([f1, i1, b1], null, 0, 3)).toBe(3);
+  const retainedF = first.chunk(0, 0);
+  const retainedI = first.chunk(1, 0);
+  const retainedB = first.chunk(2, 0);
+  first.close();
+  expect(ledger.held).toBe(0);
+
+  const second = new ColumnStore(types, ledger, { chunkRows: rows });
+  const f2 = vectorOf(DBL, [9.5, 8.5, 7.5]);
+  const i2 = vectorOf(INT, [99, 88, 77]);
+  const b2 = vectorOf(BIG, [999n, 888n, 777n]);
+  expect(second.append([f2, i2, b2], null, 0, 3)).toBe(3);
+  expect(valueAt(retainedF, 0)).toBe(1.5);
+  expect(valueAt(retainedF, 1)).toBeNull();
+  expect(valueAt(retainedI, 0)).toBe(10);
+  expect(valueAt(retainedB, 0)).toBe(100n);
+  expect((second.chunk(0, 0).data as { values: Float64Array }).values.buffer).not.toBe(
+    (retainedF.data as { values: Float64Array }).values.buffer,
+  );
+  expect((second.chunk(1, 0).data as { values: Int32Array }).values.buffer).not.toBe(
+    (retainedI.data as { values: Int32Array }).values.buffer,
+  );
+  expect(second.chunk(0, 0).validity).not.toBe(retainedF.validity);
+  second.close();
+  expect(ledger.held).toBe(0);
+});

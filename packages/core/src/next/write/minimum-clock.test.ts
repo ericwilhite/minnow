@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 import { taskClock } from "../exec/pipeline.js";
 import { createReach, WRITE_MINIMUM_CLOCK_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { Harness, autocommit, column, tableInput, INT } from "./test-support.js";
+import { Harness, autocommit, batch, column, ints, tableInput, INT } from "./test-support.js";
 
 const reach = createReach("write minimum task clock", WRITE_MINIMUM_CLOCK_STATES);
 for (const seed of seedsFor("next-write-minimum-clock", [0xb3c4]))
@@ -77,3 +77,49 @@ for (const seed of seedsFor("next-write-minimum-clock", [0xb3c4]))
     );
   }, 120000);
 it("reaches admission task-clock states", () => reach.assertReached());
+
+it("does not yield per memtable column chunk when the task clock is not due", async () => {
+  const h = new Harness("strict", "memory");
+  const path = await h.open();
+  try {
+    const cols = Array.from({ length: 12 }, (_, i) => column(`c${String(i)}`, INT, false));
+    let tableId = 0;
+    await autocommit(path, async (st) => {
+      const created = await st.changeCatalog({
+        kind: "createTable",
+        table: tableInput("wide_mem", cols, { primaryKey: null }),
+      });
+      tableId = created.id ?? 0;
+    });
+    const rows = Array.from({ length: 2_000 }, (_, i) => i);
+    await autocommit(path, (st) =>
+      st.table(tableId).insert(batch(...cols.map(() => ints(rows))), null),
+    );
+    let clockDueChecks = 0;
+    let tasksDuringDdl = 0;
+    const clock = vi.spyOn(taskClock, "due").mockImplementation(() => {
+      clockDueChecks++;
+      return false;
+    });
+    const timer = setInterval(() => {
+      tasksDuringDdl++;
+    }, 0);
+    try {
+      await autocommit(path, (st) =>
+        st.changeCatalog({
+          kind: "createTable",
+          table: tableInput("after_wide", [column("id", INT, false)]),
+        }),
+      );
+      // Stepping `nativeGroupOptions` must consult `taskClock.due()` without forcing a task yield
+      // per chunk/column (12 columns × 2+ chunks would otherwise force >= 36 task turns).
+      expect(clockDueChecks).toBeGreaterThan(20);
+      expect(tasksDuringDdl).toBeLessThanOrEqual(4);
+    } finally {
+      clearInterval(timer);
+      clock.mockRestore();
+    }
+  } finally {
+    await h.close();
+  }
+});

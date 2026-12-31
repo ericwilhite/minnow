@@ -523,7 +523,12 @@ export class AggregateOperator implements Operator {
         if (!vector) throw new RangeError("Missing group key");
         this.#keyVectors[c] = vector;
       }
-      this.#groups.assign(this.#keyVectors, batch.length, batch.selection, this.#gids);
+      return this.#groups.assignOrBorrow(
+        this.#keyVectors,
+        batch.length,
+        batch.selection,
+        this.#gids,
+      );
     }
     return this.#gids;
   }
@@ -730,8 +735,8 @@ export class AggregateOperator implements Operator {
   /** Never blocks: a batch is folded in before it returns, so no caller waits or keeps it. */
   push(batch: Batch): "ready" {
     this.#probePendingInitPlans(batch);
-    this.assignGroups(batch);
-    return this.pushPrepared(batch, this.#gids, this.groupCount);
+    const gids = this.assignGroups(batch);
+    return this.pushPrepared(batch, gids, this.groupCount);
   }
   /** All active rows have resident IDs and funded state growth. No key insertion. */
   pushPrepared(batch: Batch, gids: Int32Array, admitted: number): "ready" {

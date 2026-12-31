@@ -69,7 +69,7 @@ import type { ModifyRel } from "../exec/modify-returning.js";
 import { withOldRow } from "./old-row.js";
 import { rowHooksTuning, rowHookTables, rowTriggerHooks } from "./row-trigger-hooks.js";
 import type { FlatVector } from "../vector/vector.js";
-import type { PhysicalType } from "../types.js";
+import { INT64_MAX, INT64_MIN, type PhysicalType } from "../types.js";
 import { triggersNeedOldRow, type TriggerBody } from "../access/trigger-def.js";
 /**
  * The composition root's engine: `OwnerEngine` and `EngineSession` (engine.ts) over the planner
@@ -170,7 +170,12 @@ import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.
 import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
-import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
+import {
+  PG_EPOCH_UNIX_MICROS,
+  TIMESTAMP_END,
+  TIMESTAMP_MIN,
+  timestampFromDate,
+} from "../temporal.js";
 import type { LoweredRowLocking, TransactionModes } from "../lower/lowerer.js";
 import {
   changedTransactionModes,
@@ -332,7 +337,7 @@ interface Bound<Lowered> {
   /** True when at least one key named by this query resolved through a stored forward at its snapshot. */
   readonly hasForwards?: boolean;
   /** A batch write's rows, when they are not the caller's, and what gives back their memory. */
-  readonly input?: BatchInput;
+  readonly input?: BatchInput | undefined;
   readonly release?: () => void;
 }
 /**
@@ -931,6 +936,23 @@ class ComposedEngine implements CatalogOwnerEngine {
       statement.basis.length > 0 &&
       statisticsDrifted(statement.basis, this.#statistics)
     );
+  }
+
+  /** Governor-charged cache for batch-write plans (insert, upsert, 1-row keyed update/delete). */
+  batchWritePlan(key: string, catalog: CatalogView, build: () => LoweredModify): LoweredModify {
+    if (catalog !== this.#options.writePath.catalog) return build();
+    const cacheKey = `${String(catalog.version)}\u0000batch\u0000${key}`;
+    const cached = this.#plans.get(cacheKey);
+    if (
+      cached !== undefined &&
+      cached.kind !== "parameterized" &&
+      cached.kind !== "notParameterizable" &&
+      cached.lowered.kind === "modify"
+    )
+      return cached.lowered;
+    const lowered = build();
+    this.#plans.set(cacheKey, toPlanned(lowered));
+    return lowered;
   }
 
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
@@ -2492,8 +2514,10 @@ class ComposedSession implements EngineSession {
         if (followed !== null)
           return deferredRun(
             lowered.columns,
-            followed.then(({ lowered: active, params: values, input = batchInput, release }) => {
-              const run = this.#modify(active, values, context, input);
+            followed.then((resolved) => {
+              const input = "input" in resolved ? resolved.input : batchInput;
+              const run = this.#modify(resolved.lowered, resolved.params, context, input);
+              const { release } = resolved;
               if (release !== undefined)
                 void Promise.allSettled([run.done, run.cleaned]).then(release);
               return run;
@@ -2508,6 +2532,7 @@ class ComposedSession implements EngineSession {
         );
       let active: LoweredModify;
       let activeParams: readonly WireValue[];
+      let activeInput: BatchInput | undefined;
       let openRoot: Extract<PhysicalPlan["root"], { op: "modify" }>;
       try {
         const resolved =
@@ -2516,6 +2541,7 @@ class ComposedSession implements EngineSession {
             : { lowered, params };
         active = resolved.lowered;
         activeParams = resolved.params;
+        activeInput = "input" in resolved ? resolved.input : batchInput;
         if (active.plan.root.op !== "modify") throw new TypeError("Missing modification root");
         openRoot = active.plan.root;
       } catch (error) {
@@ -2524,7 +2550,7 @@ class ComposedSession implements EngineSession {
       }
       const reach = statementRuleReach(tx.catalog, openRoot.tableId, openRoot);
       if (reach.triggers || reach.unsupportedReferentialActions)
-        return this.#nativeModify(active, activeParams, context, batchInput);
+        return this.#nativeModify(active, activeParams, context, activeInput);
       const writePath = this.#writePath();
       const canRetryClean =
         Object.values(this.#txCounts).every((n) => n === 0) &&
@@ -2553,7 +2579,7 @@ class ComposedSession implements EngineSession {
             context,
             { snapshot: null, statement, rowRules },
             "atExecuted",
-            batchInput,
+            activeInput,
           );
           return { execution, statement };
         } catch (error) {
@@ -3720,22 +3746,32 @@ class ComposedSession implements EngineSession {
     this.#takeSnapshot();
     const command = batchWriteCommand(input);
     if (this.#modes.readOnly) return failedRun(new ReadOnlyTransactionError(command));
-    let lowered: LoweredModify;
+    let bound: {
+      readonly lowered: LoweredModify;
+      readonly params: readonly WireValue[];
+      readonly batchInput: BatchInput | undefined;
+    };
     try {
       validateBatchWriteInput(input);
       if (input.op === "merge") return this.#merge(input, context);
-      lowered = this.#lowerBatchWrite(input, this.#catalog());
+      bound = this.#lowerBatchWriteBound(input, this.#catalog());
     } catch (error) {
       return failedRun(error);
     }
     if (this.#state === "open") this.#hasWrites = true;
-    const batchInput: BatchInput = { columns: inputColumns(input), rowCount: input.rowCount };
     return this.#modify(
-      lowered,
-      [],
+      bound.lowered,
+      bound.params,
       context,
-      batchInput,
-      (catalog) => ({ lowered: this.#lowerBatchWrite(input, catalog), params: [] }),
+      bound.batchInput,
+      (catalog) => {
+        const next = this.#lowerBatchWriteBound(input, catalog);
+        return {
+          lowered: next.lowered,
+          params: next.params,
+          input: next.batchInput,
+        };
+      },
       // An insert names no row, and an upsert's writer finds its rows.
       input.op === "insert" || input.op === "upsert"
         ? undefined
@@ -3783,20 +3819,23 @@ class ComposedSession implements EngineSession {
         });
         const columns = given.map((column, at) => keys?.[positions.indexOf(at)] ?? column);
         const written = input.names.length;
-        const lowered = this.#lowerBatchWrite(
-          {
-            ...input,
-            columns: columns.slice(0, written),
-            ...(input.keys === undefined ? {} : { keys: columns.slice(written) }),
-          },
-          catalog,
-        );
-        if (keys === null) return { lowered, params: [] };
+        const rewritten: BatchWrite = {
+          ...input,
+          columns: columns.slice(0, written),
+          ...(input.keys === undefined ? {} : { keys: columns.slice(written) }),
+        };
+        const bound = this.#lowerBatchWriteBound(rewritten, catalog);
+        if (keys === null)
+          return {
+            lowered: bound.lowered,
+            params: bound.params,
+            input: bound.batchInput,
+          };
         kept = true;
         return {
-          lowered,
-          params: [],
-          input: { columns, rowCount: input.rowCount },
+          lowered: bound.lowered,
+          params: bound.params,
+          input: bound.batchInput,
           release: () => {
             grant.close();
           },
@@ -3999,66 +4038,113 @@ class ComposedSession implements EngineSession {
     }
   }
 
-  #lowerBatchWrite(input: BatchWrite, catalog: CatalogView): LoweredModify {
+  #lowerBatchWriteBound(
+    input: BatchWrite,
+    catalog: CatalogView,
+  ): {
+    readonly lowered: LoweredModify;
+    readonly params: readonly WireValue[];
+    readonly batchInput: BatchInput | undefined;
+  } {
     const table = tableNamed(catalog, input.table);
     const returning = resolveBatchReturning(table, input.returning);
+    const returningKey = input.returning === null ? null : [...input.returning];
     if (input.op === "insert" || input.op === "upsert") {
-      const options = this.#engine.options;
-      const base = options.planner.lowerWrite(
-        { table: input.table, op: input.op, names: input.names },
-        {
-          catalog,
-          statistics: this.#engine.statistics,
-          costs: options.costs ?? EXECUTOR_COSTS,
-        },
-      );
-      if (base.plan.root.op !== "modify") throw new TypeError("Missing batch modification root");
-      let root = base.plan.root;
-      if (input.op === "insert" && input.ignoreConflicts) {
-        root = {
-          ...root,
-          kind: "upsert",
-          onConflict: {
-            arbiters: [],
-            indexId: -1,
-            action: "nothing",
-            assignments: [],
-            where: null,
+      const writeOp = input.op;
+      const build = (): LoweredModify => {
+        const options = this.#engine.options;
+        const base = options.planner.lowerWrite(
+          { table: input.table, op: writeOp, names: input.names },
+          {
+            catalog,
+            statistics: this.#engine.statistics,
+            costs: options.costs ?? EXECUTOR_COSTS,
+          },
+        );
+        if (base.plan.root.op !== "modify") throw new TypeError("Missing batch modification root");
+        let root = base.plan.root;
+        if (input.op === "insert" && input.ignoreConflicts) {
+          root = {
+            ...root,
+            kind: "upsert",
+            onConflict: {
+              arbiters: [],
+              indexId: -1,
+              action: "nothing",
+              assignments: [],
+              where: null,
+            },
+          };
+        } else if (
+          input.op === "upsert" &&
+          input.conflictWhere !== undefined &&
+          input.conflictWhere !== null
+        ) {
+          if (root.onConflict === null)
+            throw new TypeError("Missing ON CONFLICT clause on lowered upsert");
+          root = {
+            ...root,
+            onConflict: {
+              ...root.onConflict,
+              where: resolveBatchConflictWhere(table, input.conflictWhere),
+            },
+          };
+        }
+        if (returning !== null) {
+          root = {
+            ...root,
+            returning: returning.exprs,
+            output: returning.output,
+          };
+        }
+        return {
+          ...base,
+          columns: returning?.columns ?? [],
+          plan: {
+            ...base.plan,
+            root,
+            columns: returning?.output ?? [],
           },
         };
-      } else if (
-        input.op === "upsert" &&
-        input.conflictWhere !== undefined &&
-        input.conflictWhere !== null
-      ) {
-        if (root.onConflict === null)
-          throw new TypeError("Missing ON CONFLICT clause on lowered upsert");
-        root = {
-          ...root,
-          onConflict: {
-            ...root.onConflict,
-            where: resolveBatchConflictWhere(table, input.conflictWhere),
-          },
-        };
-      }
-      if (returning !== null) {
-        root = {
-          ...root,
-          returning: returning.exprs,
-          output: returning.output,
-        };
-      }
+      };
+      const canCache = input.conflictWhere === undefined || input.conflictWhere === null;
+      const lowered = canCache
+        ? this.#engine.batchWritePlan(
+            JSON.stringify([
+              writeOp,
+              input.table,
+              input.ignoreConflicts,
+              input.names,
+              returningKey,
+            ]),
+            catalog,
+            build,
+          )
+        : build();
       return {
-        ...base,
-        columns: returning?.columns ?? [],
-        plan: {
-          ...base.plan,
-          root,
-          columns: returning?.output ?? [],
-        },
+        lowered,
+        params: [],
+        batchInput: { columns: inputColumns(input), rowCount: input.rowCount },
       };
     }
-    return buildKeyedBatchModify(input, table, catalog, returning);
+    if (input.rowCount === 1) {
+      const single = tryParameterizedSingleKeyedModify(
+        input,
+        table,
+        catalog,
+        returning,
+        returningKey,
+        this.#engine,
+      );
+      if (single !== null) {
+        return { lowered: single.lowered, params: single.params, batchInput: undefined };
+      }
+    }
+    return {
+      lowered: buildKeyedBatchModify(input, table, catalog, returning),
+      params: [],
+      batchInput: { columns: inputColumns(input), rowCount: input.rowCount },
+    };
   }
 
   async begin(readOnly: boolean, signal: AbortSignal): Promise<void> {
@@ -4557,6 +4643,21 @@ function wireColumnLiteral(
       type,
     };
   }
+  if (col.kind === "f64" && type.kind === "float64") {
+    const value = col.values[row] ?? 0;
+    if (Number.isNaN(value)) return "fallback";
+    return {
+      op: "literal",
+      value: {
+        form: "flat",
+        type,
+        length: 1,
+        validity: null,
+        data: { layout: "f64", values: Float64Array.of(value) },
+      },
+      type,
+    };
+  }
   if (col.kind === "utf8" && type.kind === "text" && type.maxLength === undefined && !type.fixed) {
     const start = col.offsets[row] ?? 0;
     const end = col.offsets[row + 1] ?? start;
@@ -4672,6 +4773,279 @@ function extractBatchKeyLookupTuples(
     if (!hasNull) tuples.push(tuple);
   }
   return tuples;
+}
+
+function isParameterizableType(type: PhysicalType): boolean {
+  if (type.kind === "text") return type.fixed !== true;
+  if (type.kind === "array") return isParameterizableType(type.element);
+  return type.kind !== "locator";
+}
+
+function extractSingleWireParam(
+  col: WireInputColumn,
+  def: ColumnDef,
+  allowNull: boolean,
+): { readonly ok: true; readonly value: WireValue } | { readonly ok: false } {
+  const type = def.type;
+  if (!isParameterizableType(type)) return { ok: false };
+  if (col.kind === "values") {
+    const v = col.values[0];
+    if (v === null || v === undefined) return allowNull ? { ok: true, value: null } : { ok: false };
+    switch (type.kind) {
+      case "float64":
+        return typeof v === "number" && !Number.isNaN(v) ? { ok: true, value: v } : { ok: false };
+      case "float32":
+        return typeof v === "number" &&
+          !Number.isNaN(v) &&
+          (!Number.isFinite(v) || Number.isFinite(Math.fround(v)))
+          ? { ok: true, value: v }
+          : { ok: false };
+      case "int32":
+        return typeof v === "number" &&
+          Number.isInteger(v) &&
+          v >= -2_147_483_648 &&
+          v <= 2_147_483_647
+          ? { ok: true, value: v }
+          : { ok: false };
+      case "int64":
+        return (typeof v === "bigint" && v >= INT64_MIN && v <= INT64_MAX) ||
+          (typeof v === "number" && Number.isSafeInteger(v))
+          ? { ok: true, value: v }
+          : { ok: false };
+      case "bool":
+        return typeof v === "boolean" ? { ok: true, value: v } : { ok: false };
+      case "text":
+        return typeof v === "string" && type.maxLength === undefined && !type.fixed
+          ? { ok: true, value: v }
+          : { ok: false };
+      case "timestamp": {
+        if (!(v instanceof Date) || Number.isNaN(v.getTime())) return { ok: false };
+        const micros = timestampFromDate(v);
+        return micros >= TIMESTAMP_MIN && micros < TIMESTAMP_END
+          ? { ok: true, value: v }
+          : { ok: false };
+      }
+      default:
+        return { ok: false };
+    }
+  }
+  if (col.validity !== null && ((col.validity[0] ?? 0) & 1) === 0) {
+    return allowNull ? { ok: true, value: null } : { ok: false };
+  }
+  switch (col.kind) {
+    case "bool":
+      return type.kind === "bool" ? { ok: true, value: (col.values[0] ?? 0) !== 0 } : { ok: false };
+    case "i32":
+      return type.kind === "int32" && type.bits === 32
+        ? { ok: true, value: col.values[0] ?? 0 }
+        : { ok: false };
+    case "f64": {
+      const value = col.values[0] ?? 0;
+      if (Number.isNaN(value)) return { ok: false };
+      if (type.kind === "float64") return { ok: true, value };
+      return type.kind === "float32" &&
+        (!Number.isFinite(value) || Number.isFinite(Math.fround(value)))
+        ? { ok: true, value }
+        : { ok: false };
+    }
+    case "i64":
+      return type.kind === "int64" ? { ok: true, value: col.values[0] ?? 0n } : { ok: false };
+    case "date_ms": {
+      if (type.kind !== "timestamp") return { ok: false };
+      const d = new Date(col.values[0] ?? 0);
+      if (Number.isNaN(d.getTime())) return { ok: false };
+      const micros = timestampFromDate(d);
+      return micros >= TIMESTAMP_MIN && micros < TIMESTAMP_END
+        ? { ok: true, value: d }
+        : { ok: false };
+    }
+    case "utf8": {
+      if (type.kind !== "text" || type.maxLength !== undefined || type.fixed) return { ok: false };
+      const start = col.offsets[0] ?? 0;
+      const end = col.offsets[1] ?? start;
+      return { ok: true, value: BATCH_UTF8_DECODER.decode(col.bytes.subarray(start, end)) };
+    }
+  }
+}
+
+function tryParameterizedSingleKeyedModify(
+  input: BatchWrite,
+  table: TableDef,
+  catalog: CatalogView,
+  returning: ReturnType<typeof resolveBatchReturning>,
+  returningKey: readonly string[] | null,
+  engine: {
+    batchWritePlan(key: string, catalog: CatalogView, build: () => LoweredModify): LoweredModify;
+  },
+): { readonly lowered: LoweredModify; readonly params: WireValue[] } | null {
+  const op = input.op as "update" | "delete";
+  const primary = table.indexes.find((index) => index.id === table.primaryKey);
+  if (primary === undefined || primary.invalid === true) return null;
+  if (input.keys !== undefined && input.keys.length !== primary.columnIds.length) return null;
+
+  const targets: ColumnDef[] = [];
+  for (const name of input.names) {
+    const def = table.columns.find((candidate) => candidate.name === name);
+    if (def === undefined) return null;
+    targets.push(def);
+  }
+  const pkDefs: ColumnDef[] = [];
+  for (const id of primary.columnIds) {
+    const def = table.columns.find((candidate) => candidate.id === id);
+    if (def === undefined || !isBatchLookupKeyType(def.type)) return null;
+    pkDefs.push(def);
+  }
+  const pkInputPositions: number[] = [];
+  for (let k = 0; k < pkDefs.length; k++) {
+    if (input.keys !== undefined) {
+      pkInputPositions.push(targets.length + k);
+    } else {
+      const pos = targets.indexOf(need(pkDefs[k]));
+      if (pos < 0) return null;
+      pkInputPositions.push(pos);
+    }
+  }
+  const assignedTargets =
+    op !== "update"
+      ? []
+      : input.keys !== undefined
+        ? targets
+        : targets.filter((def) => !primary.columnIds.includes(def.id));
+  if (op === "update") {
+    for (const def of assignedTargets) {
+      if (def.generatedSql !== null || def.identityAlways === true) return null;
+    }
+  }
+
+  const allCols = inputColumns(input);
+  const params: WireValue[] = [];
+  for (let i = 0; i < pkDefs.length; i++) {
+    const col = allCols[pkInputPositions[i] ?? 0];
+    const def = pkDefs[i];
+    if (col === undefined || def === undefined) return null;
+    const got = extractSingleWireParam(col, def, false);
+    if (!got.ok) return null;
+    params.push(got.value);
+  }
+  if (op === "update") {
+    for (const def of assignedTargets) {
+      const inputPos = targets.indexOf(def);
+      const col = input.columns[inputPos];
+      if (col === undefined) return null;
+      const got = extractSingleWireParam(col, def, true);
+      if (!got.ok) return null;
+      params.push(got.value);
+    }
+  }
+
+  const cacheKey = JSON.stringify([
+    `${op}1`,
+    input.table,
+    input.keys !== undefined,
+    input.names,
+    returningKey,
+  ]);
+  const lowered = engine.batchWritePlan(cacheKey, catalog, () => {
+    const generatedCols = table.columns.filter((def) => def.generatedSql !== null);
+    const usesRules = catalog.tables.some(
+      (t) => t.checks.length > 0 || t.columns.some((c) => c.generatedSql !== null),
+    );
+    const locatorType = { kind: "locator" as const, tableId: table.id };
+    const locatorCol: OutputColumn = { name: "__locator", type: locatorType, nullable: false };
+    const needOldRow =
+      returning !== null ||
+      (op === "update" && (generatedCols.length > 0 || table.checks.length > 0)) ||
+      triggersNeedOldRow(catalog, table.id, op, false);
+    const scanCols = needOldRow ? table.columns : pkDefs;
+    const targetOutput: OutputColumn[] = [
+      ...scanCols.map((def) => ({ name: def.name, type: def.type, nullable: def.nullable })),
+      locatorCol,
+    ];
+    const targetScan: Rel = {
+      op: "keyLookup",
+      id: 1,
+      tableId: table.id,
+      indexId: primary.id,
+      keys: [pkDefs.map((def, i) => ({ op: "param", slot: i, type: def.type }))],
+      columns: scanCols.map((def) => def.id),
+      emitLocator: true,
+      output: targetOutput,
+    };
+    const locatorIndex = targetOutput.length - 1;
+    const projectExprs: ScalarExpr[] = [{ op: "column", index: locatorIndex, type: locatorType }];
+    const projectOutput: OutputColumn[] = [locatorCol];
+    const assignedDefs: ColumnDef[] = [];
+    const paramTypes: PhysicalType[] = pkDefs.map((def) => def.type);
+    if (op === "update") {
+      for (let i = 0; i < assignedTargets.length; i++) {
+        const def = assignedTargets[i];
+        if (def === undefined) continue;
+        const slot = pkDefs.length + i;
+        paramTypes.push(def.type);
+        projectExprs.push({ op: "param", slot, type: def.type });
+        projectOutput.push({ name: def.name, type: def.type, nullable: true });
+        assignedDefs.push(def);
+      }
+      for (const def of generatedCols) {
+        projectExprs.push(nullLiteral(def.type));
+        projectOutput.push({ name: def.name, type: def.type, nullable: true });
+        assignedDefs.push(def);
+      }
+    }
+    if (needOldRow) {
+      for (const [pos, def] of table.columns.entries()) {
+        projectExprs.push({ op: "column", index: pos, type: def.type });
+        projectOutput.push({ name: def.name, type: def.type, nullable: def.nullable });
+      }
+    }
+    const projectRel: Rel = {
+      op: "project",
+      id: 4,
+      input: targetScan,
+      exprs: projectExprs,
+      output: projectOutput,
+    };
+    const root: Rel = {
+      op: "modify",
+      id: 5,
+      kind: op,
+      tableId: table.id,
+      usesRules,
+      deferGenerated: generatedCols.length > 0,
+      input: projectRel,
+      assigned: assignedDefs.map((def) => def.id),
+      onRepeat: op === "update" ? "error" : "first",
+      uniqueTargets: false,
+      onConflict: null,
+      returning: returning?.exprs ?? null,
+      ...(needOldRow ? { oldRow: true } : {}),
+      output: returning?.output ?? [],
+    };
+    return {
+      kind: "modify",
+      text: "",
+      catalogVersion: catalog.version,
+      command: op === "delete" ? "DELETE" : "UPDATE",
+      controlsTransaction: false,
+      rowLocking: "none",
+      parameters: paramTypes,
+      columns: returning?.columns ?? [],
+      reads: [table.id],
+      basis: [],
+      writes: [table.id],
+      plan: {
+        root,
+        columns: returning?.output ?? [],
+        parameters: paramTypes,
+        placeholderCount: paramTypes.length,
+        clockSlot: null,
+        initPlans: [],
+        catalogVersion: catalog.version,
+        volatile: false,
+      },
+    };
+  });
+  return { lowered, params };
 }
 
 function buildKeyedBatchModify(

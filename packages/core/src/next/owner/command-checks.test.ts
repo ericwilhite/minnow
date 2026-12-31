@@ -1546,7 +1546,32 @@ for (const seed of seedsFor("next-native-informational-capture", [0xb637, 0xb638
           async (published, count, width) => {
             reach.beginHistory();
             const f = await fixture(published, 2, undefined, count, "noAction", false, width),
-              hints = vi.spyOn(MemoryReads.prototype, "hint");
+              hints = vi.spyOn(MemoryReads.prototype, "hint"),
+              portableColumns: number[] = [];
+            let restorePortable: (() => void) | null = null;
+            const probePin = f.statement.readOwn();
+            try {
+              const memSeg = probePin
+                .internalTable(f.child)
+                .segments.find((segment) => segment.kind === "memory");
+              if (memSeg?.portableChunk !== undefined) {
+                const proto = Object.getPrototypeOf(memSeg) as {
+                  portableChunk: NonNullable<typeof memSeg.portableChunk>;
+                };
+                const original = proto.portableChunk;
+                const spy = vi.spyOn(proto, "portableChunk").mockImplementation(function (
+                  this: unknown,
+                  columnId,
+                  chunk,
+                ) {
+                  portableColumns.push(columnId);
+                  return original.call(this, columnId, chunk);
+                });
+                restorePortable = () => spy.mockRestore();
+              }
+            } finally {
+              probePin.release();
+            }
             try {
               await pg.exec("DROP TABLE IF EXISTS c; CREATE TABLE c(id INT,pid INT)");
               for (let i = 0; i < count; i++)
@@ -1597,13 +1622,21 @@ for (const seed of seedsFor("next-native-informational-capture", [0xb637, 0xb638
                   ),
                   "informational scan decodes FK columns only",
                 ).toBe(true);
-                reach.reach("projected memory source");
               }
+              if (portableColumns.length) {
+                expect(
+                  portableColumns.every((columnId) => columnId === fk.columnIds[0]),
+                  "informational scan borrows FK columns only",
+                ).toBe(true);
+              }
+              if (hints.mock.calls.length > 0 || portableColumns.length > 0)
+                reach.reach("projected memory source");
               reach.reach(published ? "published" : "resident");
               reach.reach(actual.length ? "matching" : "empty");
               reach.reach(width ? "large unrelated payload" : "small payload");
               reach.reach("fixed metadata");
             } finally {
+              restorePortable?.();
               hints.mockRestore();
               await f.close();
             }
