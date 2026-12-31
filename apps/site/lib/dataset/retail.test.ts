@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MinnowDatabase } from "@minnowdb/core";
 import { MemoryBackend } from "@minnowdb/core/storage/memory";
 import {
@@ -44,8 +44,18 @@ const scalar = async (database: MinnowDatabase, sql: string): Promise<number> =>
 };
 
 describe("retail dataset", () => {
-  it("builds every table with the schema it declares", async () => {
-    const { counts, total } = await build();
+  let shared: Awaited<ReturnType<typeof build>>;
+
+  beforeAll(async () => {
+    shared = await build();
+  });
+
+  afterAll(async () => {
+    await shared.database.close();
+  });
+
+  it("builds every table with the schema it declares", () => {
+    const { counts, total } = shared;
     for (const table of retailSchema) expect(counts[table.name] ?? 0).toBeGreaterThan(0);
     expect(total).toBeGreaterThan(100_000);
     // The estimate drives a progress bar before any row exists, so it has to be close.
@@ -72,7 +82,7 @@ describe("retail dataset", () => {
   });
 
   it("has the cardinality of real data rather than a handful of repeated values", async () => {
-    const { database } = await build();
+    const { database } = shared;
     const customers = await scalar(database, "SELECT COUNT(*) AS n FROM customers");
     const names = await scalar(database, "SELECT COUNT(DISTINCT name) AS n FROM customers");
     const emails = await scalar(database, "SELECT COUNT(DISTINCT email) AS n FROM customers");
@@ -90,7 +100,7 @@ describe("retail dataset", () => {
   });
 
   it("puts the mode of purchase frequency at a single order, with a long tail", async () => {
-    const { database } = await build();
+    const { database } = shared;
     const spread = await database.query(
       `SELECT orders_placed, COUNT(*) AS customers FROM (
          SELECT customer_id, COUNT(*) AS orders_placed FROM orders GROUP BY customer_id
@@ -113,7 +123,7 @@ describe("retail dataset", () => {
   });
 
   it("spreads revenue across categories instead of letting one dominate", async () => {
-    const { database } = await build();
+    const { database } = shared;
     const mix = await database.query(
       `SELECT p.category, SUM(i.line_total) AS revenue
        FROM order_items i JOIN products p ON p.product_id = i.product_id
@@ -127,7 +137,7 @@ describe("retail dataset", () => {
   });
 
   it("carries seasonality: December out-trades the summer", async () => {
-    const { database } = await build();
+    const { database } = shared;
     const byMonth = await database.query(
       `SELECT EXTRACT(month FROM placed_at) AS month, COUNT(*) AS orders
        FROM orders GROUP BY EXTRACT(month FROM placed_at) ORDER BY month`,
@@ -137,7 +147,7 @@ describe("retail dataset", () => {
   });
 
   it("keeps the rows referentially and arithmetically consistent", async () => {
-    const { database } = await build();
+    const { database } = shared;
     expect(
       await scalar(
         database,

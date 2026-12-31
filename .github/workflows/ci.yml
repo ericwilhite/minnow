@@ -262,6 +262,15 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: affected-build
+      - name: Require this commit's build
+        run: >-
+          pnpm exec vite-node scripts/build-artifact.mts verify
+          --manifest build.sha256 --commit-file build.commit
+          packages/core/dist packages/devtools/dist packages/export/dist
+          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
       - name: Resolve Playwright version
         id: playwright
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
@@ -276,7 +285,7 @@ jobs:
       - name: Install browser system dependencies
         run: pnpm exec playwright install-deps chromium
       - name: Test site in chromium
-        run: pnpm run test:browser:site --project chromium
+        run: pnpm exec playwright test --config playwright.site.config.ts --project chromium
       - name: Upload site reports and traces
         if: always()
         uses: actions/upload-artifact@v7
@@ -305,6 +314,15 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: affected-build
+      - name: Require this commit's build
+        run: >-
+          pnpm exec vite-node scripts/build-artifact.mts verify
+          --manifest build.sha256 --commit-file build.commit
+          packages/core/dist packages/devtools/dist packages/export/dist
+          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
       - name: Resolve Playwright version
         id: playwright
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
@@ -319,7 +337,7 @@ jobs:
       - name: Install browser system dependencies
         run: pnpm exec playwright install-deps chromium
       - name: Test packed consumer
-        run: pnpm run test:consumer
+        run: pnpm run test:consumer:built
 
   # ── Main-push release detection + shared verified build artifact ──────────────────────────────
 
@@ -366,7 +384,7 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
-      # site:build runs `tsc -b core kysely devtools --force` + Next.js static export; `test:prepare`
+      # site:build runs `tsc -b core kysely devtools` + Next.js static export; `test:prepare`
       # incrementally builds the remaining packages (`export`, `react`) and playground types without
       # recompiling `core`.
       - name: Build site and all workspace packages
@@ -410,10 +428,15 @@ jobs:
 
   pr-release-preflight:
     name: Release PR preflight (versions, tarballs, npm dry-run)
-    needs: affected-plan
-    if: github.event_name == 'pull_request' && needs.affected-plan.outputs.release_pr == 'true'
+    needs: [affected-plan, build-shared]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'pull_request' &&
+      needs.affected-plan.result == 'success' &&
+      needs.affected-plan.outputs.release_pr == 'true' &&
+      needs.build-shared.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     env:
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
@@ -421,8 +444,17 @@ jobs:
       - uses: ./.github/actions/install
         with:
           node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: full-ci-build
+      - name: Require this commit's build
+        run: >-
+          pnpm exec vite-node scripts/build-artifact.mts verify
+          --manifest build.sha256 --commit-file build.commit
+          packages/core/dist packages/devtools/dist packages/export/dist
+          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
       # Consumer smoke runs in the escalated Chromium browser-matrix leg.
-      - run: pnpm run release:preflight -- --skip-consumer
+      - run: pnpm run release:preflight -- --built --skip-consumer
 
   release-conformance:
     name: Release SQL and simulator conformance
@@ -443,178 +475,22 @@ jobs:
           node-version: 24
       - run: pnpm run test:sql:full
       - run: pnpm run test:simulator:full
+      - run: pnpm run test:native-write:large
 
-  release-browser-conformance:
-    name: Release browser conformance (${{ matrix.browser }} ${{ matrix.part }})
-    needs: [affected-plan, release-detect, build-shared]
-    if: >-
-      !cancelled() && needs.build-shared.result == 'success' && (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-detect.result == 'success' && needs.release-detect.outputs.has_pending == 'true') ||
-        (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.release_pr == 'true')
-      )
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    env:
-      NODE_OPTIONS: --max-old-space-size=4096
-    strategy:
-      fail-fast: false
-      matrix:
-        # Duration-balanced parts via `MINNOW_BROWSER_PART` (zero first-part reserve under
-        # `MINNOW_BROWSER_CONFORMANCE=1`) so each engine's shards finish together.
-        include:
-          - browser: chromium
-            part: 1/2
-            artifact: chromium-1
-          - browser: chromium
-            part: 2/2
-            artifact: chromium-2
-          - browser: firefox
-            part: 1/2
-            artifact: firefox-1
-          - browser: firefox
-            part: 2/2
-            artifact: firefox-2
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/install
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v8
-        with:
-          name: full-ci-build
-      - name: Require this commit's build
-        run: >-
-          pnpm exec vite-node scripts/build-artifact.mts verify
-          --manifest build.sha256 --commit-file build.commit
-          packages/core/dist packages/devtools/dist packages/export/dist
-          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
-      - name: Resolve Playwright version
-        id: playwright
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        id: browser
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright.outputs.version }}
-      - name: Install browser
-        run: pnpm exec playwright install ${{ matrix.browser }}
-        if: steps.browser.outputs.cache-hit != 'true'
-      - name: Install browser system dependencies
-        run: pnpm exec playwright install-deps ${{ matrix.browser }}
-      - name: Test conformance in ${{ matrix.browser }} ${{ matrix.part }}
-        run: pnpm exec playwright test --config playwright.library.config.ts --project ${{ matrix.browser }}
-        env:
-          MINNOW_BROWSER_CONFORMANCE: "1"
-          MINNOW_BROWSER: ${{ matrix.browser }}
-          MINNOW_BROWSER_PART: ${{ matrix.part }}
-      - name: Upload conformance reports, traces, and plans
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-browser-conformance-${{ matrix.artifact }}
-          path: |
-            playwright-report/
-            test-results/
-          overwrite: true
-          retention-days: 14
-      - name: Upload conformance durations
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: durations-conformance-${{ matrix.artifact }}
-          path: durations/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 14
-
-  # Runs after `browser-matrix-webkit` with `max-parallel: 2` and 2 duration-balanced shards so at
-  # most 2 macOS jobs are ever active or queued at once, avoiding runner-queue cancellations.
-  release-browser-conformance-webkit:
-    name: Release browser conformance (webkit ${{ matrix.part }})
-    needs: [release-detect, build-shared, browser-matrix-webkit]
-    if: >-
-      !cancelled() &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      needs.release-detect.result == 'success' &&
-      needs.release-detect.outputs.has_pending == 'true' &&
-      needs.build-shared.result == 'success' &&
-      needs.browser-matrix-webkit.result == 'success'
-    runs-on: macos-latest
-    timeout-minutes: 360
-    env:
-      NODE_OPTIONS: --max-old-space-size=4096
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        include:
-          - part: 1/2
-            artifact: webkit-1
-          - part: 2/2
-            artifact: webkit-2
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/install
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@v8
-        with:
-          name: full-ci-build
-      - name: Require this commit's build
-        run: >-
-          pnpm exec vite-node scripts/build-artifact.mts verify
-          --manifest build.sha256 --commit-file build.commit
-          packages/core/dist packages/devtools/dist packages/export/dist
-          packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
-      - name: Resolve Playwright version
-        id: playwright
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        id: browser
-        with:
-          path: ~/Library/Caches/ms-playwright
-          key: playwright-${{ runner.os }}-webkit-${{ steps.playwright.outputs.version }}
-      - name: Install browser
-        run: pnpm exec playwright install webkit
-        if: steps.browser.outputs.cache-hit != 'true'
-      - name: Test conformance in webkit ${{ matrix.part }}
-        run: pnpm exec playwright test --config playwright.library.config.ts --project webkit
-        env:
-          MINNOW_BROWSER_CONFORMANCE: "1"
-          MINNOW_BROWSER: webkit
-          MINNOW_BROWSER_PART: ${{ matrix.part }}
-      - name: Upload conformance reports, traces, and plans
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-browser-conformance-${{ matrix.artifact }}
-          path: |
-            playwright-report/
-            test-results/
-          overwrite: true
-          retention-days: 14
-      - name: Upload conformance durations
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: durations-conformance-${{ matrix.artifact }}
-          path: durations/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 14
-
-  # Proves on every pending-release main push that SQL/simulator conformance and all 3 browsers'
-  # conformance shards succeeded and ran every conformance test exactly once. Verified again by
-  # `release.yml` via `scripts/verify-release-ci.mts` before publishing.
+  # Proves on every pending-release main push that SQL/simulator/large-write conformance and all 3
+  # browsers' conformance shards (executed as a strict superset inside `browser-matrix` and
+  # `browser-matrix-webkit` with `MINNOW_BROWSER_CONFORMANCE=1`) succeeded with zero skipped WebKit
+  # shards and ran every conformance test exactly once. Verified again by `release.yml` via
+  # `scripts/verify-release-ci.mts` before publishing.
   release-conformance-gate:
     name: Release conformance gate
     needs:
       - release-detect
       - build-shared
       - release-conformance
-      - release-browser-conformance
-      - release-browser-conformance-webkit
+      - browser-matrix
+      - browser-matrix-webkit
+      - browser
     if: >-
       always() &&
       github.event_name == 'push' &&
@@ -627,13 +503,15 @@ jobs:
       - name: Require all release conformance jobs
         env:
           REL_CONFORMANCE: ${{ needs.release-conformance.result }}
-          REL_BROWSER: ${{ needs.release-browser-conformance.result }}
-          REL_WEBKIT: ${{ needs.release-browser-conformance-webkit.result }}
+          BROWSER_MATRIX: ${{ needs.browser-matrix.result }}
+          BROWSER_WEBKIT: ${{ needs.browser-matrix-webkit.result }}
+          BROWSER_GATE: ${{ needs.browser.result }}
         run: |
-          echo "sql+sim=$REL_CONFORMANCE chromium+firefox=$REL_BROWSER webkit=$REL_WEBKIT"
+          echo "sql+sim=$REL_CONFORMANCE chromium+firefox=$BROWSER_MATRIX webkit=$BROWSER_WEBKIT gate=$BROWSER_GATE"
           test "$REL_CONFORMANCE" = "success"
-          test "$REL_BROWSER" = "success"
-          test "$REL_WEBKIT" = "success"
+          test "$BROWSER_MATRIX" = "success"
+          test "$BROWSER_WEBKIT" = "success"
+          test "$BROWSER_GATE" = "success"
       - uses: actions/checkout@v5
       - uses: ./.github/actions/install
         with:
@@ -649,15 +527,15 @@ jobs:
           packages/kysely/dist packages/react/dist apps/site/public/playground-types.json
       - uses: actions/download-artifact@v8
         with:
-          pattern: durations-conformance-*
+          pattern: durations-playwright-*
           path: durations-conformance
-      - name: Require every conformance test in exactly one part
+      - name: Require every conformance test in exactly one part across all three browsers
         env:
           MINNOW_BROWSER_CONFORMANCE: "1"
         run: |
           for browser in chromium firefox webkit; do
             mkdir -p "conformance-parts/$browser"
-            cp durations-conformance/durations-conformance-"$browser"-*/*.json "conformance-parts/$browser/"
+            cp durations-conformance/durations-playwright-"$browser"-*/*.json "conformance-parts/$browser/"
             pnpm exec vite-node scripts/check-parts.mts playwright "$browser" "conformance-parts/$browser"
           done
 
@@ -744,6 +622,13 @@ jobs:
           --reporter=json --outputFile.json=durations/vitest-coverage-${{ strategy.job-index }}.json
         env:
           MINNOW_COVERAGE_PART: "1"
+      # Strip the V8 coverageMap from the duration JSON (~10.5 MB -> ~20 KB per shard) while
+      # keeping the exact per-file timing schema read by check-parts.mts and test-durations.mts.
+      - name: Slim duration report
+        if: ${{ !cancelled() }}
+        run: >-
+          pnpm exec vite-node scripts/slim-vitest-durations.mts
+          durations/vitest-coverage-${{ strategy.job-index }}.json
       - name: Upload this part's report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -844,19 +729,23 @@ jobs:
           test "$COVERAGE_RESULT" = "success"
 
   # Linux browser matrix (Chromium + Firefox): runs all 4 legs in parallel using verified build
-  # and prebuilt static-site artifacts.
+  # and prebuilt static-site artifacts. On release PRs and pending-release main pushes, sets
+  # MINNOW_BROWSER_CONFORMANCE=1 so exhaustive conformance runs once as a strict superset instead
+  # of duplicating all 14 identical library specs.
   browser-matrix:
     name: Real browser (${{ matrix.name }})
-    needs: [affected-plan, build-shared]
+    needs: [affected-plan, release-detect, build-shared]
     if: >-
       !cancelled() && needs.build-shared.result == 'success' && (
-        (github.event_name != 'pull_request' && needs.affected-plan.result == 'skipped') ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.affected-plan.result == 'skipped' && needs.release-detect.result == 'success') ||
+        (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.affected-plan.result == 'skipped') ||
         (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       NODE_OPTIONS: --max-old-space-size=4096
+      MINNOW_BROWSER_CONFORMANCE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-detect.outputs.has_pending == 'true') || (github.event_name == 'pull_request' && needs.affected-plan.outputs.release_pr == 'true')) && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -980,44 +869,50 @@ jobs:
           retention-days: 14
       # Pack and install every library outside the workspace, then build and run a real consumer.
       # This catches missing tarball files, dependency ranges, declarations, and worker chunks that
-      # workspace links cannot expose. It launches Chromium, so run it once on that installed leg.
+      # workspace links cannot expose. Reuses the verified full-ci-build artifact downloaded above.
       - name: Test packed consumer
         if: matrix.consumer
-        run: pnpm run test:consumer
+        run: pnpm run test:consumer:built
 
   # macOS WebKit browser matrix: capped at `max-parallel: 2` to match hosted macOS concurrency
-  # so queued shards never hit GitHub's queue-timeout cancellation, and reuses verified prebuilt
-  # package + site artifacts to avoid slow macOS TypeScript/Next.js rebuilds.
+  # so queued shards never hit GitHub's queue-timeout cancellation, splits owner and site into
+  # separate jobs so neither approaches the timeout, reuses verified prebuilt package + site
+  # artifacts, and runs MINNOW_BROWSER_CONFORMANCE=1 directly on release runs (strict superset).
   browser-matrix-webkit:
     name: Real browser (${{ matrix.name }})
-    needs: [affected-plan, build-shared]
+    needs: [affected-plan, release-detect, build-shared]
     if: >-
       !cancelled() && needs.build-shared.result == 'success' && (
-        (github.event_name != 'pull_request' && needs.affected-plan.result == 'skipped') ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.affected-plan.result == 'skipped' && needs.release-detect.result == 'success') ||
+        (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.affected-plan.result == 'skipped') ||
         (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
       )
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       NODE_OPTIONS: --max-old-space-size=4096
+      MINNOW_BROWSER_CONFORMANCE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-detect.outputs.has_pending == 'true') || (github.event_name == 'pull_request' && needs.affected-plan.outputs.release_pr == 'true')) && '1' || '' }}
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        # Longest jobs first so the two waves of 2 finish evenly.
+        # Longest jobs first so the waves of 2 finish evenly.
         include:
-          - name: webkit owner and site
-            artifact: webkit-site
-            site: true
-          - name: webkit 3/3
-            part: 3/3
-            artifact: webkit-3
-          - name: webkit 2/3
-            part: 2/3
-            artifact: webkit-2
           - name: webkit 1/3
             part: 1/3
             artifact: webkit-1
+          - name: webkit 2/3
+            part: 2/3
+            artifact: webkit-2
+          - name: webkit 3/3
+            part: 3/3
+            artifact: webkit-3
+          - name: webkit owner
+            artifact: webkit-owner
+            owner: true
+          - name: webkit site
+            artifact: webkit-site
+            site: true
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/install
@@ -1081,7 +976,7 @@ jobs:
           retention-days: 14
       - name: Test owner in webkit
         id: next-owner
-        if: matrix.site
+        if: matrix.owner
         run: pnpm exec playwright test --config playwright.next-owner.config.ts --project webkit
       - name: Upload owner reports and traces
         if: always() && (steps.next-owner.outcome == 'success' || steps.next-owner.outcome == 'failure')
@@ -1119,12 +1014,14 @@ jobs:
         (github.event_name != 'pull_request' && needs.affected-plan.result == 'skipped') ||
         (github.event_name == 'pull_request' && needs.affected-plan.result == 'success' && needs.affected-plan.outputs.full_ci == 'true')
       )
-    needs: [affected-plan, build-shared, browser-matrix, browser-matrix-webkit]
+    needs: [affected-plan, release-detect, build-shared, browser-matrix, browser-matrix-webkit]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
+    env:
+      MINNOW_BROWSER_CONFORMANCE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-detect.outputs.has_pending == 'true') || (github.event_name == 'pull_request' && needs.affected-plan.outputs.release_pr == 'true')) && '1' || '' }}
     steps:
       # Hosted macOS capacity sometimes never assigns a runner to a WebKit job: GitHub cancels it
       # with no runner and no steps. Only that warns; any other job that did not pass fails the
@@ -1162,7 +1059,7 @@ jobs:
             parts=""
             if [ "$browser" = webkit ]; then
               # WebKit library parts that never got a runner report nothing: check the ones that
-              # ran against their own assignments. An unassigned owner-and-site job changes nothing.
+              # ran against their own assignments. Unassigned owner or site jobs change nothing.
               if [ -z "$WEBKIT_PARTS" ]; then echo "No WebKit library part ran."; continue; fi
               if [ "$WEBKIT_PARTS" != "1/3 2/3 3/3" ]; then parts="$WEBKIT_PARTS"; fi
             fi
@@ -1304,7 +1201,6 @@ jobs:
       - engines-floor
       - pr-release-preflight
       - release-conformance
-      - release-browser-conformance
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1326,7 +1222,6 @@ jobs:
           FULL_ENGINES: ${{ needs.engines-floor.result }}
           REL_PREFLIGHT: ${{ needs.pr-release-preflight.result }}
           REL_CONFORMANCE: ${{ needs.release-conformance.result }}
-          REL_BROWSER: ${{ needs.release-browser-conformance.result }}
         run: |
           echo "plan=$PLAN static=$STATIC full_ci=$FULL_CI release_pr=$RELEASE_PR"
           test "$PLAN" = success
@@ -1337,10 +1232,9 @@ jobs:
             test "$FULL_BROWSER" = success
             test "$FULL_ENGINES" = success
             if [ "$RELEASE_PR" = "true" ]; then
-              echo "rel_preflight=$REL_PREFLIGHT rel_conformance=$REL_CONFORMANCE rel_browser=$REL_BROWSER"
+              echo "rel_preflight=$REL_PREFLIGHT rel_conformance=$REL_CONFORMANCE"
               test "$REL_PREFLIGHT" = success
               test "$REL_CONFORMANCE" = success
-              test "$REL_BROWSER" = success
             fi
           else
             echo "affected_tests=$TESTS coverage=$COVERAGE site=$SITE_BROWSER consumer=$CONSUMER"

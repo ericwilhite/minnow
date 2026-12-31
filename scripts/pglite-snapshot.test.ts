@@ -53,13 +53,19 @@ describe("PGlite initdb snapshot", () => {
     }
   });
 
-  it("starts PGlite.create() from the snapshot too, and passes any argument through", async () => {
+  it("starts PGlite.create() from the snapshot too, and preserves custom parsers", async () => {
     const created = await PGlite.create();
+    const withParsers = await PGlite.create({
+      parsers: { 23: (value: string) => `int:${value}` },
+    });
     try {
       expect(created).toBeInstanceOf(PGlite);
       expect((await created.query<{ one: number }>("select 1 as one")).rows).toEqual([{ one: 1 }]);
+      expect((await withParsers.query<{ one: string }>("select 1::int4 as one")).rows).toEqual([
+        { one: "int:1" },
+      ]);
     } finally {
-      await created.close();
+      await Promise.all([created.close(), withParsers.close()]);
     }
   });
 });

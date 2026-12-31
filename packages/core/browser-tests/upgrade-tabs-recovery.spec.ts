@@ -14,6 +14,10 @@ import { test } from "./fixtures.js";
 import { withApp, type App, type TabWindow } from "./upgrade-tabs-app.js";
 import { bundle, LATER_ENGINE, OTHER_PROTOCOL, type Build } from "./upgrade-tabs-site.js";
 
+// Each test uses its own isolated browser context and ephemeral site port; running them in
+// parallel across Playwright workers overlaps the real-time backoff/recovery waits cleanly.
+test.describe.configure({ mode: "parallel" });
+
 let current: Build;
 let redeployed: Build;
 let newer: Build;

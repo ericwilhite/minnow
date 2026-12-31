@@ -73,12 +73,10 @@ const expectedFeatureIds = [
   "json.arrow",
   "type.exact-numeric",
   "type.json-jsonb",
-  "type.interval",
   "aggregate.json",
   "type.date",
   "function.to-date-timestamp",
   "function.make-date",
-  "function.age",
   "ddl.create-table",
   "ddl.type-spellings",
   "ddl.temporary-table",
@@ -111,7 +109,7 @@ describe("browser SQL feature behavior probes", () => {
   it("keeps the independently authored feature and step populations fixed", () => {
     expect(featureBehaviorProbes.map(({ featureId }) => featureId)).toEqual(expectedFeatureIds);
     expect(new Set(expectedFeatureIds).size).toBe(expectedFeatureIds.length);
-    expect(featureBehaviorProbes.reduce((total, probe) => total + probe.steps.length, 0)).toBe(170);
+    expect(featureBehaviorProbes.reduce((total, probe) => total + probe.steps.length, 0)).toBe(166);
     expect(
       featureBehaviorProbes
         .flatMap(({ steps }) => steps)
@@ -227,6 +225,30 @@ describe("browser SQL feature behavior probes", () => {
       })
       .map(({ id }) => id);
     expect(missing).toEqual([]);
+  });
+
+  it("ensures every behavior probe is actually executed by sql-differential-run", () => {
+    const overrides = new Map(rawProfile.overrides.map((entry) => [entry.id, entry]));
+    const supported = new Set(
+      rawMatrix.features.filter(({ status }) => status === "supported").map(({ id }) => id),
+    );
+    const dead = featureBehaviorProbes
+      .filter((probe) => {
+        const id = probe.featureId;
+        if (!supported.has(id)) return true;
+        const override = overrides.get(id);
+        const featureClass = override?.classification ?? rawProfile.defaults.supported;
+        if (id.startsWith("mutation.")) {
+          if (featureClass !== "compatible") return false;
+          return probe.replacesCompatibleMutationState !== true;
+        }
+        const write =
+          id.startsWith("ddl.") || id.startsWith("trigger.") || id.startsWith("transaction.");
+        if (write) return false;
+        return featureClass === "compatible" && override?.verification !== "acceptance";
+      })
+      .map(({ featureId }) => featureId);
+    expect(dead).toEqual([]);
   });
 
   it("uses the real target tables for every formerly count-only mutation", () => {

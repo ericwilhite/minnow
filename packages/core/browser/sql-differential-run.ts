@@ -705,11 +705,15 @@ async function runBehaviorProbe(
   return { failures, steps, oracleComparisons };
 }
 
-function createdNames(pattern: RegExp): string[] {
-  const statements = [
-    ...matrixFeatures.flatMap((feature) => [...(feature.setup ?? []), feature.example]),
-    ...featureBehaviorProbes.flatMap(({ steps }) => steps.map(({ sql }) => sql)),
-  ];
+const TABLE_CREATE_RE =
+  /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i;
+const VIEW_CREATE_RE = /\bCREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i;
+const TRIGGER_CREATE_RE = /\bCREATE\s+TRIGGER\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i;
+const SEQUENCE_CREATE_RE =
+  /\bCREATE\s+SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i;
+const TYPE_CREATE_RE = /\bCREATE\s+TYPE\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i;
+
+function createdNamesFrom(statements: readonly string[], pattern: RegExp): string[] {
   return [
     ...new Set(
       statements.flatMap((statement) => {
@@ -720,17 +724,43 @@ function createdNames(pattern: RegExp): string[] {
   ];
 }
 
-const matrixCreatedTables = createdNames(
-  /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i,
-);
-const matrixCreatedViews = createdNames(
-  /\bCREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i,
-);
-const matrixCreatedTriggers = createdNames(/\bCREATE\s+TRIGGER\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i);
-const matrixCreatedSequences = createdNames(
-  /\bCREATE\s+SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i,
-);
-const matrixCreatedTypes = createdNames(/\bCREATE\s+TYPE\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/i);
+function createdNames(pattern: RegExp): string[] {
+  const statements = [
+    ...matrixFeatures.flatMap((feature) => [...(feature.setup ?? []), feature.example]),
+    ...featureBehaviorProbes.flatMap(({ steps }) => steps.map(({ sql }) => sql)),
+  ];
+  return createdNamesFrom(statements, pattern);
+}
+
+const matrixCreatedTables = createdNames(TABLE_CREATE_RE);
+const matrixCreatedViews = createdNames(VIEW_CREATE_RE);
+const matrixCreatedTriggers = createdNames(TRIGGER_CREATE_RE);
+const matrixCreatedSequences = createdNames(SEQUENCE_CREATE_RE);
+const matrixCreatedTypes = createdNames(TYPE_CREATE_RE);
+
+interface DirtyObjects {
+  readonly triggers: readonly string[];
+  readonly views: readonly string[];
+  readonly tables: readonly string[];
+  readonly sequences: readonly string[];
+  readonly types: readonly string[];
+}
+
+function objectsCreatedBy(feature: MatrixFeature): DirtyObjects {
+  const probe = behaviorProbeByFeature.get(feature.id);
+  const statements = [
+    ...(feature.setup ?? []),
+    feature.example,
+    ...(probe?.steps.map(({ sql }) => sql) ?? []),
+  ];
+  return {
+    triggers: createdNamesFrom(statements, TRIGGER_CREATE_RE),
+    views: createdNamesFrom(statements, VIEW_CREATE_RE),
+    tables: createdNamesFrom(statements, TABLE_CREATE_RE),
+    sequences: createdNamesFrom(statements, SEQUENCE_CREATE_RE),
+    types: createdNamesFrom(statements, TYPE_CREATE_RE),
+  };
+}
 
 function identifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
@@ -745,28 +775,33 @@ async function rollbackIfOpen(engine: Engine): Promise<void> {
 }
 
 /** The fresh keyed fixture used by feature-matrix.test.ts for every DDL or mutation example. */
-async function resetWriteFixture(engine: Engine): Promise<void> {
+async function resetWriteFixture(engine: Engine, dirty?: DirtyObjects): Promise<void> {
   await rollbackIfOpen(engine);
-  for (const trigger of matrixCreatedTriggers) {
+  const triggers = dirty?.triggers ?? matrixCreatedTriggers;
+  const views = dirty?.views ?? matrixCreatedViews;
+  const tables = dirty?.tables ?? matrixCreatedTables;
+  const sequences = dirty?.sequences ?? matrixCreatedSequences;
+  const types = dirty?.types ?? matrixCreatedTypes;
+  for (const trigger of triggers) {
     try {
       await engine.execute(`DROP TRIGGER ${identifier(trigger)}`);
     } catch {
       // A fresh fixture does not have most of the matrix's trigger names.
     }
   }
-  for (const view of matrixCreatedViews) {
+  for (const view of views) {
     await engine.execute(`DROP VIEW IF EXISTS ${identifier(view)}`);
   }
-  for (const table of [...matrixCreatedTables].reverse()) {
+  for (const table of [...tables].reverse()) {
     await engine.execute(`DROP TABLE IF EXISTS ${identifier(table)}`);
   }
   for (const table of ["keyed", "rows", "dims"]) {
     await engine.execute(`DROP TABLE IF EXISTS ${identifier(table)}`);
   }
-  for (const sequence of matrixCreatedSequences) {
+  for (const sequence of sequences) {
     await engine.execute(`DROP SEQUENCE IF EXISTS ${identifier(sequence)}`);
   }
-  for (const type of matrixCreatedTypes) {
+  for (const type of types) {
     await engine.execute(`DROP TYPE IF EXISTS ${identifier(type)}`);
   }
   await engine.execute(
@@ -885,9 +920,11 @@ async function runMatrix(
   let compatibleMutationsCompared = 0;
   let compatibleWritesAccepted = 0;
   let nonportableWritesAccepted = 0;
+  let previousDirty: DirtyObjects | undefined;
   const writes = supported.filter(({ id }) => writesData(id));
   for (const [index, feature] of writes.entries()) {
-    await resetWriteFixture(minnow);
+    await resetWriteFixture(minnow, previousDirty);
+    previousDirty = objectsCreatedBy(feature);
     for (const statement of feature.setup ?? []) await minnow.execute(statement);
     const compatible = classification(feature) === "compatible";
     if (compatible) {
@@ -972,8 +1009,10 @@ async function runMatrix(
 
   let unsupportedRejected = 0;
   for (const feature of matrixFeatures.filter(({ status }) => status === "unsupported")) {
-    if (writesData(feature.id)) await resetWriteFixture(minnow);
-    else await resetMatrixFixture([minnow]);
+    if (writesData(feature.id)) {
+      await resetWriteFixture(minnow, previousDirty);
+      previousDirty = objectsCreatedBy(feature);
+    } else await resetMatrixFixture([minnow]);
     const before = await fixtureFingerprint(minnow, writesData(feature.id));
     try {
       for (const statement of feature.setup ?? []) await minnow.execute(statement);

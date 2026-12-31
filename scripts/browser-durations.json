@@ -14,7 +14,8 @@
     "packages/core/browser-tests/upgrade-tabs-faults.spec.ts": 214316,
     "packages/core/browser-tests/upgrade-tabs-legacy.spec.ts": 42834,
     "packages/core/browser-tests/upgrade-tabs-recovery.spec.ts": 681931,
-    "packages/core/browser-tests/upgrade-tabs-worker-file.spec.ts": 1221896,
+    "packages/core/browser-tests/upgrade-tabs-worker-file-recovery.spec.ts": 600000,
+    "packages/core/browser-tests/upgrade-tabs-worker-file.spec.ts": 621896,
     "packages/core/browser-tests/upgrade-tabs.spec.ts": 153623
   },
   "firefox": {
@@ -32,7 +33,8 @@
     "packages/core/browser-tests/upgrade-tabs-faults.spec.ts": 289081,
     "packages/core/browser-tests/upgrade-tabs-legacy.spec.ts": 93615,
     "packages/core/browser-tests/upgrade-tabs-recovery.spec.ts": 778914,
-    "packages/core/browser-tests/upgrade-tabs-worker-file.spec.ts": 1624726,
+    "packages/core/browser-tests/upgrade-tabs-worker-file-recovery.spec.ts": 800000,
+    "packages/core/browser-tests/upgrade-tabs-worker-file.spec.ts": 824726,
     "packages/core/browser-tests/upgrade-tabs.spec.ts": 268584
   },
   "webkit": {
@@ -49,8 +51,24 @@
     "packages/core/browser-tests/sqllogictest.spec.ts": 204586,
     "packages/core/browser-tests/upgrade-tabs-faults.spec.ts": 270143,
     "packages/core/browser-tests/upgrade-tabs-legacy.spec.ts": 67238,
-    "packages/core/browser-tests/upgrade-tabs-worker-file.spec.ts": 1280075,
+    "packages/core/browser-tests/upgrade-tabs-recovery.spec.ts": 760000,
+    "packages/core/browser-tests/upgrade-tabs-worker-file-recovery.spec.ts": 630000,
+    "packages/core/browser-tests/upgrade-tabs-worker-file.spec.ts": 650075,
     "packages/core/browser-tests/upgrade-tabs.spec.ts": 201718
+  },
+  "conformance": {
+    "chromium": {
+      "packages/core/browser-tests/interaction.spec.ts": 290000,
+      "packages/core/browser-tests/sqllogictest.spec.ts": 310000
+    },
+    "firefox": {
+      "packages/core/browser-tests/interaction.spec.ts": 380000,
+      "packages/core/browser-tests/sqllogictest.spec.ts": 750000
+    },
+    "webkit": {
+      "packages/core/browser-tests/interaction.spec.ts": 420000,
+      "packages/core/browser-tests/sqllogictest.spec.ts": 650000
+    }
   },
   "firstPartReserve": {
     "chromium": 624000,

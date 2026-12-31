@@ -68,12 +68,12 @@ import {
 
 useMemoryWaitHarness();
 
-describe.each([
-  { mode: "with the stall detector on", stallAfterMs: 5_000 },
-  { mode: "in production (no stall detector)", stallAfterMs: null },
-])("a write beside a cursor that waits for its caller, $mode", ({ stallAfterMs }) => {
+// Run the full 300 MiB scenario matrix in production mode (no stall detector, the stricter mode
+// where only the governor's own caller-wait refusal can end a wait). A dedicated test below checks
+// that the 5 s stall detector also never trips on parked-cursor refusals.
+describe("a write beside a cursor that waits for its caller, in production (no stall detector)", () => {
   beforeEach(() => {
-    Governor.stallAfterMs = stallAfterMs;
+    Governor.stallAfterMs = null;
   });
 
   /**
@@ -838,6 +838,24 @@ describe("large-column UPDATE and DELETE size sweep beside live queries and curs
       } finally {
         await store.close();
       }
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it("refuses a same-client cursor UPDATE promptly with the 5 s stall detector enabled too", async () => {
+    Governor.stallAfterMs = 5_000;
+    const opened = await productionOwner();
+    try {
+      await fillWide(opened.db, 21);
+      let update: { readonly error: unknown; readonly ms: number } | null = null;
+      for await (const frame of opened.db.cursor("SELECT id, body FROM t", [], { frameRows: 1 })) {
+        void frame;
+        update ??= await timed("UPDATE", opened.db.execute("UPDATE t SET n = n + 1"));
+      }
+      expect(update?.ms).toBeLessThan(QUICK_MS);
+      expect(update?.error).toMatchObject(TRANSIENT);
+      expect((update?.error as Error).message).toMatch(/open cursors/u);
     } finally {
       await opened.close();
     }

@@ -18,7 +18,7 @@ runs:
       id: node
       with:
         node-version: ${{ inputs.node-version }}
-        cache: pnpm
+        package-manager-cache: false
     - uses: actions/cache@v6
       id: modules
       with:
@@ -27,6 +27,19 @@ runs:
           packages/*/node_modules
           apps/*/node_modules
         key: pnpm-modules-${{ runner.os }}-${{ runner.arch }}-node-${{ steps.node.outputs.node-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json', 'packages/*/package.json', 'apps/*/package.json', 'scripts/ci-install.sh') }}
+    # Restore the pnpm store cache only when `node_modules` misses, avoiding 25-30 redundant store
+    # downloads per CI run on cache hits.
+    - if: steps.modules.outputs.cache-hit != 'true'
+      id: pnpm-store
+      shell: bash
+      run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+    - if: steps.modules.outputs.cache-hit != 'true'
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.pnpm-store.outputs.path }}
+        key: pnpm-store-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          pnpm-store-${{ runner.os }}-${{ runner.arch }}-
     - if: steps.modules.outputs.cache-hit != 'true'
       shell: bash
       run: bash scripts/ci-install.sh

@@ -207,13 +207,13 @@ it("yields to a real task once a burst of round trips has run its budget", async
   let roundTrips = 0;
   let sawTimer = -1;
   const started = performance.now();
+  const maxMs = (process.env.MINNOW_COVERAGE_RUN === "1" ? 200 : 20) * LOCAL_BURST_MS;
   await new Promise<void>((resolve) => {
     port1.onmessage = () => {
       roundTrips++;
       if (timerRan && sawTimer < 0) sawTimer = roundTrips;
       // Ping-pong until the timer has run, or long past the budget if it never does.
-      if ((timerRan && roundTrips > sawTimer) || performance.now() - started > 20 * LOCAL_BURST_MS)
-        resolve();
+      if ((timerRan && roundTrips > sawTimer) || performance.now() - started > maxMs) resolve();
       else port1.postMessage("ping");
     };
     setTimeout(() => {
@@ -224,7 +224,7 @@ it("yields to a real task once a burst of round trips has run its budget", async
   // An endless microtask chain would have starved the timer; a burst gives way to it.
   expect(timerRan).toBe(true);
   expect(sawTimer).toBeGreaterThan(1);
-  expect(performance.now() - started).toBeLessThan(20 * LOCAL_BURST_MS);
+  expect(performance.now() - started).toBeLessThan(maxMs);
 });
 
 it("answers under fake timers and leaves no fake timer behind", async () => {

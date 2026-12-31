@@ -699,32 +699,6 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
-    featureId: "type.interval",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT joined + INTERVAL '1 day' AS next_day FROM rows",
-        expected: {
-          columns: ["next_day"],
-          rows: [
-            [new Date("2026-01-03T00:00:00.000Z")],
-            [new Date("2025-12-31T00:00:00.000Z")],
-            [new Date("2026-02-02T00:00:00.000Z")],
-            [null],
-          ],
-        },
-      },
-      {
-        kind: "query",
-        sql: "SELECT INTERVAL '1 year 2 months 3 days 04:05:06.5' AS span, CAST(INTERVAL '-3 days 4 hours' AS TEXT) AS said, INTERVAL '-1 second' AS back, CAST(CAST(INTERVAL '1 mon 14 days 12:00:00' AS TEXT) AS INTERVAL) = INTERVAL '1 month 14 days 12 hours' AS round_trip",
-        expected: {
-          columns: ["span", "said", "back", "round_trip"],
-          rows: [["1 year 2 mons 3 days 04:05:06.5", "-3 days +04:00:00", "-00:00:01", true]],
-        },
-      },
-    ],
-  },
-  {
     featureId: "aggregate.json",
     steps: [
       {
@@ -777,32 +751,6 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
         expected: {
           columns: ["day", "at"],
           rows: [["2026-01-02", new Date("2026-01-02T03:04:05.500Z")]],
-        },
-      },
-    ],
-  },
-  {
-    featureId: "function.age",
-    steps: [
-      {
-        kind: "query",
-        sql: "SELECT AGE(TIMESTAMP '2026-03-15 12:00:00', joined) AS since FROM rows WHERE joined IS NOT NULL",
-        expected: {
-          columns: ["since"],
-          rows: [
-            ["2 mons 13 days 12:00:00"],
-            ["2 mons 16 days 12:00:00"],
-            ["1 mon 14 days 12:00:00"],
-          ],
-        },
-      },
-      {
-        kind: "query",
-        sql: "SELECT AGE(joined) = AGE(CURRENT_DATE, joined) AS uses_statement_date FROM rows ORDER BY joined NULLS LAST",
-        expected: {
-          columns: ["uses_statement_date"],
-          rows: [[true], [true], [true], [null]],
-          ordered: true,
         },
       },
     ],

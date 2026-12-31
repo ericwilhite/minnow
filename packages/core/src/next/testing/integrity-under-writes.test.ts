@@ -13,7 +13,7 @@
  *
  * Limits: simulated files and IndexedDB, one owner.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { createReach, INTEGRITY_UNDER_WRITES_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -46,6 +46,10 @@ const STORES = ["file", "indexeddb"] as const;
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+afterAll(() => {
+  reach.assertReached();
 });
 
 /** A table no one writes, with an index, and one that is written all the time. */
@@ -103,6 +107,7 @@ async function setUp(store: (typeof STORES)[number], seed: number) {
   const filled = 1_500 + Math.floor(random() * 1_500);
   while (next < filled) await insert(quiet, 250);
   await insert(busy, 250);
+  let busyRows = 250;
   await harness.path.quiesce();
 
   const writer = {
@@ -113,19 +118,28 @@ async function setUp(store: (typeof STORES)[number], seed: number) {
   };
   const deleteSome = () =>
     autocommit(harness.path, async (s) => {
-      const doomed = (await locatedRowsOf(s.view, busy))
-        .filter(() => random() < 0.5)
-        .map(({ locator }) => locator);
+      const live = await locatedRowsOf(s.view, busy);
+      const doomed = live.filter(() => random() < 0.5).map(({ locator }) => locator);
       if (doomed.length > 0) await s.table(busy).delete(batch(locators(doomed, busy)), null);
+      busyRows = live.length - doomed.length;
     });
-  /** Commits continuously (one event-loop turn per transaction) until `stop`. */
+  /**
+   * Commits continuously (one event-loop turn per transaction) until `stop`, keeping `busy` in a
+   * bounded churn window so multi-round checks under V8 coverage do not grow the table
+   * exponentially while still flushing memtables, publishing roots, merging runs and freeing
+   * extents throughout every check.
+   */
   const start = () => {
     writer.stopped = false;
     writer.run = (async () => {
       while (!writer.stopped) {
-        await (writer.commits % 40 === 39
-          ? deleteSome()
-          : insert(busy, 1 + Math.floor(random() * 60)));
+        if (busyRows >= 700) {
+          await deleteSome();
+        } else {
+          const count = 1 + Math.floor(random() * 60);
+          await insert(busy, count);
+          busyRows += count;
+        }
         writer.commits++;
         await new Promise<void>((resolve) => setImmediate(resolve));
       }

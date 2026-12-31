@@ -1,5 +1,6 @@
 /** Isolated --expose-gc witness: live chunks must not root borrowed source buffers. */
 import { strict as assert } from "node:assert";
+import { createInterface } from "node:readline";
 import { setImmediate as nextTask } from "node:timers/promises";
 import {
   ColumnChunk,
@@ -262,5 +263,22 @@ export async function probe(cases: LifetimeCase[]) {
   return { cases: cases.length, retainedInputBytes: 0, retainedInputBuffers: 0 };
 }
 // Tests import only the case types; execution is always an isolated Node process.
-if (process.argv[2] !== undefined)
+if (process.argv[2] === "--stdio") {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (line.trim() === "") continue;
+    try {
+      const value = await probe(JSON.parse(line) as LifetimeCase[]);
+      console.log(JSON.stringify({ ok: true, value }));
+    } catch (error) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+        }),
+      );
+    }
+  }
+} else if (process.argv[2] !== undefined) {
   console.log(JSON.stringify(await probe(JSON.parse(process.argv[2]) as LifetimeCase[])));
+}

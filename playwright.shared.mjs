@@ -89,14 +89,16 @@ function listFiles(dir) {
 export function partTestMatch(testDir, testIgnore) {
   const part = parsePart(process.env.MINNOW_BROWSER_PART);
   if (part === null) return undefined;
-  /** @type {Record<string, Record<string, number>>} */
+  /** @type {{ conformance?: Record<string, Record<string, number>>; firstPartReserve?: Record<string, number> } & Record<string, Record<string, number>>} */
   const table = JSON.parse(
     readFileSync(new URL("./scripts/browser-durations.json", import.meta.url), "utf8"),
   );
   const browser = process.env.MINNOW_BROWSER ?? "";
-  const weights = table[browser];
-  if (weights === undefined || browser === "firstPartReserve")
+  const baseWeights = table[browser];
+  if (baseWeights === undefined || browser === "firstPartReserve" || browser === "conformance")
     throw new Error(`MINNOW_BROWSER must name a browser in browser-durations.json, got ${browser}`);
+  const conformance = process.env.MINNOW_BROWSER_CONFORMANCE === "1";
+  const weights = conformance ? { ...baseWeights, ...table.conformance?.[browser] } : baseWeights;
   const root = fileURLToPath(new URL(".", import.meta.url));
   const specs = listFiles(isAbsolute(testDir) ? testDir : join(root, testDir))
     .filter((file) => specFile.test(file) && !testIgnore.test(file))
@@ -104,12 +106,12 @@ export function partTestMatch(testDir, testIgnore) {
     .sort();
   const fallback = defaultWeight(weights);
   // The first library part also runs the engine's owner and site suites in CI, so it takes
-  // correspondingly less of the library. Conformance parts run only the library suite under
-  // MINNOW_BROWSER_CONFORMANCE=1, so they split evenly with zero reserve. The reserve lives in
-  // the table every part reads, never in one part's environment: parts that computed different
-  // assignments would skip specs or run them twice.
-  const conformance = process.env.MINNOW_BROWSER_CONFORMANCE === "1";
-  const reserve = conformance ? 0 : (table.firstPartReserve?.[browser] ?? 0);
+  // correspondingly less of the library. Dedicated library-only workflows (such as standalone
+  // conformance or release-readiness) set MINNOW_BROWSER_NO_RESERVE=1 to split evenly with zero
+  // reserve. The reserve lives in the table every part reads, never in one part's environment:
+  // parts that computed different assignments would skip specs or run them twice.
+  const noReserve = process.env.MINNOW_BROWSER_NO_RESERVE === "1";
+  const reserve = noReserve ? 0 : (table.firstPartReserve?.[browser] ?? 0);
   const parts = assignParts(
     specs,
     specs.map((spec) => weights[spec] ?? fallback),

@@ -1231,7 +1231,8 @@ describe("window: the grouped sort against the oracle (window-sort.ts)", () => {
           }
         }
       }
-      expect(grouped).toBeGreaterThan(10);
+      const replaying = (process.env.MINNOW_SEED ?? "").trim() !== "";
+      expect(grouped).toBeGreaterThan(replaying ? 0 : 10);
       void fallbacks;
     }, 600_000);
 

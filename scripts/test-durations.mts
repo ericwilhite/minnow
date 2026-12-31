@@ -138,6 +138,7 @@ function changedSince(commit: string): Set<string> {
 
 const vitestRuns: Array<Map<string, Profile>> = [];
 const browserRuns: Array<Map<string, Profile>> = [];
+const conformanceBrowserRuns: Array<Map<string, Profile>> = [];
 /** Per profile, each run's measurements and the files it measured in another version. */
 const samples = new Map<string, Array<{ measured: Profile; stale: Set<string> }>>();
 for (const run of runs) {
@@ -149,6 +150,7 @@ for (const run of runs) {
   const stale = changedSince(readFileSync(commitFile, "utf8").trim());
   const vitest = new Map<string, Profile>();
   const browsers = new Map<string, Profile>();
+  const conformanceBrowsers = new Map<string, Profile>();
   for (const input of files(run).filter((path) => path.endsWith(".json"))) {
     const name = input.split(/[\\/]/u).at(-1) ?? "";
     const report = JSON.parse(readFileSync(input, "utf8")) as unknown;
@@ -158,16 +160,20 @@ for (const run of runs) {
       for (const file of (report as VitestReport).testResults)
         into[repositoryPath(file.name)] = Math.max(0, Math.round(file.endTime - file.startTime));
       vitest.set(profile, into);
-    } else if (name.startsWith("playwright-") && !name.startsWith("playwright-conformance-")) {
+    } else if (name.startsWith("playwright-conformance-")) {
+      const { config, suites } = report as PlaywrightReport;
+      for (const suite of suites) addPlaywright(suite, config.rootDir, conformanceBrowsers);
+    } else if (name.startsWith("playwright-")) {
       const { config, suites } = report as PlaywrightReport;
       for (const suite of suites) addPlaywright(suite, config.rootDir, browsers);
-    } else if (name !== "commit" && !name.startsWith("playwright-conformance-"))
+    } else if (name !== "commit")
       console.warn(`skipping ${input}: not a vitest-* or playwright-* report`);
   }
   vitestRuns.push(vitest);
   for (const [profile, measured] of vitest)
     samples.set(profile, [...(samples.get(profile) ?? []), { measured, stale }]);
   browserRuns.push(browsers);
+  conformanceBrowserRuns.push(conformanceBrowsers);
 }
 
 const peaks = new Map([...samples].map(([profile, runs]) => [profile, measuredPeaks(runs)]));
@@ -190,9 +196,21 @@ if (peaks.size > 0) {
   for (const [profile, peak] of peaks)
     console.log(`vitest ${profile}: peaks for ${String(Object.keys(peak).length)} current files`);
 }
-if (browserRuns.some((browsers) => browsers.size > 0)) {
-  const table = JSON.parse(readFileSync(browserTable, "utf8")) as Record<string, Profile>;
+if (
+  browserRuns.some((browsers) => browsers.size > 0) ||
+  conformanceBrowserRuns.some((browsers) => browsers.size > 0)
+) {
+  const table = JSON.parse(readFileSync(browserTable, "utf8")) as {
+    conformance?: Record<string, Profile>;
+  } & Record<string, Profile | Record<string, Profile>>;
   for (const browsers of browserRuns)
-    for (const [browser, measured] of browsers) table[browser] = settle(table[browser], measured);
+    for (const [browser, measured] of browsers)
+      table[browser] = settle(table[browser] as Profile | undefined, measured);
+  if (conformanceBrowserRuns.some((browsers) => browsers.size > 0)) {
+    const conformanceTable = (table.conformance ??= {});
+    for (const browsers of conformanceBrowserRuns)
+      for (const [browser, measured] of browsers)
+        conformanceTable[browser] = settle(conformanceTable[browser], measured);
+  }
   writeFileSync(browserTable, `${JSON.stringify(table, null, 2)}\n`);
 }

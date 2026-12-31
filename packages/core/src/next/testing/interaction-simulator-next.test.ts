@@ -75,7 +75,7 @@ const SETS: ReadonlyArray<[string, InteractionPlanOptions, readonly number[]]> =
 describe.each(SETS)("interaction simulator: %s", (name, options, seeds) => {
   const reach = createReach(`interaction simulator over next/: ${name}`, DECLARED[name] ?? []);
   afterAll(() => {
-    if (process.env.MINNOW_SEED === undefined) reach.assertReached();
+    reach.assertReached();
   });
   it.each(seeds)(
     "seed %i",
