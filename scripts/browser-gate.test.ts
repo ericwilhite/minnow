@@ -15,16 +15,11 @@ it("warns only for a WebKit job cancelled before any runner took it", () => {
   const verdict = judge([
     job("chromium 1/2"),
     job("webkit 1/3", unassigned),
-    job("webkit owner", unassigned),
-    job("webkit site", unassigned),
+    job("webkit owner and site", unassigned),
     job("webkit 2/3"),
   ]);
   expect(verdict).toEqual({
-    unassigned: [
-      "Real browser (webkit 1/3)",
-      "Real browser (webkit owner)",
-      "Real browser (webkit site)",
-    ],
+    unassigned: ["Real browser (webkit 1/3)", "Real browser (webkit owner and site)"],
     failed: [],
     unassignedParts: ["1/3"],
   });

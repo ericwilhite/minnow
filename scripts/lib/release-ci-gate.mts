@@ -25,8 +25,7 @@ export const REQUIRED_RELEASE_CI_JOBS: readonly string[] = [
   "Real browser (webkit 1/3)",
   "Real browser (webkit 2/3)",
   "Real browser (webkit 3/3)",
-  "Real browser (webkit owner)",
-  "Real browser (webkit site)",
+  "Real browser (webkit owner and site)",
   "Real browsers",
   "Release conformance gate",
 ];

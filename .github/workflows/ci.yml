@@ -875,9 +875,10 @@ jobs:
         run: pnpm run test:consumer:built
 
   # macOS WebKit browser matrix: capped at `max-parallel: 2` to match hosted macOS concurrency
-  # so queued shards never hit GitHub's queue-timeout cancellation, splits owner and site into
-  # separate jobs so neither approaches the timeout, reuses verified prebuilt package + site
-  # artifacts, and runs MINNOW_BROWSER_CONFORMANCE=1 directly on release runs (strict superset).
+  # so queued shards finish cleanly in 2 waves without hitting GitHub's queue-timeout
+  # cancellation (4 jobs total: 3 library parts + combined owner-and-site ~19 min), reuses
+  # verified prebuilt package + site artifacts, and runs MINNOW_BROWSER_CONFORMANCE=1 directly
+  # on release runs (strict superset).
   browser-matrix-webkit:
     name: Real browser (${{ matrix.name }})
     needs: [affected-plan, release-detect, build-shared]
@@ -907,10 +908,7 @@ jobs:
           - name: webkit 3/3
             part: 3/3
             artifact: webkit-3
-          - name: webkit owner
-            artifact: webkit-owner
-            owner: true
-          - name: webkit site
+          - name: webkit owner and site
             artifact: webkit-site
             site: true
     steps:
@@ -976,7 +974,7 @@ jobs:
           retention-days: 14
       - name: Test owner in webkit
         id: next-owner
-        if: matrix.owner
+        if: matrix.site
         run: pnpm exec playwright test --config playwright.next-owner.config.ts --project webkit
       - name: Upload owner reports and traces
         if: always() && (steps.next-owner.outcome == 'success' || steps.next-owner.outcome == 'failure')
