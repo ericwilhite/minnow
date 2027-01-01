@@ -468,7 +468,9 @@ it("a server never answers: only one worker of a call gets the long wait for a f
   await call();
   // A first word within 200, 400, 800 and 1,600 ms, and once 1,600 ms for a byte.
   expect(performance.now() - began).toBeGreaterThan(4_500);
-  expect(performance.now() - began).toBeLessThan(5_800);
+  expect(performance.now() - began).toBeLessThan(
+    process.env.MINNOW_COVERAGE_RUN === "1" ? 12_000 : 5_800,
+  );
   expect([waits, tab.starts]).toEqual([[1_600], 4]);
   // Each worker but the first may wait for the request of the one before, also in the next call.
   expect(tab.fileHangs).toEqual([false, true, true, true]);
@@ -558,7 +560,9 @@ it("a worker that never says a word: the calls fail once it had the longest time
   );
   // 200, 400, 800 and 1,600 ms; the second tab may then try for as long as the first one last did.
   expect(performance.now() - began).toBeGreaterThan(2_900);
-  expect(performance.now() - began).toBeLessThan(7_000);
+  expect(performance.now() - began).toBeLessThan(
+    process.env.MINNOW_COVERAGE_RUN === "1" ? 14_000 : 7_000,
+  );
   for (const tab of opened) tab.loadMs = 0;
   for (const { db } of opened) await db.query("SELECT 1").catch(() => undefined);
   await until(() => opened.every(({ db }) => db.status === "ready"));

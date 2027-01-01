@@ -18,12 +18,15 @@ export interface WorkflowJob {
 /** Exact job names that `ci.yml` must pass on `main` whenever unpublished versions exist. */
 export const REQUIRED_RELEASE_CI_JOBS: readonly string[] = [
   "Release SQL and simulator conformance",
-  "Release browser conformance (chromium 1/2)",
-  "Release browser conformance (chromium 2/2)",
-  "Release browser conformance (firefox 1/2)",
-  "Release browser conformance (firefox 2/2)",
-  "Release browser conformance (webkit 1/2)",
-  "Release browser conformance (webkit 2/2)",
+  "Real browser (chromium 1/2)",
+  "Real browser (chromium 2/2)",
+  "Real browser (firefox 1/2)",
+  "Real browser (firefox 2/2)",
+  "Real browser (webkit 1/3)",
+  "Real browser (webkit 2/3)",
+  "Real browser (webkit 3/3)",
+  "Real browser (webkit owner and site)",
+  "Real browsers",
   "Release conformance gate",
 ];
 

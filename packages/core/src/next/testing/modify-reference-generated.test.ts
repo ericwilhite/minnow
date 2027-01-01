@@ -1,12 +1,18 @@
 /** PG stored generated values are recomputed after assignments, including deferred IR. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { createReach, MODIFY_REFERENCE_GENERATED_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { oracleRows } from "./differential-adapter.js";
 import { LoweredDatabase } from "./lowering-harness.js";
 import { StorageCore } from "./storage-core.js";
+
+let pg: PGlite;
+beforeAll(async () => {
+  pg = await PGlite.create();
+}, 60_000);
+afterAll(() => pg.close());
 
 for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
   it(`recomputes deferred reference rows after UPDATE/upsert assignments seed ${String(seed)}`, async () => {
@@ -18,9 +24,9 @@ for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
         fc.boolean(),
         async (n, delta, nullable) => {
           reach.beginHistory();
+          await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
           const reference = new LoweredDatabase(),
-            core = await new StorageCore().open(),
-            pg = new PGlite();
+            core = await new StorageCore().open();
           const ddl =
             "CREATE TABLE t(id INTEGER PRIMARY KEY,x INTEGER,g INTEGER GENERATED ALWAYS AS(x*2) STORED,h INTEGER GENERATED ALWAYS AS(x+3) STORED,CHECK(x>-10000))";
           try {
@@ -60,7 +66,6 @@ for (const seed of seedsFor("next-modify-reference-generated", [0xb5d5]))
             expect(core.spill.bytesInUse).toBe(0);
           } finally {
             await core.close();
-            await pg.close();
           }
         },
       ),

@@ -1,7 +1,7 @@
 /** Closed text sets remain column restrictions when complete-row rules own validation. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
@@ -16,6 +16,12 @@ import { newDictionaryId, type Vector } from "../vector/vector.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 
+let pg: PGlite;
+beforeAll(async () => {
+  pg = await PGlite.create();
+}, 60_000);
+afterAll(() => pg.close());
+
 for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
   it(`keeps closed sets with CHECK/generated rules seed ${String(seed)}`, async () => {
     const reach = createReach("closed-set DML", MODIFY_CLOSED_SET_REACH);
@@ -26,8 +32,8 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
         fc.integer({ min: 1, max: 6 }),
         async (check, generated, n) => {
           reach.beginHistory();
-          const core = await new StorageCore().open(),
-            pg = new PGlite();
+          await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+          const core = await new StorageCore().open();
           const input: CreateTableInput = {
             name: "closed_rows",
             uniqueKey: "id",
@@ -128,7 +134,6 @@ for (const seed of seedsFor("next-modify-closed-sets", [0xb5ce]))
             expect(core.spill.bytesInUse).toBe(0);
           } finally {
             await core.close();
-            await pg.close();
           }
           expect(core.harness.governor.usedBytes).toBe(0);
         },

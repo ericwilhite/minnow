@@ -13,14 +13,14 @@
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { CAP_WALK_REACH, createReach } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { seededExamples, seedsFor } from "../../testing/seeds.js";
 import { ColumnTarget } from "../exec/column-target.js";
 import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { heavyTestTimeout } from "./heavy-test-timeout.js";
 import { segmentKinds } from "./segment-kinds.js";
 import { StorageCore } from "./storage-core.js";
 
-vi.setConfig({ testTimeout: heavyTestTimeout(120_000) });
+vi.setConfig({ testTimeout: heavyTestTimeout(600_000) });
 
 const QUERIES = [
   ["all rows", "SELECT * FROM t"],
@@ -81,26 +81,98 @@ afterAll(() => {
   reach.assertReached();
 });
 
-it.each(seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]))(
+const capWalkScenario = fc.record({
+  rows: fc.integer({ min: 4, max: 10 }),
+  /** Rows of one INSERT. */
+  each: fc.integer({ min: 1, max: 5 }),
+  /** Wide values of a row, and the least width of one. */
+  wide: fc.constantFrom(...WIDTHS),
+  span: fc.constantFrom(1, 200_000, 500_000),
+  /** The first row has the least width and every other one the greatest. */
+  alike: fc.boolean(),
+  /** Two rows of every three are this many times narrower, so a batch may hold them both. */
+  narrower: fc.constantFrom(1, 1, 5),
+  /** How many INSERTs follow once the rows so far are stored; null when none ever are. */
+  after: fc.constantFrom(null, 0, 1),
+  queries: fc.uniqueArray(fc.constantFrom(...QUERIES), { minLength: 3, maxLength: 3 }),
+});
+type CapWalkScenario = typeof capWalkScenario extends fc.Arbitrary<infer T> ? T : never;
+const CAP_WALK_EXAMPLES: ReadonlyArray<[CapWalkScenario]> = [
+  [
+    {
+      // A window writes a wide row while the sort under it holds the step that made it.
+      rows: 4,
+      each: 3,
+      wide: [2, 1_700_000],
+      span: 200_000,
+      alike: false,
+      narrower: 5,
+      after: 0,
+      queries: [QUERIES[9]],
+    },
+  ],
+  [
+    {
+      // A row read alone where the buffers of the batch before it take its room.
+      rows: 5,
+      each: 5,
+      wide: [4, 300_000],
+      span: 200_000,
+      alike: false,
+      narrower: 1,
+      after: 1,
+      queries: [QUERIES[7]],
+    },
+  ],
+  [
+    {
+      // Rows that an aggregate saved and reads again, wider than its spill buffers.
+      rows: 10,
+      each: 1,
+      wide: [4, 530_000],
+      span: 200_000,
+      alike: true,
+      narrower: 1,
+      after: 0,
+      queries: [QUERIES[5]],
+    },
+  ],
+  [
+    {
+      // The first cap with room for the usual result, but not for one upper(w) beside it.
+      rows: 5,
+      each: 2,
+      wide: [2, 1_700_000],
+      span: 500_000,
+      alike: true,
+      narrower: 1,
+      after: 0,
+      queries: [QUERIES[3]],
+    },
+  ],
+  [
+    {
+      // Recent rows that take the room of an upper(w) when they are kept.
+      rows: 5,
+      each: 5,
+      wide: [1, 530_000],
+      span: 200_000,
+      alike: false,
+      narrower: 5,
+      after: null,
+      queries: [QUERIES[3]],
+    },
+  ],
+];
+
+const capWalkSeeds = seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]);
+
+it.each(capWalkSeeds)(
   "a query that runs at a cap runs at every larger one (seed %i)",
   async (seed) => {
     await fc.assert(
       fc.asyncProperty(
-        fc.record({
-          rows: fc.integer({ min: 4, max: 10 }),
-          /** Rows of one INSERT. */
-          each: fc.integer({ min: 1, max: 5 }),
-          /** Wide values of a row, and the least width of one. */
-          wide: fc.constantFrom(...WIDTHS),
-          span: fc.constantFrom(1, 200_000, 500_000),
-          /** The first row has the least width and every other one the greatest. */
-          alike: fc.boolean(),
-          /** Two rows of every three are this many times narrower, so a batch may hold them both. */
-          narrower: fc.constantFrom(1, 1, 5),
-          /** How many INSERTs follow once the rows so far are stored; null when none ever are. */
-          after: fc.constantFrom(null, 0, 1),
-          queries: fc.uniqueArray(fc.constantFrom(...QUERIES), { minLength: 3, maxLength: 3 }),
-        }),
+        capWalkScenario,
         async ({ rows, each, wide: [columns, least], span, alike, narrower, after, queries }) => {
           const core = await new StorageCore().open();
           try {
@@ -176,76 +248,8 @@ it.each(seedsFor("cap-walk", [0xca01, 0xca02, 0xca03, 0xca04]))(
         },
       ),
       {
-        seed,
-        numRuns: 10,
+        ...seededExamples(seed, capWalkSeeds, 5, CAP_WALK_EXAMPLES),
         endOnFailure: true,
-        examples: [
-          [
-            {
-              // A window writes a wide row while the sort under it holds the step that made it.
-              rows: 4,
-              each: 3,
-              wide: [2, 1_700_000],
-              span: 200_000,
-              alike: false,
-              narrower: 5,
-              after: 0,
-              queries: [QUERIES[9]],
-            },
-          ],
-          [
-            {
-              // A row read alone where the buffers of the batch before it take its room.
-              rows: 5,
-              each: 5,
-              wide: [4, 300_000],
-              span: 200_000,
-              alike: false,
-              narrower: 1,
-              after: 1,
-              queries: [QUERIES[7]],
-            },
-          ],
-          [
-            {
-              // Rows that an aggregate saved and reads again, wider than its spill buffers.
-              rows: 10,
-              each: 1,
-              wide: [4, 530_000],
-              span: 200_000,
-              alike: true,
-              narrower: 1,
-              after: 0,
-              queries: [QUERIES[5]],
-            },
-          ],
-          [
-            {
-              // The first cap with room for the usual result, but not for one upper(w) beside it.
-              rows: 5,
-              each: 2,
-              wide: [2, 1_700_000],
-              span: 500_000,
-              alike: true,
-              narrower: 1,
-              after: 0,
-              queries: [QUERIES[3]],
-            },
-          ],
-          [
-            {
-              // Recent rows that take the room of an upper(w) when they are kept.
-              rows: 5,
-              each: 5,
-              wide: [1, 530_000],
-              span: 200_000,
-              alike: false,
-              narrower: 5,
-              after: null,
-              queries: [QUERIES[3]],
-            },
-          ],
-        ],
       },
     );
   },

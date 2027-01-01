@@ -5,7 +5,7 @@
  * spool alive. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, DML_COMPUTED_REACH } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
@@ -128,15 +128,20 @@ const step = fc.oneof(
 
 type Step = typeof step extends fc.Arbitrary<infer T> ? T : never;
 
+let pg: PGlite;
+beforeAll(async () => {
+  pg = await PGlite.create();
+}, 60_000);
+afterAll(() => pg.close());
+
 async function history(
   steps: readonly Step[],
   series: number,
   limit: number,
   reach: Reach,
 ): Promise<void> {
-  const core = await new StorageCore(32).open(),
-    pg = new PGlite();
-  await pg.waitReady;
+  await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+  const core = await new StorageCore(32).open();
   const bag = (rows: readonly unknown[]) =>
     [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   const both = async (sql: string): Promise<void> => {
@@ -197,7 +202,6 @@ async function history(
     }
   } finally {
     await core.close();
-    await pg.close();
   }
 }
 

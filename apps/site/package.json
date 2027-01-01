@@ -8,7 +8,7 @@
     "build": "node scripts/build.mjs",
     "predev": "pnpm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
     "prebuild": "pnpm run build:packages && node scripts/vendor-engines.mjs && node scripts/generate-playground-types.mjs && node scripts/generate-llms.mjs",
-    "build:packages": "tsc -b ../../packages/core ../../packages/kysely ../../packages/devtools --force",
+    "build:packages": "tsc -b ../../packages/core ../../packages/kysely ../../packages/devtools",
     "postinstall": "fumadocs-mdx"
   },
   "dependencies": {

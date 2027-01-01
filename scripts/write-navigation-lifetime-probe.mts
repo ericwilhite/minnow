@@ -1,5 +1,6 @@
 /** --expose-gc witness: an OPEN cursor cannot retain an evicted navigation index or its bytes. */
 import { strict as assert } from "node:assert";
+import { createInterface } from "node:readline";
 import { setImmediate as nextTask } from "node:timers/promises";
 import { Harness } from "../packages/core/dist/next/write/test-support.js";
 import { RunBuilder, runRef } from "../packages/core/dist/next/write/runs.js";
@@ -110,7 +111,27 @@ async function one(s: NavigationLifetimeCase) {
   }
 }
 if (globalThis.gc === undefined) throw new Error("Run with --expose-gc");
-const plan = JSON.parse(process.argv[2] ?? "[]") as NavigationLifetimeCase[];
-const result = [];
-for (const s of plan) result.push(await one(s));
-console.log(JSON.stringify(result));
+if (process.argv[2] === "--stdio") {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (line.trim() === "") continue;
+    try {
+      const plan = JSON.parse(line) as NavigationLifetimeCase[];
+      const value = [];
+      for (const s of plan) value.push(await one(s));
+      console.log(JSON.stringify({ ok: true, value }));
+    } catch (error) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+        }),
+      );
+    }
+  }
+} else {
+  const plan = JSON.parse(process.argv[2] ?? "[]") as NavigationLifetimeCase[];
+  const result = [];
+  for (const s of plan) result.push(await one(s));
+  console.log(JSON.stringify(result));
+}

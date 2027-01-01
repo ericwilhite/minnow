@@ -1,7 +1,7 @@
 /** PG object dependency, replacement, quoted identifier and durable sequence controls. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { CATALOG_OBJECTS_REACH, createReach } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
@@ -21,6 +21,12 @@ const failed = async (work: () => Promise<unknown>) => {
       : error;
   }
 };
+let pg: PGlite;
+beforeAll(async () => {
+  pg = await PGlite.create();
+}, 60_000);
+afterAll(() => pg.close());
+
 for (const seed of seedsFor("next-catalog-objects", [0xb78a, 0xb78b]))
   it(`keeps object identities and dependency rules seed ${String(seed)}`, async () => {
     const reach = createReach("catalog object DDL", CATALOG_OBJECTS_REACH);
@@ -32,8 +38,8 @@ for (const seed of seedsFor("next-catalog-objects", [0xb78a, 0xb78b]))
         fc.boolean(),
         async (name, restart, called, checkpoint) => {
           reach.beginHistory();
-          const pg = new PGlite(),
-            core = await new StorageCore().open();
+          await pg.exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+          const core = await new StorageCore().open();
           try {
             const execute = async (sql: string) => {
               await pg.exec(sql);
@@ -104,7 +110,6 @@ for (const seed of seedsFor("next-catalog-objects", [0xb78a, 0xb78b]))
             reach.reach("drop sequence");
           } finally {
             await core.close();
-            await pg.close();
           }
         },
       ),

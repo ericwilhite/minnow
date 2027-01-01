@@ -176,7 +176,10 @@ describe("planPrGate", () => {
       "pnpm-workspace.yaml",
       "package.json",
       "vitest.config.ts",
+      "vite.library.config.ts",
+      "vite.next-owner.config.ts",
       "playwright.shared.mjs",
+      "playwright-flaky-reporter.mjs",
       "eslint.config.js",
       "packages/core/tsconfig.json",
       "scripts/ci-install.sh",
@@ -185,6 +188,11 @@ describe("planPrGate", () => {
       "scripts/lib/release-ci-gate.mts",
       "scripts/strip-dist-comments.mjs",
       "scripts/test-parts.mjs",
+      "scripts/test-shards.ts",
+      "scripts/test-durations.mts",
+      "scripts/test-durations.json",
+      "scripts/browser-durations.json",
+      "scripts/slim-vitest-durations.mts",
       "scripts/version.mts",
     ]) {
       const plan = planPrGate({ changedFiles: [file], ...emptyReads });

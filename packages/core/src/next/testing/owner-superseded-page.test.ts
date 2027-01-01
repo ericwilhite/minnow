@@ -317,6 +317,7 @@ it("the note counts for a minute, for its database, whatever the clock does", as
 });
 
 it("goes on trying while the newer build is open: after 1, 5 and 15 minutes, then every hour", async () => {
+  const cov = process.env.MINNOW_COVERAGE_RUN === "1" ? 3 : 1;
   const minute = 50;
   faster(60_000 / minute);
   const page = new Page(world);
@@ -326,14 +327,14 @@ it("goes on trying while the newer build is open: after 1, 5 and 15 minutes, the
     at.push(performance.now() / minute);
     return open(page, []);
   });
-  await until(() => page.reloads === 6, 15_000);
+  await until(() => page.reloads === 6, 15_000 * cov);
   await next.close();
   const pauses = at.slice(2).map((time, i) => time - (at[i + 1] ?? 0));
   for (const [i, least] of [1, 4, 10, 60, 60].entries()) {
     expect(pauses[i], String(i)).toBeGreaterThanOrEqual(least - 0.5);
-    expect(pauses[i], String(i)).toBeLessThan(least + 30);
+    expect(pauses[i], String(i)).toBeLessThan(least + 30 * cov);
   }
-}, 25_000);
+}, 45_000);
 
 it("a note that nobody can read does not keep the page from the new build for an hour", async () => {
   faster(600);
@@ -390,9 +391,12 @@ it("within the minute it reloads when the newer build has let go, not when a fur
 });
 
 it("each further reload waits longer, and a page that worked for a minute starts again", async () => {
+  const cov = process.env.MINNOW_COVERAGE_RUN === "1" ? 3 : 1;
   faster(20);
   reloadTiming.settlesMs = 0;
-  reloadTiming.worksMs = 200;
+  // Scale `worksMs` under V8 coverage so simulated owner+broker open latency does not exceed
+  // `worksMs` and reset the reload backoff counter mid-loop.
+  reloadTiming.worksMs = 200 * cov;
   const page = new Page(world);
   const at: number[] = [];
   const old = cached(page, () => {
@@ -403,22 +407,22 @@ it("each further reload waits longer, and a page that worked for a minute starts
   });
   // A newer tab comes whenever the old one works, and leaves as soon as that is superseded.
   for (let i = 0; i < 5; i++) {
-    await until(() => old().db.status === "ready", 5_000);
+    await until(() => old().db.status === "ready", 5_000 * cov);
     const next = newer();
-    await until(() => old().db.status === "superseded");
+    await until(() => old().db.status === "superseded", 5_000 * cov);
     await next.close();
-    await until(() => page.reloads > i, 5_000);
+    await until(() => page.reloads > i, 5_000 * cov);
   }
   const pauses = at.slice(1).map((time, i) => time - (at[i] ?? 0));
   // The first at once; the others after 1 s, 5 s, 30 s and a minute, 20 times as fast.
   for (const [i, least] of [0, 50, 250, 1_500, 3_000].entries())
     expect(pauses[i], String(i)).toBeGreaterThanOrEqual(least - 5);
-  await until(() => old().db.status === "ready", 5_000);
-  await sleep(300);
+  await until(() => old().db.status === "ready", 5_000 * cov);
+  await sleep(300 * cov);
   const before = page.reloads;
   newer();
-  await until(() => page.reloads > before, 1_000);
-}, 20_000);
+  await until(() => page.reloads > before, 1_000 * cov);
+}, 60_000);
 
 it("a newer tab that cannot host leaves the database to the old build", async () => {
   const page = new Page(world);
