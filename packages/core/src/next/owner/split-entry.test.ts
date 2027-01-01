@@ -198,6 +198,17 @@ describe("the Vite plugin", () => {
   const chunks = (rule: (id: string) => string | undefined): Options["worker"] => ({
     rollupOptions: { output: { manualChunks: rule } },
   });
+  it("links what the worker's own file imports, too", async () => {
+    const { html } = await site("/", {
+      main: START.replace("./worker.js", "./telling-worker.js"),
+      worker: chunks((id) => /telemetry/.exec(id)?.[0]),
+    });
+    const names = links(html).map(
+      (href) => /^(?:split-engine|telemetry|telling-worker)(?=-)/u.exec(basename(href))?.[0],
+    );
+    expect(names.sort()).toEqual(["split-engine", "telemetry", "telling-worker"]);
+  });
+
   it.each<[string, string, Options["worker"], string]>([
     ["has the engine in a file of its own", "worker", {}, "single"],
     [

@@ -146,7 +146,12 @@ export function minnow(): MinnowVitePlugin {
               const { fileName, imports = [] } = engine;
               for (const chunk of Object.values(bundle as Bundle))
                 if (chunk?.isEntry === true && chunk.dynamicImports?.includes(fileName) === true)
-                  needs.set(chunk.fileName, [chunk.fileName, fileName, ...imports]);
+                  needs.set(chunk.fileName, [
+                    chunk.fileName,
+                    ...(chunk.imports ?? []),
+                    fileName,
+                    ...imports,
+                  ]);
             },
           },
         ],
