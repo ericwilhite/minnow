@@ -4,7 +4,7 @@
  * opened in a real browser: it answers, survives a missing, late or stalled engine file, and in
  * Chromium a background worker fills the compile cache once, which the app does not notice.
  */
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -69,7 +69,8 @@ let engineIsThere: () => Promise<boolean> | boolean | "half";
 let requested: string[];
 
 test.beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), "minnow-split-"));
+  // Bundlers know files by their real paths, and the temporary folder of macOS is a link.
+  directory = await realpath(await mkdtemp(join(tmpdir(), "minnow-split-")));
   const core = fileURLToPath(new URL("../dist/next/owner/entries", import.meta.url));
   await mkdir(join(directory, "app"));
   await writeFile(join(directory, "app/worker.js"), WORKER);
@@ -199,6 +200,8 @@ test("prepares later visits once, unnoticed by the app", async ({ page, browserN
 });
 
 test("runs the app's code once even if it is in the engine's file", async ({ page }) => {
+  const both = [...files].find(([path]) => path.startsWith("/assets/both-"))?.[1];
+  expect(both?.length).toBeGreaterThan(1_000_000);
   await page.goto(`${origin}sharing.html`);
   expect(await run(page, "SELECT 1 AS one")).toEqual([{ one: 1 }]);
   await page.waitForTimeout(2_500);
