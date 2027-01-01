@@ -91,6 +91,11 @@
           "description": "Origin-level browser storage eviction protection helper."
         },
         {
+          "subpath": "./vite",
+          "audience": "runtime",
+          "description": "Vite plugin for ./worker/split: ES module workers and prefetch links."
+        },
+        {
           "subpath": "./worker/auto",
           "audience": "runtime",
           "description": "Dedicated-worker owner host bundling automatic OPFS + IndexedDB selection."
@@ -109,6 +114,11 @@
           "subpath": "./worker/opfs",
           "audience": "runtime",
           "description": "Dedicated-worker owner host bundling the OPFS backend alone."
+        },
+        {
+          "subpath": "./worker/split",
+          "audience": "runtime",
+          "description": "Dedicated-worker owner host like ./worker/auto that loads the engine as a file of its own."
         }
       ]
     },

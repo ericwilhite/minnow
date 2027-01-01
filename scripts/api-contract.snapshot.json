@@ -3458,6 +3458,54 @@
           ]
         },
         {
+          "subpath": "./vite",
+          "audience": "runtime",
+          "exports": [
+            {
+              "name": "BuiltPage",
+              "kind": "type",
+              "declarations": [
+                "export interface BuiltPage {\n    readonly path: string;\n    readonly bundle?: object;\n    readonly chunk?: object;\n}"
+              ]
+            },
+            {
+              "name": "minnow",
+              "kind": "value",
+              "declarations": [
+                "export declare function minnow(): MinnowVitePlugin;"
+              ]
+            },
+            {
+              "name": "MinnowVitePlugin",
+              "kind": "type",
+              "declarations": [
+                "export interface MinnowVitePlugin {\n    readonly name: string;\n    config(): {\n        worker: {\n            format: \"es\";\n            plugins: () => MinnowWorkerPlugin[];\n        };\n    };\n    configResolved(config: ResolvedViteConfig): void;\n    readonly transformIndexHtml: {\n        readonly order: \"post\";\n        handler(html: string, page: BuiltPage): PrefetchTag[];\n    };\n}"
+              ]
+            },
+            {
+              "name": "MinnowWorkerPlugin",
+              "kind": "type",
+              "declarations": [
+                "export interface MinnowWorkerPlugin {\n    readonly name: string;\n    renderChunk(code: string, chunk: object, options: object, meta: {\n        readonly chunks: object;\n    }): {\n        code: string;\n        map: null;\n    } | null;\n    generateBundle(options: object, bundle: object): void;\n}"
+              ]
+            },
+            {
+              "name": "PrefetchTag",
+              "kind": "type",
+              "declarations": [
+                "export interface PrefetchTag {\n    readonly tag: \"link\";\n    readonly attrs: Readonly<Record<string, string | boolean>>;\n    readonly injectTo: \"head\";\n}"
+              ]
+            },
+            {
+              "name": "ResolvedViteConfig",
+              "kind": "type",
+              "declarations": [
+                "export interface ResolvedViteConfig {\n    readonly base: string;\n    readonly experimental?: {\n        readonly renderBuiltUrl?: unknown;\n    };\n}"
+              ]
+            }
+          ]
+        },
+        {
           "subpath": "./worker/auto",
           "audience": "runtime",
           "exports": [
@@ -3673,6 +3721,82 @@
               "kind": "type",
               "declarations": [
                 "export interface OwnerWorkerScope {\n    onmessage: ((event: {\n        readonly data: unknown;\n    }) => void) | null;\n    postMessage(status: OwnerHostStatus): void;\n}"
+              ]
+            },
+            {
+              "name": "StoreLockedError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreLockedError extends MinnowError {\n    readonly code = \"MINNOW_STORE_LOCKED\";\n    readonly name = \"StoreLockedError\";\n    readonly storeName: string;\n    readonly waitedMs: number;\n    constructor(storeName: string, waitedMs: number, options?: ErrorOptions);\n}"
+              ]
+            }
+          ]
+        },
+        {
+          "subpath": "./worker/split",
+          "audience": "runtime",
+          "exports": [
+            {
+              "name": "chooseBackend",
+              "kind": "value",
+              "declarations": [
+                "chooseBackend: SplitEngine[\"chooseBackend\"]"
+              ]
+            },
+            {
+              "name": "ChooseBackendOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface ChooseBackendOptions extends Pick<IndexedDbBackendOptions, \"memory\" | \"registerCache\"> {\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n}"
+              ]
+            },
+            {
+              "name": "ChosenBackend",
+              "kind": "type",
+              "declarations": [
+                "export interface ChosenBackend {\n    readonly kind: \"opfs\" | \"indexeddb\" | \"memory\";\n    readonly backend: StorageBackend;\n    readonly opfsRefused: string | null;\n}"
+              ]
+            },
+            {
+              "name": "installOwnerWorker",
+              "kind": "value",
+              "declarations": [
+                "installOwnerWorker: SplitEngine[\"installOwnerWorker\"]"
+              ]
+            },
+            {
+              "name": "LegacyDataError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class LegacyDataError extends MinnowError {\n    readonly code = \"MINNOW_LEGACY_DATA\";\n    readonly name = \"LegacyDataError\";\n    readonly store: \"opfs\" | \"indexeddb\";\n    readonly location: string;\n    constructor(store: \"opfs\" | \"indexeddb\", location: string);\n}"
+              ]
+            },
+            {
+              "name": "OwnerBootOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface OwnerBootOptions {\n    readonly backend: StorageBackend;\n    readonly memoryLimitBytes?: number;\n    readonly durability?: \"strict\" | \"relaxed\";\n    readonly indexeddb?: {\n        readonly durability?: \"strict\" | \"relaxed\";\n    };\n    readonly transactionIdleTimeoutMs?: number;\n    readonly keyForwardRetentionMs?: number;\n    readonly signal?: AbortSignal;\n}"
+              ]
+            },
+            {
+              "name": "OwnerWorkerScope",
+              "kind": "type",
+              "declarations": [
+                "export interface OwnerWorkerScope {\n    onmessage: ((event: {\n        readonly data: unknown;\n    }) => void) | null;\n    postMessage(status: OwnerHostStatus): void;\n}"
+              ]
+            },
+            {
+              "name": "StoragePlatform",
+              "kind": "type",
+              "declarations": [
+                "export interface StoragePlatform {\n    readonly navigator?: {\n        readonly storage?: {\n            getDirectory?: () => Promise<unknown>;\n        };\n        readonly locks?: unknown;\n    };\n    readonly indexedDB?: IDBFactory;\n    readonly FileSystemFileHandle?: {\n        readonly prototype: object;\n    };\n}"
+              ]
+            },
+            {
+              "name": "StoreConflictError",
+              "kind": "type-and-value",
+              "declarations": [
+                "export declare class StoreConflictError extends MinnowError {\n    readonly code = \"MINNOW_STORE_CONFLICT\";\n    readonly name = \"StoreConflictError\";\n    readonly location: string;\n    constructor(location: string);\n}"
               ]
             },
             {

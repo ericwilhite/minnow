@@ -116,6 +116,10 @@ await db.ready();
 
 This exact setup also works in Safari (where Minnow automatically skips the SharedWorker and uses `BroadcastChannel`) and in browsers without `SharedWorker` such as Samsung Internet. See [Without a shared broker](/docs/engine/workers#without-a-shared-broker).
 
+### Faster return visits
+
+With Vite, one changed import and one plugin let Chromium browsers keep the engine compiled between visits, so the database opens sooner. See [Load the engine as its own file](/docs/engine/workers#load-the-engine-as-its-own-file).
+
 ## In-memory setup for tests
 
 In unit tests or ephemeral scripts, skip the workers and open an in-memory database directly:
