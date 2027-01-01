@@ -349,8 +349,9 @@ describe("plan-cache gate: one lowering per normalized text", () => {
     expect(queries).toBe(10_000);
     expect(cache.counts.lowerings).toBe(1);
     expect([cache.families.size, cache.texts.size]).toEqual([1, 0]);
-    // The key itself is a text scan: far below one lowering (~130 µs) on any host.
-    expect(perRead).toBeLessThan(50);
+    // Structural proof is `cache.counts.lowerings === 1` above. Keep the tight 50 µs/read bound on
+    // uninstrumented runs and allow 5x V8 coverage headroom so instrumented CI runners do not flake.
+    expect(perRead).toBeLessThan(process.env.MINNOW_COVERAGE_RUN === "1" ? 250 : 50);
     // The cached plan answers each key.
     const { lowered, parameters } = cache.plan("SELECT name, tier FROM customers WHERE id = 42");
     if (lowered.kind !== "query") throw new Error("Expected a query");

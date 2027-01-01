@@ -60,10 +60,12 @@ const declarations = new Map(
 );
 declarations.set("/playground.d.ts", playgroundDeclarations(retailSchema));
 
-// Keep the editor's immutable declaration trees between edits. Every diagnosis still checks
-// all declarations (no skipLibCheck); only unchanged parsing and program structure are reused.
+// Keep the editor's immutable declaration trees between edits. The first diagnosis checks the
+// full program (every published declaration, no skipLibCheck); subsequent calls reuse the program
+// and check the edited `/snippet.ts` file against those verified declarations.
 const parsedSources = new Map<string, ts.SourceFile>();
 let previousProgram: ts.Program | undefined;
+let checkedAllDeclarations = false;
 
 function diagnose(code: string): string[] {
   const entry = "/snippet.ts";
@@ -100,13 +102,16 @@ function diagnose(code: string): string[] {
 
   const program = ts.createProgram([entry, "/playground.d.ts"], options, host, previousProgram);
   previousProgram = program;
-  return [...program.getSemanticDiagnostics(), ...program.getSyntacticDiagnostics()].map(
-    (diagnostic) => {
-      const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, " ");
-      const at = diagnostic.file?.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
-      return at === undefined ? message : `line ${String(at.line + 1)}: ${message}`;
-    },
-  );
+  const targetFile = checkedAllDeclarations ? program.getSourceFile(entry) : undefined;
+  checkedAllDeclarations = true;
+  return [
+    ...program.getSemanticDiagnostics(targetFile),
+    ...program.getSyntacticDiagnostics(targetFile),
+  ].map((diagnostic) => {
+    const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, " ");
+    const at = diagnostic.file?.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
+    return at === undefined ? message : `line ${String(at.line + 1)}: ${message}`;
+  });
 }
 
 describe("the console's declarations", () => {

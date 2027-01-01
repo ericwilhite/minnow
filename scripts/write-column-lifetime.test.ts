@@ -1,10 +1,27 @@
 /** Borrowed input lifetime, independently observed while copied chunks remain strongly live. */
-import { execFileSync } from "node:child_process";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../packages/core/src/testing/seeds.js";
 import { createReach, WRITE_COLUMN_BORROW_STATES } from "../packages/core/src/testing/reach.js";
+import { startLifetimeWorker, type LifetimeWorker } from "./lifetime-worker.js";
 import type { LifetimeCase } from "./write-column-lifetime-probe.mts";
+
+interface ProbeResult {
+  cases: number;
+  retainedInputBytes: number;
+}
+let worker: LifetimeWorker<LifetimeCase[], ProbeResult>;
+beforeAll(() => {
+  worker = startLifetimeWorker([
+    "--expose-gc",
+    // V8's background compiler holds the arguments of the call it is optimizing until
+    // its job ends, collections included: Node 22 showed a null bitmap still alive in
+    // about 3% of runs, gone at the next look. The same code is optimized in place.
+    "--no-concurrent-recompilation",
+    "scripts/write-column-lifetime-probe.mts",
+  ]);
+});
+afterAll(() => worker.close());
 
 const reach = createReach("memtable source borrow lifetime", WRITE_COLUMN_BORROW_STATES);
 for (const seed of seedsFor("next-write-column-borrow", [0xb3d1]))
@@ -33,25 +50,7 @@ for (const seed of seedsFor("next-write-column-borrow", [0xb3d1]))
         fc.integer({ min: 1, max: 1000 }),
         async (plan, rows, selected, nullable, offset) => {
           const histories = plan.map((s) => ({ ...s, rows, selected, nullable, offset }));
-          const result = JSON.parse(
-            execFileSync(
-              process.execPath,
-              [
-                "--expose-gc",
-                // V8's background compiler holds the arguments of the call it is optimizing until
-                // its job ends, collections included: Node 22 showed a null bitmap still alive in
-                // about 3% of runs, gone at the next look. The same code is optimized in place.
-                "--no-concurrent-recompilation",
-                "scripts/write-column-lifetime-probe.mts",
-                JSON.stringify(histories),
-              ],
-              {
-                encoding: "utf8",
-                timeout: 60000,
-                maxBuffer: 4 * 1024 * 1024,
-              },
-            ),
-          ) as { cases: number; retainedInputBytes: number };
+          const result = await worker.run(histories);
           expect(result.cases).toBe(81);
           expect(result.retainedInputBytes).toBe(0);
           for (const s of histories) {

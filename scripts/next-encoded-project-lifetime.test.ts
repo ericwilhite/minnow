@@ -1,10 +1,25 @@
 /** Borrow completion is a structural lifetime rule, not an elapsed-time assertion. */
-import { execFileSync } from "node:child_process";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../packages/core/src/testing/seeds.js";
 import { createReach, ENCODED_PROJECT_BORROW_REACH } from "../packages/core/src/testing/reach.js";
+import { startLifetimeWorker, type LifetimeWorker } from "./lifetime-worker.js";
 import type { EncodedBorrowCase } from "./next-encoded-project-lifetime-probe.mts";
+
+interface ProbeResult {
+  cases: number;
+  retainedInputBytes: number;
+  retainedBindings: number;
+}
+let worker: LifetimeWorker<EncodedBorrowCase[], ProbeResult>;
+beforeAll(() => {
+  worker = startLifetimeWorker([
+    "--expose-gc",
+    "--max-old-space-size=512",
+    "scripts/next-encoded-project-lifetime-probe.mts",
+  ]);
+});
+afterAll(() => worker.close());
 
 it.each(seedsFor("next-encoded-project-borrow", [0xb4e9, 0xb4ea]))(
   "releases expired input and binding metadata while projections remain live (seed %i)",
@@ -19,18 +34,7 @@ it.each(seedsFor("next-encoded-project-borrow", [0xb4e9, 0xb4ea]))(
       fc.asyncProperty(
         fc.shuffledSubarray(cases, { minLength: cases.length, maxLength: cases.length }),
         async (histories) => {
-          const result = JSON.parse(
-            execFileSync(
-              process.execPath,
-              [
-                "--expose-gc",
-                "--max-old-space-size=512",
-                "scripts/next-encoded-project-lifetime-probe.mts",
-                JSON.stringify(histories),
-              ],
-              { encoding: "utf8", timeout: 60_000, maxBuffer: 4 * 1024 * 1024 },
-            ),
-          ) as { cases: number; retainedInputBytes: number; retainedBindings: number };
+          const result = await worker.run(histories);
           expect(result).toEqual({ cases: 12, retainedInputBytes: 0, retainedBindings: 0 });
           for (const history of histories) {
             reach.beginHistory();

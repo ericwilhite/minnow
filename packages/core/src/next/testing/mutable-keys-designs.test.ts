@@ -24,16 +24,23 @@ import { ModelPeer, play, type Peer } from "./mutable-keys-play.test-support.js"
 import { kindOf } from "./mutable-keys-world.test-support.js";
 
 const RETENTION = 10 * DAY;
-const SEEDS = seedsFor("next-mutable-keys-designs", [0x4d01, 0x4d02, 0x4d03]);
-const HISTORIES = 40;
+const DEFAULTS = [0x4d01, 0x4d02, 0x4d03] as const;
+const DEFAULT_SET = new Set<number>(DEFAULTS);
+const SEEDS = seedsFor("next-mutable-keys-designs", DEFAULTS);
+// Default campaign runs 3 x 40 = 120 histories. Any non-default seed (a single MINNOW_SEED soak
+// run, or a regression seed later recorded in regression-seeds.json) runs the full 120 histories
+// so rare multi-way mutants are never starved and recorded soak failures always replay.
+const historiesFor = (seed: number): number =>
+  DEFAULT_SET.has(seed) && SEEDS.length > 1 ? 40 : 120;
 
 /** Plays the histories against `peerOf` until one tells it apart from the rules. */
 async function rejected(
   peerOf: (tables: readonly Shaped[]) => Peer,
 ): Promise<{ readonly histories: number; readonly why: string } | null> {
   let histories = 0;
-  for (const seed of SEEDS)
-    for (let k = 0; k < HISTORIES; k++) {
+  for (const seed of SEEDS) {
+    const limit = historiesFor(seed);
+    for (let k = 0; k < limit; k++) {
       histories++;
       const draw = new Draw(seed * 1000 + k);
       const tables = randomTables(draw);
@@ -60,6 +67,7 @@ async function rejected(
         return { histories, why: message };
       }
     }
+  }
   return null;
 }
 const asPeer =

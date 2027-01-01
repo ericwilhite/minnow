@@ -1,5 +1,6 @@
 import recorded from "../components/home/recorded.json";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { runHomeReads } from "./worker/home-reads";
 import { referenceQueryDefinitions } from "./worker/reference-suite";
 import {
   homeEngines,
@@ -9,6 +10,15 @@ import {
   chartRows,
   type HomeResult,
 } from "./home-reads";
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("rejects the removed raw indexeddb engine in runHomeReads", async () => {
+  vi.stubGlobal("self", { postMessage: vi.fn() });
+  await expect(runHomeReads("test", { engine: "indexeddb", size: "small" })).rejects.toThrow(
+    /engine/,
+  );
+});
 
 it("compares Minnow, DuckDB-Wasm, SQLite Wasm and PGlite without reordering local runs", () => {
   const ids = homeEngines.map(({ id }) => id);

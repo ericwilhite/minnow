@@ -22,12 +22,12 @@ describe("verifyReleaseCiJobs", () => {
     const jobs: WorkflowJob[] = [
       ...REQUIRED_RELEASE_CI_JOBS.map((name) => okJob(name, 1)),
       {
-        name: "Release browser conformance (webkit 2/2)",
+        name: "Real browser (webkit 3/3)",
         status: "completed",
         conclusion: "cancelled",
         run_attempt: 1,
       },
-      okJob("Release browser conformance (webkit 2/2)", 2),
+      okJob("Real browser (webkit 3/3)", 2),
     ];
     expect(verifyReleaseCiJobs(jobs)).toEqual({ ok: true, missing: [], failed: [] });
 
@@ -35,7 +35,7 @@ describe("verifyReleaseCiJobs", () => {
     const regressed: WorkflowJob[] = [
       ...REQUIRED_RELEASE_CI_JOBS.map((name) => okJob(name, 1)),
       {
-        name: "Release browser conformance (webkit 2/2)",
+        name: "Real browser (webkit 3/3)",
         status: "completed",
         conclusion: "failure",
         run_attempt: 2,

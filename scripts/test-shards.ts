@@ -70,19 +70,45 @@ export function safeBesideCampaigns(
   return peak !== undefined && limit !== undefined && peak < limit / 2;
 }
 
+/** Measured overall V8 coverage slowdown across the suite, used to estimate missing profile entries. */
+const COVERAGE_SLOWDOWN_RATIO = 1.71;
+
+/**
+ * Unmeasured files (missing from both coverage and plain profiles) are sorted ahead of fast
+ * measured files so a newly added multi-minute test starts on an idle worker instead of dragging
+ * the tail of its shard.
+ */
+const UNKNOWN_SORT_WEIGHT_MS = 60_000;
+
 export default class DurationSequencer extends BaseSequencer {
   private profile(): DurationProfile {
     return this.ctx.config.coverage.enabled ? durations.coverage : durations.plain;
+  }
+
+  private otherProfile(): DurationProfile {
+    return this.ctx.config.coverage.enabled ? durations.plain : durations.coverage;
   }
 
   private key(spec: TestSpecification): string {
     return relative(this.ctx.config.root, spec.moduleId).split("\\").join("/");
   }
 
-  private weigher(): (key: string) => number {
+  private weigher(unknownFloorMs = 0): (key: string) => number {
+    const coverage = this.ctx.config.coverage.enabled;
     const profile = this.profile();
-    const fallback = defaultWeight(profile);
-    return (key) => profile[key] ?? fallback;
+    const other = this.otherProfile();
+    const fallback = Math.max(defaultWeight(profile), unknownFloorMs);
+    return (key) => {
+      const direct = profile[key];
+      if (direct !== undefined) return direct;
+      const cross = other[key];
+      if (cross !== undefined) {
+        return Math.round(
+          coverage ? cross * COVERAGE_SLOWDOWN_RATIO : cross / COVERAGE_SLOWDOWN_RATIO,
+        );
+      }
+      return fallback;
+    };
   }
 
   override async shard(files: TestSpecification[]): Promise<TestSpecification[]> {
@@ -91,11 +117,20 @@ export default class DurationSequencer extends BaseSequencer {
     const workers = (config: { maxWorkers: unknown }) =>
       Math.max(1, Number(config.maxWorkers) || 1);
     const all = workers(this.ctx.config);
-    // A project with fewer workers than the run (`fileParallelism: false` resolves to one: the
-    // maintenance workload) holds the rest of its part's workers idle while its files run.
-    const weights = files.map(
-      (spec) => (weight(this.key(spec)) * all) / Math.min(all, workers(spec.project.config)),
-    );
+    const projectCounts = new Map<string, number>();
+    for (const spec of files) {
+      projectCounts.set(spec.project.name, (projectCounts.get(spec.project.name) ?? 0) + 1);
+    }
+    // A project with fewer workers or fewer files than the run (e.g., `fileParallelism: false` in
+    // `modify-pressure`, or single-file `preparation-scaling` in its own Vitest project phase)
+    // holds the rest of its part's workers idle while its files run.
+    const weights = files.map((spec) => {
+      const effectiveWorkers = Math.max(
+        1,
+        Math.min(all, workers(spec.project.config), projectCounts.get(spec.project.name) ?? 1),
+      );
+      return (weight(this.key(spec)) * all) / effectiveWorkers;
+    });
     // One unit per group of files that must share a part; any other file is its own unit. The
     // project name keeps a file that two projects both include apart.
     const unitOf = files.map(
@@ -132,7 +167,7 @@ export default class DurationSequencer extends BaseSequencer {
   }
 
   override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
-    const weight = this.weigher();
+    const weight = this.weigher(UNKNOWN_SORT_WEIGHT_MS);
     const cache = this.ctx.cache;
     return [...files].sort((a, b) => {
       // The same precedence as Vitest's own sequencer: group order, then projects one at a time,

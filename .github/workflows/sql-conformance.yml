@@ -53,13 +53,44 @@ jobs:
           node-version: 24
       - run: pnpm run test:native-write:large
 
+  differential-nightly:
+    name: Nightly SQL differential corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - run: pnpm run test:differential:nightly
+
+  build-core:
+    name: Build core for browser conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - run: pnpm exec tsc -b packages/core --pretty false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: conformance-core-dist
+          path: packages/core/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2
+
   browser-conformance:
-    name: Full browser conformance (${{ matrix.browser }})
+    name: Full browser conformance (${{ matrix.browser }} ${{ matrix.part }})
+    needs: [build-core]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 360
-    # The browser step builds packages/core first, which outgrew Node's default ~2 GiB heap on
-    # the macOS WebKit runners (Full SQL conformance run 43711521591: heap OOM, exit 134).
-    # Same setting as ci.yml and release.yml.
+    timeout-minutes: 180
     env:
       NODE_OPTIONS: --max-old-space-size=4096
     strategy:
@@ -67,19 +98,30 @@ jobs:
       matrix:
         include:
           - browser: chromium
+            part: 1/2
+            os: ubuntu-latest
+            cache_path: ~/.cache/ms-playwright
+          - browser: chromium
+            part: 2/2
             os: ubuntu-latest
             cache_path: ~/.cache/ms-playwright
           - browser: firefox
+            part: 1/2
             os: ubuntu-latest
             cache_path: ~/.cache/ms-playwright
-          - browser: webkit
-            os: macos-latest
-            cache_path: ~/Library/Caches/ms-playwright
+          - browser: firefox
+            part: 2/2
+            os: ubuntu-latest
+            cache_path: ~/.cache/ms-playwright
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/install
         with:
           node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: conformance-core-dist
+          path: packages/core/dist/
       - name: Resolve Playwright version
         id: playwright
         run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
@@ -93,18 +135,71 @@ jobs:
         if: steps.browser.outputs.cache-hit != 'true'
       - name: Install browser system dependencies
         run: pnpm exec playwright install-deps ${{ matrix.browser }}
-        if: runner.os == 'Linux'
-      # The run number advances the scheduled frontier and is printed in each plan attachment, so
-      # every failure can be replayed exactly. Each engine runs that frontier over both real stores.
-      - run: pnpm run test:browser:conformance --project ${{ matrix.browser }}
+      - run: pnpm exec playwright test --config playwright.library.config.ts --project ${{ matrix.browser }}
         env:
+          MINNOW_BROWSER_CONFORMANCE: "1"
+          MINNOW_BROWSER_NO_RESERVE: "1"
+          MINNOW_BROWSER: ${{ matrix.browser }}
+          MINNOW_BROWSER_PART: ${{ matrix.part }}
           MINNOW_BROWSER_INTERACTION_SEED_BASE: ${{ github.run_number }}
           MINNOW_SEED: ${{ github.run_number }}
       - name: Upload browser reports, traces, and plans
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: browser-conformance-${{ matrix.browser }}
+          name: browser-conformance-${{ matrix.browser }}-${{ strategy.job-index }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+
+  browser-conformance-webkit:
+    name: Full browser conformance (webkit ${{ matrix.part }})
+    needs: [build-core]
+    runs-on: macos-latest
+    timeout-minutes: 180
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - part: 1/2
+          - part: 2/2
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: conformance-core-dist
+          path: packages/core/dist/
+      - name: Resolve Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: browser
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-webkit-${{ steps.playwright.outputs.version }}
+      - name: Install browser
+        run: pnpm exec playwright install webkit
+        if: steps.browser.outputs.cache-hit != 'true'
+      - run: pnpm exec playwright test --config playwright.library.config.ts --project webkit
+        env:
+          MINNOW_BROWSER_CONFORMANCE: "1"
+          MINNOW_BROWSER_NO_RESERVE: "1"
+          MINNOW_BROWSER: webkit
+          MINNOW_BROWSER_PART: ${{ matrix.part }}
+          MINNOW_BROWSER_INTERACTION_SEED_BASE: ${{ github.run_number }}
+          MINNOW_SEED: ${{ github.run_number }}
+      - name: Upload browser reports, traces, and plans
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-conformance-webkit-${{ strategy.job-index }}
           path: |
             playwright-report/
             test-results/

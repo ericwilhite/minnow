@@ -246,4 +246,65 @@ describe("test parts", () => {
       for (const value of values) expect(value).toBeGreaterThanOrEqual(0);
     }
   });
+
+  it("sorts unmeasured files ahead of tiny measured files and weights single-file projects as barriers", async () => {
+    const root = "/checkout";
+    const mk = (file: string, project = "unit", maxWorkers = 4) =>
+      ({
+        moduleId: `${root}/${file}`,
+        project: {
+          name: project,
+          config: { maxWorkers, isolate: true, sequence: { groupOrder: 0 } },
+        },
+      }) as unknown as TestSpecification;
+    const ctx = {
+      config: {
+        root,
+        shard: { index: 1, count: 2 },
+        coverage: { enabled: true },
+        maxWorkers: 4,
+      },
+      cache: { getFileTestResults: () => undefined },
+    } as unknown as Vitest;
+    const sequencer = new DurationSequencer(ctx);
+    const tinyMeasured = Object.entries(durations.coverage).find(
+      ([, ms]) => ms > 0 && ms < 500,
+    )?.[0];
+    if (tinyMeasured === undefined) throw new Error("Expected a tiny measured coverage entry");
+    const sorted = await sequencer.sort([
+      mk(tinyMeasured),
+      mk("packages/core/src/brand-new-unmeasured.test.ts"),
+    ]);
+    expect(sorted[0]?.moduleId).toContain("brand-new-unmeasured.test.ts");
+
+    // A single-file project with maxWorkers=4 still holds 3 workers idle during its project phase,
+    // so shard() must multiply its weight by all=4 (keeping it isolated from other heavy files).
+    const heavyA = Object.entries(durations.coverage).find(
+      ([, ms]) => ms >= 100_000 && ms <= 200_000,
+    )?.[0];
+    const heavyB = Object.entries(durations.coverage).find(
+      ([k, ms]) => k !== heavyA && ms >= 100_000 && ms <= 200_000,
+    )?.[0];
+    const heavyC = Object.entries(durations.coverage).find(
+      ([k, ms]) => k !== heavyA && k !== heavyB && ms >= 100_000 && ms <= 200_000,
+    )?.[0];
+    if (!heavyA || !heavyB || !heavyC) throw new Error("Expected three 100-200s measured files");
+    const barrierSpecs = [
+      mk(heavyA, "solo-barrier", 4), // 1 file -> effectiveWorkers = 1 -> 4x weight (~500-800s)
+      mk(heavyB, "unit", 4),
+      mk(heavyC, "unit", 4),
+    ];
+    const p1 = await new DurationSequencer({
+      ...ctx,
+      config: { ...ctx.config, shard: { index: 1, count: 2 } },
+    } as unknown as Vitest).shard(barrierSpecs);
+    const p2 = await new DurationSequencer({
+      ...ctx,
+      config: { ...ctx.config, shard: { index: 2, count: 2 } },
+    } as unknown as Vitest).shard(barrierSpecs);
+    // Because solo-barrier weighs ~4x (~600s) vs ~150s each for heavyB + heavyC (~300s combined),
+    // the solo barrier lands alone in one shard while heavyB and heavyC share the other shard.
+    const sizes = [p1.length, p2.length].sort((a, b) => a - b);
+    expect(sizes).toEqual([1, 2]);
+  });
 });

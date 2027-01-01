@@ -455,12 +455,14 @@ describe("native live registration and dependency lifetimes", () => {
         );
       /**
        * Tried again twice more, so that whatever a try has to say has been said. Once it has rested
-       * the owner tries every two seconds, which need not be real ones after the grace.
+       * the owner tries every two seconds, which need not be real ones after the grace. Wait for
+       * any in-flight delivery ack (`stats.waiting === 0`) before jumping the synthetic clock, so
+       * rapid poll ticks on a busy runner do not trip `LIVE_UNACKED_DROP_MS` and close the handle.
        */
       const tried = async (graceOver: boolean) => {
         const before = refusals;
         await until(() => {
-          if (graceOver) ahead += 2_000;
+          if (graceOver && (active.engine.live?.stats.waiting ?? 0) === 0) ahead += 2_000;
           return refusals > before + 2;
         });
       };

@@ -31,11 +31,11 @@ const packageCoverageThresholds: Record<
   string,
   { statements: number; branches: number; functions: number; lines: number }
 > = {
-  "packages/core/src/**": { statements: 87, branches: 78, functions: 91, lines: 89 },
-  "packages/devtools/src/**": { statements: 50, branches: 48, functions: 47, lines: 51 },
+  "packages/core/src/**": { statements: 90, branches: 81, functions: 94, lines: 92 },
+  "packages/devtools/src/**": { statements: 76, branches: 67, functions: 73, lines: 80 },
   "packages/export/src/**": { statements: 91, branches: 81, functions: 99, lines: 97 },
-  "packages/kysely/src/**": { statements: 93, branches: 84, functions: 99, lines: 95 },
-  "packages/react/src/**": { statements: 70, branches: 49, functions: 59, lines: 79 },
+  "packages/kysely/src/**": { statements: 94, branches: 90, functions: 99, lines: 95 },
+  "packages/react/src/**": { statements: 89, branches: 82, functions: 95, lines: 90 },
 };
 
 const coveragePackagesRaw = (process.env.MINNOW_COVERAGE_PACKAGES ?? "").trim();
@@ -194,26 +194,18 @@ export default defineConfig({
         scopedCoveragePackages === null
           ? ["packages/*/src/**/*.ts"]
           : scopedCoveragePackages.map((pkg) => `packages/${pkg}/src/**/*.ts`),
-      // Test code moved out of *.test.ts files only so their cases can run in parallel files, and
-      // the split campaigns' reach union, stay out of the measured code, as test code always was.
+      // Exclude test suites, fixtures, test-support modules, and internal testing harnesses so
+      // coverage floors measure only shipped production code (matching packages/core/package.json).
       exclude: [
         "**/*.test.ts",
         "**/*.spec.ts",
-        "packages/core/src/next/write/crash-sweep.test-support.ts",
-        "packages/core/src/next/write/directory-publication-compat.test-support.ts",
-        "packages/core/src/next/testing/prototype-runs.test-support.ts",
-        "packages/core/src/next/testing/index-root-generated.test-support.ts",
-        "packages/core/src/testing/next-driver.ts",
-        "packages/core/src/testing/reach-union.ts",
-        "packages/core/src/testing/reach-unions.ts",
-        "packages/core/src/testing/directory-compat-seeds.test-support.ts",
-        "packages/core/src/next/exec/agg/restored-fixture.test-support.ts",
-        "packages/core/src/next/exec/agg/operator.test-support.ts",
-        "packages/core/src/next/testing/json-pressure.test-support.ts",
-        "packages/core/src/next/async.test-support.ts",
-        "packages/core/src/next/testing/sql-assert.test-support.ts",
-        "packages/core/src/next/testing/progress-pressure.test-support.ts",
-        "packages/react/src/worker-fixture.test.fixture.ts",
+        "**/*.test-support.ts",
+        "**/*-test-support.ts",
+        "**/test-support.ts",
+        "**/*.test.fixture.ts",
+        "packages/core/src/testing/**",
+        "packages/core/src/next/testing/**",
+        "packages/core/src/next/spill/chaos-workload.ts",
       ],
       /**
        * A ratchet, not a target. Each floor sits just under what the suite measured when it was
@@ -236,10 +228,10 @@ export default defineConfig({
               }),
             )
           : {
-              statements: 82,
-              branches: 75,
-              functions: 84,
-              lines: 84,
+              statements: 90,
+              branches: 81,
+              functions: 93,
+              lines: 92,
               ...packageCoverageThresholds,
             },
     },

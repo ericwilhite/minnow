@@ -1,13 +1,21 @@
 /** Native retention witness while an early-stopped cursor remains live across cache eviction. */
-import { execFileSync } from "node:child_process";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { seedsFor } from "../packages/core/src/testing/seeds.js";
 import {
   createReach,
   WRITE_RANGE_NAVIGATION_LIFETIME_STATES,
 } from "../packages/core/src/testing/reach.js";
+import { startLifetimeWorker, type LifetimeWorker } from "./lifetime-worker.js";
 import type { NavigationLifetimeCase } from "./write-navigation-lifetime-probe.mts";
+
+type ProbeResult = Array<NavigationLifetimeCase & { witnesses: number; retainedBytes: number }>;
+let worker: LifetimeWorker<NavigationLifetimeCase[], ProbeResult>;
+beforeAll(() => {
+  worker = startLifetimeWorker(["--expose-gc", "scripts/write-navigation-lifetime-probe.mts"]);
+});
+afterAll(() => worker.close());
+
 const reach = createReach(
   "evicted navigation native lifetime",
   WRITE_RANGE_NAVIGATION_LIFETIME_STATES,
@@ -21,17 +29,7 @@ for (const seed of seedsFor("next-write-navigation-lifetime", [0xb3d2]))
       fc.asyncProperty(
         fc.shuffledSubarray(all, { minLength: all.length, maxLength: all.length }),
         async (plan) => {
-          const data = JSON.parse(
-            execFileSync(
-              process.execPath,
-              ["--expose-gc", "scripts/write-navigation-lifetime-probe.mts", JSON.stringify(plan)],
-              {
-                encoding: "utf8",
-                timeout: 60000,
-                maxBuffer: 1024 * 1024,
-              },
-            ),
-          ) as Array<NavigationLifetimeCase & { witnesses: number; retainedBytes: number }>;
+          const data = await worker.run(plan);
           expect(data).toHaveLength(9);
           for (const s of data) {
             expect(s.retainedBytes).toBe(0);

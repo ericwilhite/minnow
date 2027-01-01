@@ -69,7 +69,11 @@ for (const { seed, slow } of cases)
     reach.beginHistory();
     if (slow > 1) reach.reach("a slow machine");
     const real = performance.now.bind(performance);
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => real() * slow);
+    // V8 coverage already slows execution ~3x, so cap the synthetic clock multiplier under
+    // coverage to avoid amplifying real GC/instrumentation pauses into ~36x stalls.
+    const clockScale =
+      slow > 1 && process.env.MINNOW_COVERAGE_RUN === "1" ? Math.min(slow, 4) : slow;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => real() * clockScale);
     const random = mulberry32(seed);
     const cap = CAPS_MIB[seed % CAPS_MIB.length] ?? 40;
     reach.reach(`${String(cap)} MiB`);
@@ -103,7 +107,10 @@ for (const { seed, slow } of cases)
           );
       }
       const errors = new Set<string>();
-      /** Large statements run beside the live queries, or none of those got a result since. */
+      /**
+       * Concurrent statements (`UPDATE`s + large `SELECT`s) are running beside the live queries, or
+       * already-emitted MessagePort updates from that window have not drained yet.
+       */
       let kept: () => boolean = () => false;
       const reader = await page();
       const stores = Array.from({ length: QUERIES }, (_, at) => {
@@ -150,6 +157,8 @@ for (const { seed, slow } of cases)
       };
       await rest("loading");
       for (let commit = 1; commit <= 2; commit++) {
+        let ended = Infinity;
+        kept = () => results() <= ended;
         const beside: Array<Promise<unknown>> = [];
         for (let table = 0; table < TABLES; table++)
           beside.push(
@@ -159,8 +168,6 @@ for (const { seed, slow } of cases)
             ]),
           );
         await new Promise((resolve) => setTimeout(resolve, random() * 300));
-        let ended = Infinity;
-        kept = () => results() <= ended;
         for (let table = 0; table < 2; table++)
           beside.push(
             writer.query(
@@ -169,6 +176,8 @@ for (const { seed, slow } of cases)
             ),
           );
         await Promise.all(beside);
+        // Drain any already-emitted client MessagePort updates before closing the `kept` window.
+        await reader.query("SELECT 1");
         ended = results();
         await rest(`commit ${String(commit)}`);
       }

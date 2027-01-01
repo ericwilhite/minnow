@@ -29,11 +29,28 @@ function snapshotBlob(): Blob | undefined {
 
 type Arguments = ConstructorParameters<typeof FreshPGlite>;
 
-/** The arguments as given, or the snapshot's when there are none and the run has one. */
+/**
+ * The arguments as given, or the snapshot's when no initdb-affecting option was passed and the
+ * run has one. An explicit empty `{}` is left untouched so `pglite-snapshot.test.ts` can still
+ * construct a fresh initdb cluster to compare against the snapshot.
+ */
 function withSnapshot(args: readonly unknown[]): Arguments {
-  if (args.length !== 0) return args as Arguments;
   const loadDataDir = snapshotBlob();
-  return (loadDataDir === undefined ? [] : [{ loadDataDir }]) as Arguments;
+  if (loadDataDir === undefined) return args as Arguments;
+  if (args.length === 0) return [{ loadDataDir }] as Arguments;
+  if (
+    args.length === 1 &&
+    typeof args[0] === "object" &&
+    args[0] !== null &&
+    !Array.isArray(args[0])
+  ) {
+    const opts = args[0] as Record<string, unknown>;
+    const keys = Object.keys(opts);
+    if (keys.length > 0 && keys.every((key) => key === "parsers")) {
+      return [{ ...opts, loadDataDir }] as Arguments;
+    }
+  }
+  return args as Arguments;
 }
 
 export class PGlite extends FreshPGlite {
