@@ -126,10 +126,8 @@ If a worker has to stay in the other format, use `@minnowdb/core/worker/auto` wi
 
 ### Other bundlers
 
-- **webpack** needs no configuration.
-- **esbuild** needs `format: "esm"` and `splitting: true`.
-
-The background worker does not run in either, so expect less gain. Neither gets the prefetch links. You can add them to your pages yourself: one for the worker file and one for the engine file, with `rel="prefetch"`, `as="script"`, and `crossorigin`.
+- **esbuild** needs `format: "esm"` and `splitting: true`. Return visits are faster, but less than with Vite: the background worker does not run. Nor are there prefetch links. You can add them to your pages yourself: one for the worker file and one for the engine file, with `rel="prefetch"`, `as="script"`, and `crossorigin`.
+- **webpack** needs no configuration, but return visits are not faster: its workers load their files in a way that Chromium does not keep compiled. Use `@minnowdb/core/worker/auto` there.
 
 ## Connection status & app upgrades
 

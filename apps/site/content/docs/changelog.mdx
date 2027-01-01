@@ -7,6 +7,20 @@ Release notes are listed newest first. Each entry names the packages published f
 commit; an omitted package did not change. See [Support & versioning](/docs/reference/versioning)
 for the semver and stored-format compatibility policy.
 
+## Unreleased
+
+- **Faster return visits (`@minnowdb/core`).** An optional worker entry,
+  `@minnowdb/core/worker/split`, and a Vite plugin, `minnow()` from `@minnowdb/core/vite`, put the
+  engine in a file of its own. Chromium browsers keep that file compiled, so the database opens
+  sooner on return visits. See
+  [Load the engine as its own file](/docs/engine/workers#load-the-engine-as-its-own-file).
+- **Your own messages in the worker file (`@minnowdb/core`).** A tab ignores messages that your code
+  in the owner worker's file posts, so they no longer hide that the worker did not start. A message
+  whose `t` starts with `"minnow:"` is reserved.
+- **Less memory (`@minnowdb/core`).** The packed JavaScript contains only ASCII text, so the browser
+  keeps the engine's source in half the memory: about 10 MB less for each open database.
+- No migration or stored-format change.
+
 ## 1.0.1 — December 31, 2026
 
 Release packages: `@minnowdb/core@1.0.1`, `@minnowdb/kysely@1.0.1`, `@minnowdb/react@1.0.1`,
