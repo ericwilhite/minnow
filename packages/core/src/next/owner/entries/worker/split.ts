@@ -13,7 +13,13 @@ const load = (): Promise<SplitEngine> => import("../../split-engine.js");
 
 /** As in `@minnowdb/core/worker/auto`; the engine loads as soon as this is called. */
 export const installOwnerWorker: SplitEngine["installOwnerWorker"] = (...args) =>
-  installSplitWorker(load, () => import("../../compile-cache.js"), ENGINE_FILE, ...args);
+  installSplitWorker(
+    load,
+    () => import("../../compile-cache.js"),
+    ENGINE_FILE,
+    import.meta.url,
+    ...args,
+  );
 
 /** As in `@minnowdb/core/worker/auto`. */
 export const chooseBackend: SplitEngine["chooseBackend"] = async (...args) =>

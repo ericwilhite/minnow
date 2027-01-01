@@ -21,7 +21,7 @@ const init = () => ({
 });
 
 /** A split worker whose engine arrives when the test says so. */
-function split(file = "/engine.js") {
+function split(file = "/engine.js", here = "https://app.test/worker.js") {
   let arrive!: () => void;
   let refuse!: (error: unknown) => void;
   const posted: OwnerHostStatus[] = [];
@@ -52,6 +52,7 @@ function split(file = "/engine.js") {
     load,
     () => Promise.resolve({ fillCompileCache } as unknown as CompileCache),
     "the engine's file",
+    here,
     scope,
     () => {
       throw new Error("not opened here");
@@ -59,7 +60,6 @@ function split(file = "/engine.js") {
     {},
     { locks: { request: () => Promise.resolve() } },
   );
-  owner.ready.catch(() => undefined);
   const send = (data: unknown) => scope.onmessage?.({ data });
   const mocks = { installOwnerWorker, fillCompileCache, close };
   return { scope, posted, heard, owner, send, arrive, refuse, ...mocks };
@@ -67,7 +67,8 @@ function split(file = "/engine.js") {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.stubGlobal("location", { protocol: "https:", href: "https://app.test/worker.js" });
+  // As in a worker from a CDN: a small `blob:` worker of the app imports the real file.
+  vi.stubGlobal("location", { protocol: "blob:", href: "blob:https://app.test/1" });
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -115,9 +116,8 @@ describe("a worker whose engine is a file of its own", () => {
   });
 
   it.each(["blob:", "data:"])("says what is wrong in an inlined worker (%s)", async (protocol) => {
-    vi.stubGlobal("location", { protocol, href: `${protocol}x` });
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const worker = split();
+    const worker = split("/engine.js", `${protocol}x`);
     worker.send(init());
     worker.refuse(new TypeError("Failed to resolve module specifier"));
     await vi.advanceTimersByTimeAsync(0);
@@ -135,13 +135,12 @@ describe("a worker whose engine is a file of its own", () => {
   it.each(["is closed before the engine arrives", "gets no engine"])(
     "lets go of the page's ports if it %s",
     async (how) => {
-      const worker = split();
+      const worker = split("/engine.js", "blob:https://app.test/1");
       const first = init();
       const another = { t: "minnow:client", clientPort: port() };
       const again = { t: "minnow:broker", brokerPort: port() };
       for (const message of [first, another, again]) worker.send(message);
       if (how === "gets no engine") {
-        vi.stubGlobal("location", { protocol: "blob:", href: "blob:https://app.test/1" });
         vi.spyOn(console, "error").mockImplementationOnce(() => undefined);
         worker.refuse(new TypeError("Failed to fetch"));
         await vi.advanceTimersByTimeAsync(0);

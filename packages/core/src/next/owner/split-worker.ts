@@ -29,12 +29,14 @@ interface PageMessage extends Partial<Pick<OwnerHostInit, "clientPort" | "broker
 
 /**
  * `installOwnerWorker` of the engine that `load` brings with `import()`. `loadCompileCache` brings
- * compile-cache.ts, and `engineFile` is what that needs to know of how the app was built.
+ * compile-cache.ts, and `engineFile` is what that needs to know of how the app was built. `here` is
+ * the address of the file that has `load`: a `blob:` worker may have imported it from elsewhere.
  */
 export function installSplitWorker(
   load: () => Promise<SplitEngine>,
   loadCompileCache: () => Promise<typeof import("./compile-cache.js")>,
   engineFile: string,
+  here: string,
   scope: OwnerWorkerScope,
   ...[backendFor, options, deps]: Parameters<Install> extends [unknown, ...infer Rest]
     ? Rest
@@ -49,7 +51,7 @@ export function installSplitWorker(
     waiting.push(event);
     // The page watches this download then, as it does that of the worker's own file.
     if ((event.data as PageMessage | null)?.t === "minnow:host")
-      post({ t: "minnow:loading", url: importedUrl(load) });
+      post({ t: "minnow:loading", url: importedUrl(load, here) });
   };
   scope.onmessage = keep;
   let installed: ReturnType<Install> | null = null;
@@ -90,7 +92,7 @@ export function installSplitWorker(
       (error: unknown) => {
         if (closed) return;
         fail(error as Error);
-        const inlined = whyInlined();
+        const inlined = whyInlined(here);
         if (inlined === null) {
           // Uncaught, as when the worker's own file does not load: the page treats both the same.
           // A rejection would not reach it.
@@ -105,6 +107,8 @@ export function installSplitWorker(
       },
     );
   });
+  // An app that does not use `ready` hears of a failure from the page.
+  ready.catch(() => undefined);
   return {
     ready,
     close: () => {
@@ -117,22 +121,21 @@ export function installSplitWorker(
 }
 
 /**
- * The address of the file that `load` imports, which only a bundler knows and writes into it, next
- * to the worker's file; null if it loads files in another way (webpack).
+ * The address of the file that `load` imports, which only a bundler knows and writes into it,
+ * relative to `here`; null if it loads files in another way (webpack).
  */
-function importedUrl(load: () => unknown): string | null {
+function importedUrl(load: () => unknown, here: string): string | null {
   const name = /\bimport\(\s*["'`]([^"'`]+)["'`]/u.exec(String(load))?.[1];
   try {
-    return name === undefined ? null : new URL(name, location.href).href;
+    return name === undefined ? null : new URL(name, here).href;
   } catch {
     return null;
   }
 }
 
 /** What to do about a worker without an address of its own, whose engine file cannot be found. */
-function whyInlined(): string | null {
-  const { protocol } = globalThis.location;
-  if (protocol !== "blob:" && protocol !== "data:") return null;
+function whyInlined(here: string): string | null {
+  if (!/^(blob|data):/u.test(here)) return null;
   return (
     "The engine file of @minnowdb/core/worker/split could not be loaded, because this worker is " +
     "inlined and has no address. Import from @minnowdb/core/worker/auto in an inlined worker"

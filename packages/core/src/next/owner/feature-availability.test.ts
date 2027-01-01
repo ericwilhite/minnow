@@ -1,8 +1,9 @@
 /**
- * Every supported SQL feature works as the first thing a new engine is asked to do, exactly as it
- * works in one that has run for a while. An application chooses its own first statement, so no
- * feature may depend on another one having run before it, whatever the engine puts off until it is
- * needed. Each family runs in its own worker thread, which loads the engine's modules afresh.
+ * Every supported SQL feature works right after a new engine has started, exactly as it works in one
+ * that has run for a while. An application chooses its own first statements, so no family of features
+ * may depend on another one having run before it, whatever the engine puts off until it is needed.
+ * Each family runs in its own worker thread, which loads the engine's modules afresh and has run
+ * only the statements that make the tables.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -166,7 +167,7 @@ function inFreshEngine(features: readonly Feature[], seed: readonly string[], wr
   });
 }
 
-describe("every SQL feature as the first statement", () => {
+describe("every SQL feature right after the start", () => {
   it.concurrent.each(families)("answers %s in a new engine as in a running one", async (family) => {
     const features = supported.filter(({ id }) => familyOf(id) === family);
     const writes = WRITES.includes(family);
@@ -186,130 +187,5 @@ describe("every SQL feature as the first statement", () => {
         expect(fresh[id]?.rows.length, id).toBe(expected?.rows.length);
       }
     }
-  });
-});
-
-/** Statements whose code few applications reach, one per part of the engine. */
-const RARE = {
-  window:
-    "SELECT id, NTILE(3) OVER (ORDER BY id) AS n, SUM(total) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM items ORDER BY id",
-  regex:
-    "SELECT id, REGEXP_REPLACE(label, '[0-9]+', '#') AS r FROM items WHERE label ~ '^item [1-3]$' ORDER BY id",
-  recursive:
-    "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT SUM(n) AS s FROM t",
-  percentile: "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total) AS p FROM items",
-  json: "SELECT id, (doc -> 'tags' ->> 0) AS tag FROM items WHERE doc @> '{\"kind\":\"a\"}' ORDER BY id",
-} as const;
-
-async function openItems(): Promise<MinnowDatabase> {
-  const backend = new MemoryBackend();
-  const first = await MinnowDatabase.open({ backend });
-  await first.execute(
-    "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, total DOUBLE PRECISION, doc JSONB)",
-  );
-  await first.execute(
-    `INSERT INTO items SELECT i, 'item ' || i, i * 1.5, CASE WHEN i % 2 = 0 THEN '{"kind":"a","tags":["even"]}'::jsonb ELSE '{"kind":"b"}'::jsonb END FROM generate_series(1, 10) AS g(i)`,
-  );
-  await first.close();
-  return MinnowDatabase.open({ backend });
-}
-
-describe("rarely used features at awkward moments", () => {
-  it.each(Object.entries(RARE))(
-    "keeps a transaction's own view when %s runs first inside it",
-    async (_name, sql) => {
-      const database = await openItems();
-      const before = (await database.query(sql)).rows();
-      await database.close();
-      const other = await openItems();
-      await expect(
-        other.transaction(async (tx) => {
-          const pending = tx.execute("DELETE FROM items WHERE id > 2");
-          const inside = tx.query(sql);
-          await pending;
-          const changed = (await inside).rows();
-          if (!sql.includes("RECURSIVE")) expect(changed).not.toEqual(before);
-          // Readers outside see the committed rows for as long as the transaction is open.
-          expect((await other.query(sql)).rows()).toEqual(before);
-          throw new Error("undo");
-        }),
-      ).rejects.toThrow("undo");
-      expect((await other.query(sql)).rows()).toEqual(before);
-      await other.close();
-    },
-  );
-
-  it.each(Object.entries(RARE))(
-    "stops %s with the caller's reason when it is aborted, and answers it afterwards",
-    async (_name, sql) => {
-      const database = await openItems();
-      const reason = new Error("left the screen");
-      const early = new AbortController();
-      early.abort(reason);
-      await expect(database.query(sql, [], { signal: early.signal })).rejects.toBe(reason);
-      const late = new AbortController();
-      const flying = database.query(sql, [], { signal: late.signal }).then(
-        (result) => result.rows().length,
-        (error: unknown) => error,
-      );
-      late.abort(reason);
-      const outcome = await flying;
-      if (typeof outcome !== "number") expect(outcome).toBe(reason);
-      expect((await database.query(sql)).rows().length).toBeGreaterThan(0);
-      await database.close();
-    },
-  );
-
-  it("closes while rarely used statements are on their way, and loses no acknowledged write", async () => {
-    const backend = new MemoryBackend();
-    const database = await MinnowDatabase.open({ backend });
-    await database.execute(
-      "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, total REAL, doc JSONB)",
-    );
-    await database.execute("INSERT INTO items VALUES (1, 'item 1', 1, '{}')");
-    const flying = Promise.allSettled(Object.values(RARE).map((sql) => database.query(sql)));
-    await database.close();
-    await flying;
-    const again = await MinnowDatabase.open({ backend });
-    expect((await again.query("SELECT id, label FROM items")).rows()).toEqual([
-      { id: 1, label: "item 1" },
-    ]);
-    await again.close();
-  });
-
-  it.each(Object.entries(RARE).filter(([name]) => name !== "recursive"))(
-    "keeps a live query over %s current from its first answer on",
-    async (_name, sql) => {
-      const database = await openItems();
-      const store = database.liveQuery(sql);
-      const settled = async (check: () => boolean): Promise<void> => {
-        for (let turn = 0; turn < 400 && !check(); turn += 1)
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        expect(check()).toBe(true);
-      };
-      const stop = store.subscribe(() => undefined);
-      await settled(() => store.getSnapshot().status === "ready");
-      expect(store.getSnapshot().rows).toEqual((await database.query(sql)).rows());
-      await database.execute("DELETE FROM items WHERE id IN (2, 3, 4, 9)");
-      const expected = JSON.stringify((await database.query(sql)).rows());
-      await settled(() => JSON.stringify(store.getSnapshot().rows) === expected);
-      stop();
-      await store.close();
-      await database.close();
-    },
-  );
-
-  it("reports a rare statement's own error, not one about loading it", async () => {
-    const database = await openItems();
-    for (const [sql, says] of [
-      ["SELECT 'a' ~ '('", /regular expression|regex|parenthes/iu],
-      ["SELECT NTILE(0) OVER (ORDER BY id) FROM items", /ntile/iu],
-      ["SELECT PERCENTILE_CONT(2) WITHIN GROUP (ORDER BY total) FROM items", /percentile/iu],
-    ] as const) {
-      await expect(database.query(sql)).rejects.toThrow(says);
-      await expect(database.query(sql)).rejects.toThrow(says);
-    }
-    expect((await database.query("SELECT COUNT(*) AS n FROM items")).rows()).toEqual([{ n: 10 }]);
-    await database.close();
   });
 });

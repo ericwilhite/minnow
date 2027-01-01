@@ -217,13 +217,15 @@ describe("the owner worker", () => {
     for (let i = 0; i < 3; i++) await visit();
     expect(started).toHaveLength(2);
     const files = [...(remembered.get("minnow-compile-cache") ?? [])];
-    expect(files).toEqual([HERE]);
+    // A service worker asks all caches for the file itself: it must not get this empty entry.
+    const mark = `https://app.test/minnow-compile-cache/${encodeURIComponent(HERE)}`;
+    expect(files).toEqual([mark]);
     for (let i = 0; i < 9; i++)
       remembered.get("minnow-compile-cache")?.add(`https://app.test/${String(i)}.js`);
-    remembered.get("minnow-compile-cache")?.delete(HERE);
+    remembered.get("minnow-compile-cache")?.delete(mark);
     await visit();
     expect(remembered.get("minnow-compile-cache")?.size).toBe(8);
-    expect(remembered.get("minnow-compile-cache")).toContain(HERE);
+    expect(remembered.get("minnow-compile-cache")).toContain(mark);
   });
 
   /** Lets `checks` timers of an owner run, each `late` ms late, and returns what it then started. */
@@ -249,10 +251,13 @@ describe("the owner worker", () => {
     expect(await late(12, 2)).toBe(1);
   });
 
-  it("does not start it once the owner is closed", async () => {
+  it("does not start it once the owner is closed, and leaves it to the next visit", async () => {
+    serviceWorker = true;
     void fill("minnow-engine:single", true);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(started).toHaveLength(0);
+    await visit();
+    expect(started).toHaveLength(1);
   });
 
   it("ends the worker once it is done", async () => {

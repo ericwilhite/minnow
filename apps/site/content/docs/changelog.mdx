@@ -18,7 +18,8 @@ for the semver and stored-format compatibility policy.
   in the owner worker's file posts, so they no longer hide that the worker did not start. A message
   whose `t` starts with `"minnow:"` is reserved.
 - **Less memory (`@minnowdb/core`).** The packed JavaScript contains only ASCII text, so the browser
-  keeps the engine's source in half the memory: about 10 MB less for each open database.
+  keeps the engine's source in half the memory. In our Chromium measurement, a page with an open
+  database used about 10 MB less.
 - No migration or stored-format change.
 
 ## 1.0.1 — December 31, 2026

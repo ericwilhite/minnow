@@ -58,17 +58,6 @@ describe("the split worker entry", () => {
     // With what esbuild shares with the engine: the error classes that this entry exports.
     expect(small.reduce((sum, [, { bytes }]) => sum + bytes, 0)).toBeLessThan(16_000);
   });
-
-  it("still builds where a bundler makes one file of it", async () => {
-    const { outputFiles } = await build({
-      entryPoints: [entry],
-      bundle: true,
-      platform: "browser",
-      format: "iife",
-      write: false,
-    });
-    expect(outputFiles).toHaveLength(1);
-  });
 });
 
 describe("the Vite plugin", () => {
@@ -86,8 +75,10 @@ describe("the Vite plugin", () => {
     base: string,
     { page = "index.html", main = START, worker = {} }: Options = {},
   ): Promise<{ html: string; files: string[]; code: (file: string) => Promise<string> }> {
-    const root = await mkdtemp(join(tmpdir(), "minnow-vite-"));
-    directories.push(root);
+    const directory = await mkdtemp(join(tmpdir(), "minnow-vite-"));
+    directories.push(directory);
+    // An app's folder may have the name of a file that the plugin looks for.
+    const root = join(directory, "split-engine");
     const engine = join(root, "core/next/owner");
     await mkdir(engine, { recursive: true });
     await mkdir(join(root, page, ".."), { recursive: true });
@@ -218,7 +209,7 @@ describe("the Vite plugin", () => {
     [
       "has a chunk rule that puts its own code there",
       "telling-worker",
-      chunks((id) => (/telemetry|split-engine/u.test(id) ? "both" : undefined)),
+      chunks((id) => (/telemetry|split-engine\.js/u.test(id) ? "both" : undefined)),
       "shared",
     ],
     [

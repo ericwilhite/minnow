@@ -86,7 +86,7 @@ function isAlone(bundle: Bundle): boolean {
   const core = engineId.replace(/next[\\/]owner[\\/]split-engine\.js$/u, "");
   const ours = (id: string) => id.startsWith(core) || id.startsWith("\0rolldown/");
   const cache = Object.values(bundle).find((file) =>
-    file?.moduleIds?.includes(engineId.replace("split-engine", "compile-cache")),
+    file?.moduleIds?.includes(engineId.replace(/split-engine\.js$/u, "compile-cache.js")),
   );
   return cache !== engine && consistsOf(ours, engine, bundle) && consistsOf(ours, cache, bundle);
 }

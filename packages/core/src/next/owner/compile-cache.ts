@@ -54,7 +54,7 @@ export async function fillCompileCache(engineFile: string, stopped: () => boolea
   // The second worker must not run code of the app: who cannot say so has no second worker.
   if (engineFile !== ALONE) return;
   const here = import.meta.url;
-  if (!(await idle()) || !(await isFirst(here)) || stopped()) return;
+  if (!(await idle()) || stopped() || !(await isFirst(here)) || stopped()) return;
   const worker = new Worker(here, { type: "module", name: NAME });
   const end = () => {
     worker.terminate();
@@ -80,8 +80,10 @@ async function isFirst(here: string): Promise<boolean> {
     // The browser keeps compiled code with the service worker's copy of a file, and does not tell
     // whether that copy is new. So this has to be remembered, next to those copies.
     const done = await caches.open(DONE);
-    if ((await done.match(here)) !== undefined) return false;
-    await done.put(here, new Response());
+    // No file has this address: a service worker that asks all caches must not find the entry.
+    const mark = new URL(`/${DONE}/${encodeURIComponent(here)}`, here).href;
+    if ((await done.match(mark)) !== undefined) return false;
+    await done.put(mark, new Response());
     for (const old of (await done.keys()).slice(0, -MOST_DONE)) await done.delete(old);
     return true;
   }

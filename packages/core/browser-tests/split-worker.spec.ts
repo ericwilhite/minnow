@@ -50,9 +50,9 @@ const SERVICE_WORKER = `
 addEventListener("install", () => skipWaiting());
 addEventListener("activate", (event) => event.waitUntil(clients.claim()));
 addEventListener("fetch", (event) => event.respondWith((async () => {
-  const cache = await caches.open("app");
-  const kept = await cache.match(event.request);
+  const kept = await caches.match(event.request);
   if (kept !== undefined) return kept;
+  const cache = await caches.open("app");
   const response = await fetch(event.request);
   if (response.ok) await cache.put(event.request, response.clone());
   return response;
@@ -232,7 +232,7 @@ test("prepares later visits once for the files of a service worker", async ({
     const cache = await caches.open("minnow-compile-cache");
     return (await cache.keys()).map(({ url }) => new URL(url).pathname);
   });
-  expect(kept).toEqual([expect.stringMatching(/^\/assets\/compile-cache-/u)]);
+  expect(kept).toEqual([expect.stringMatching(/^\/minnow-compile-cache\/.+compile-cache-/u)]);
 });
 
 test("waits for an engine file that comes late", async ({ page }) => {
