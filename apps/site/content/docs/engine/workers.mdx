@@ -91,7 +91,7 @@ import { defineConfig } from "vite";
 export default defineConfig({ plugins: [minnow()] });
 ```
 
-The plugin does two things in a build. In the dev server it changes nothing that matters, because workers are modules there anyway:
+The plugin does two things in a build. In Vite's default dev server it changes nothing that matters, because workers are modules there anyway:
 
 - **It sets `worker.format` to `"es"`,** because a worker in Vite's default format can have only one file. See [other workers](#other-workers-in-the-app) for what that means for them. Your other `worker` settings, such as plugins and file names, stay in effect.
 - **It adds `<link rel="prefetch">` for the worker's files to the HTML pages that start this worker.** The browser then downloads the engine while the page still starts, so a first visit is faster too. A page gets the links if its script, or a file that script imports statically, starts the worker. A page that loads the database later with `import()`, or not at all, gets none. If a framework renders your HTML on a server, or you set `experimental.renderBuiltUrl`, no links are added: everything works without them. To leave them out yourself, use `minnow({ prefetch: false })`.
