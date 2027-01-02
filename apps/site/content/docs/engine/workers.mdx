@@ -55,7 +55,7 @@ If the browser ends the worker, the next one starts at once. If it ends the work
 
 A tab waits for a worker file as long as it sees data arrive. Until it has loaded, `db.status` is `"connecting"`, or `"reconnecting"` if the tab was connected before, and calls wait. Calls in other tabs wait for the same worker, for up to about 4 minutes; a later call tries again.
 
-A worker tells its tab nothing about its download. So if it has not run after 15 seconds, the tab requests the same file too, only to see whether data still arrives:
+A worker tells its tab nothing about its download. Messages that your own code in the worker file posts do not count, unless their `t` starts with `"minnow:"`, which is reserved. So if it has not run after 15 seconds, the tab requests the same file too, only to see whether data still arrives:
 
 - **Data arrives:** the tab waits. If the file is complete and the worker still does not run a few seconds later, the tab starts another one.
 - **No data for 15 seconds:** the tab requests the file anew, so that no worker waits for the download that hangs, and starts another worker.
@@ -63,6 +63,63 @@ A worker tells its tab nothing about its download. So if it has not run after 15
 - **The tab may not request the file**, for example because `connect-src` of your Content Security Policy forbids it: the tab starts another worker, which gets 30 seconds, then one with 60 and one with 120. So a file that needs more than two minutes does not load. After the last try, about 4 minutes in all, calls fail with `OwnerUnreachableError`. In a tab that waited for another tab's worker and then tries its own, that can take up to about 6 and a half minutes. A later call tries again.
 
 Serve the worker file so that the browser may cache it. Then Chromium takes both requests from one download. Without that, and in Safari, the second request downloads the file a second time until the worker runs. Also allow the file in `connect-src`: a browser can let each new worker wait for a download that hangs, and only the tab's request frees it. Firefox can hold the second request back until the first download is almost complete. So there, a tab notices a download that stops only after about 2 minutes, and a file that may not be cached and needs much longer than 2 minutes can be started again.
+
+With [the engine in its own file](#load-the-engine-as-its-own-file), all of this applies to the engine file: the small worker file runs at once and tells the tab which file it waits for. A worker built with webpack does not know that address. The tab then starts other workers as in the last case above.
+
+## Load the engine as its own file
+
+By default the worker is one file that holds the whole engine, about 1.5 MB gzipped. That works with every bundler without configuration, but Chromium does not keep the compiled code of a worker's own file. So each visit compiles it again before the database can open.
+
+`@minnowdb/core/worker/split` puts the engine in a file of its own, which Chromium browsers (Chrome, Edge, and others) do keep compiled. Return visits then open the database sooner. That starts with the third visit to each new build: Chromium saves the compiled code only when it loads a file for the second time. Two changes set it up:
+
+**1. Change the import in your worker file.** The rest of the file stays as it is:
+
+```ts title="minnow-worker.ts"
+import {
+  chooseBackend,
+  installOwnerWorker,
+  type OwnerWorkerScope,
+} from "@minnowdb/core/worker/split"; // was: "@minnowdb/core/worker/auto"
+```
+
+**2. Add the Vite plugin** to the top-level `plugins` list, not to `worker.plugins`. It works with Vite 5 to 8:
+
+```ts title="vite.config.ts"
+import { minnow } from "@minnowdb/core/vite";
+import { defineConfig } from "vite";
+
+export default defineConfig({ plugins: [minnow()] });
+```
+
+The plugin does two things in a build. In Vite's default dev server it changes nothing that matters, because workers are modules there anyway:
+
+- **It sets `worker.format` to `"es"`,** because a worker in Vite's default format can have only one file. See [other workers](#other-workers-in-the-app) for what that means for them. Your other `worker` settings, such as plugins and file names, stay in effect.
+- **It adds `<link rel="prefetch">` for the worker's files to the HTML pages that start this worker.** The browser then downloads the engine while the page still starts, so a first visit is faster too. A page gets the links if its script, or a file that script imports statically, starts the worker. A page that loads the database later with `import()`, or not at all, gets none. If a framework renders your HTML on a server, or you set `experimental.renderBuiltUrl`, no links are added: everything works without them. To leave them out yourself, use `minnow({ prefetch: false })`.
+
+### What to know before you use it
+
+- **Every SQL feature is there once `db.ready()` resolves.** The engine is still one file, so no query waits for more code, and the database needs no network from then on.
+- **Only Chromium browsers gain on return visits.** Firefox and Safari do not keep the compiled code of workers. There everything works as with `worker/auto`, and Safari ignores the prefetch links, so it requests the two files one after the other.
+- **Keep the engine in a file of its own.** If a chunk rule of yours for workers, such as `worker.rollupOptions.output.manualChunks`, puts all of `node_modules` in one file, the worker imports that file statically. Everything works, but return visits are not faster. Leave `@minnowdb/core` out of such a rule.
+- **Let browsers cache the worker's files.** Compiled code is kept together with the file. With `Cache-Control: no-store`, every visit downloads and compiles the engine again. `immutable` with a long `max-age` is best for files with a hash in their name; `no-cache` works too, but asks the server at each visit.
+- **With a service worker, precache all files of the worker.** One that keeps the worker file must also keep the engine file and any file that the two share, or the database does not open offline. Chromium keeps the compiled code of files from Cache Storage as well.
+- **Content Security Policy:** the other files need what the worker file needs: your own origin in `script-src` and `worker-src`, and in `connect-src` for [slow networks](#slow-networks).
+- **Do not inline this worker** (`?worker&inline`). An inlined worker has no address to load a second file from, so opening the database fails with an error that says so. Use `@minnowdb/core/worker/auto` there.
+- **[Keep all worker files of older builds](#keep-the-worker-files-of-older-builds)**, not only the small one.
+
+### Other workers in the app
+
+Vite has one `worker.format` for all workers, so with the plugin your other workers are ES modules, too. Most need no change. Check those that:
+
+- **call `importScripts()`:** a module cannot do that. Use `import` instead, or keep the worker as a plain file in `public/`, which Vite does not build.
+- **are started with `new Worker(new URL(…))` without `{ type: "module" }`:** add it. Workers from a `?worker` import get it by themselves.
+
+If a worker has to stay in the other format, use `@minnowdb/core/worker/auto` without the plugin.
+
+### Other bundlers
+
+- **esbuild** needs `format: "esm"` and `splitting: true`. Return visits get faster as with Vite, but there are no prefetch links for the first visit. You can add them to your pages yourself: one for the worker file, one for the engine file, and one for each file that these import, with `rel="prefetch"`, `as="script"`, and `crossorigin`. esbuild puts the code that both use in such a shared file.
+- **webpack** needs no configuration, but return visits are not faster: its workers load their files in a way that Chromium does not keep compiled. Use `@minnowdb/core/worker/auto` there.
 
 ## Connection status & app upgrades
 
@@ -168,6 +225,8 @@ Minnow recovers by itself: the tab tries for 15 seconds, lets another tab take o
 - **Keep the files of your last few deploys on the server.**
 - **Precache the worker file in your service worker.** This also works offline.
 
+If [the engine is its own file](#load-the-engine-as-its-own-file), this applies to all files of the worker.
+
 Serve an unknown path as 404, not as your `index.html`. If no tab ever got the worker file, for example because its URL is wrong, calls fail with `OwnerUnreachableError` after a few seconds and nothing reloads.
 
 Pass `build` in your connection options to label which build of your app each tab runs.
@@ -195,5 +254,6 @@ If the owner does not answer within 13 seconds (it hangs, or the browser has no 
 ## Bundler tips (Vite, Webpack, Next.js)
 
 - Always create workers with `new Worker(new URL("./minnow-worker.ts", import.meta.url), { type: "module" })` so bundlers emit a separate chunk and never pull the engine into your main bundle.
+- **Faster return visits:** [load the engine as its own file](#load-the-engine-as-its-own-file) with `@minnowdb/core/worker/split` and the Vite plugin.
 - **Vite dev server:** if you edit worker code while a SharedWorker is running, close all tabs for that origin (or inspect `chrome://inspect/#workers`) so the updated SharedWorker loads cleanly.
 - **Next.js / SSR:** connect inside a client component (`"use client"` / `useEffect`) — never instantiate `Worker` or `navigator.locks` during server rendering.

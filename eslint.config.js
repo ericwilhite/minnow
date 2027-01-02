@@ -89,6 +89,7 @@ export default tseslint.config(
       "packages/core/src/next/owner/client-isolation.test.ts",
       "packages/core/src/next/owner/entries.test.ts",
       "packages/core/src/next/owner/module-evaluation.test.ts",
+      "packages/core/src/next/owner/split-entry.test.ts",
       "packages/core/src/next/owner/startup-contract.test.ts",
       "packages/core/src/next/testing/worker-bundles.test.ts",
       "packages/core/src/next/testing/public-worker-boot.test.ts",

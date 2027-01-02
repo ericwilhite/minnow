@@ -127,6 +127,11 @@ export type OwnerHostStatus =
     }
   /** Startup reached `phase`: the page bounds startup by progress, not by its total time. */
   | { readonly t: "minnow:progress"; readonly phase: string }
+  /**
+   * The engine is a file of its own and still loads (split-worker.ts): the page watches `url`
+   * instead of the worker's file. Null if the worker does not know the address.
+   */
+  | { readonly t: "minnow:loading"; readonly url: string | null }
   /** Requests a fresh broker port from the host page after a SharedWorker replacement (WebKit 26.6). */
   | { readonly t: "minnow:reattachBroker"; readonly instance: string }
   | { readonly t: "minnow:failed"; readonly error: ReturnType<typeof toWireError> }

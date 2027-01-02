@@ -2821,7 +2821,7 @@ export function workerOwner(
       closeInitPorts();
       throw error;
     }
-    const file = url;
+    let file = url;
     let resolveReady: (ownerId: string) => void = () => undefined;
     let rejectReady: (error: Error) => void = () => undefined;
     let resolveStopped: (reason: StepDown["reason"]) => void = () => undefined;
@@ -2860,9 +2860,16 @@ export function workerOwner(
     const progressListeners: Array<(phase: string) => void> = [];
     const reattachListeners: Array<(instance: string) => void> = [];
     worker.onmessage = (event: MessageEvent) => {
+      const status = event.data as OwnerHostStatus | null | undefined;
+      // The app's own code in its worker file may say something, too: that tells nothing of ours.
+      if (typeof status?.t !== "string" || !status.t.startsWith("minnow:")) return;
+      if (status.t === "minnow:loading") {
+        // No first word yet: the engine has to come, as it would in the worker's own file.
+        url = file = status.url;
+        return;
+      }
       heard = true;
       renewal.abort();
-      const status = event.data as OwnerHostStatus;
       switch (status.t) {
         case "minnow:ready":
           isReady = true;

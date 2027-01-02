@@ -78,6 +78,10 @@
       "types": "./dist/next/owner/entries/worker/auto.d.ts",
       "default": "./dist/next/owner/entries/worker/auto.js"
     },
+    "./worker/split": {
+      "types": "./dist/next/owner/entries/worker/split.d.ts",
+      "default": "./dist/next/owner/entries/worker/split.js"
+    },
     "./worker/opfs": {
       "types": "./dist/next/owner/entries/worker/opfs.d.ts",
       "default": "./dist/next/owner/entries/worker/opfs.js"
@@ -89,6 +93,10 @@
     "./worker/memory": {
       "types": "./dist/next/owner/entries/worker/memory.d.ts",
       "default": "./dist/next/owner/entries/worker/memory.js"
+    },
+    "./vite": {
+      "types": "./dist/next/owner/entries/vite.d.ts",
+      "default": "./dist/next/owner/entries/vite.js"
     },
     "./schema": {
       "types": "./dist/next/owner/entries/schema.d.ts",
