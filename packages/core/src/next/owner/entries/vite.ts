@@ -2,44 +2,40 @@
  * Vite plugin for `@minnowdb/core/worker/split`. It runs in Node, during the build, and
  *
  * - builds workers as ES modules, which may have more than one file;
- * - says whether the engine's file has code of the app, which compile-cache.ts has to know;
  * - lets each HTML page that uses the database fetch the worker's files while it loads its own.
  */
 
-/** A Vite plugin (`Plugin` of Vite 5 to 8), as far as this one is one. */
+/** What `minnow()` takes. */
+export interface MinnowViteOptions {
+  /** Whether pages that start the database get prefetch links for the worker's files. Default: true. */
+  readonly prefetch?: boolean;
+}
+/** A plugin for the `plugins` of Vite 5 to 8. Its hooks are for Vite alone. */
 export interface MinnowVitePlugin {
   readonly name: string;
-  config(): { worker: { format: "es"; plugins: () => MinnowWorkerPlugin[] } };
-  configResolved(config: ResolvedViteConfig): void;
+}
+
+/** What the plugin uses of Vite's types, which are not the same in all these versions. */
+interface Hooks extends MinnowVitePlugin {
+  config(): { worker: { format: "es"; plugins: () => WorkerHooks[] } };
+  configResolved(config: {
+    readonly base: string;
+    readonly experimental?: { readonly renderBuiltUrl?: unknown };
+  }): void;
   readonly transformIndexHtml: {
     readonly order: "post";
-    handler(html: string, page: BuiltPage): PrefetchTag[];
+    handler(
+      html: string,
+      page: { readonly path: string; readonly bundle?: object; readonly chunk?: object },
+    ): PrefetchTag[];
   };
 }
 /** The part of the plugin that runs in the builds of the app's workers. */
-export interface MinnowWorkerPlugin {
+interface WorkerHooks {
   readonly name: string;
-  renderChunk(
-    code: string,
-    chunk: object,
-    options: object,
-    meta: { readonly chunks: object },
-  ): { code: string; map: null } | null;
   generateBundle(options: object, bundle: object): void;
 }
-/** What the plugin reads of a page that Vite has built. */
-export interface BuiltPage {
-  readonly path: string;
-  readonly bundle?: object;
-  readonly chunk?: object;
-}
-/** What the plugin reads of Vite's resolved configuration. */
-export interface ResolvedViteConfig {
-  readonly base: string;
-  readonly experimental?: { readonly renderBuiltUrl?: unknown };
-}
-/** One `<link rel="prefetch">` in the page's head. */
-export interface PrefetchTag {
+interface PrefetchTag {
   readonly tag: "link";
   readonly attrs: Readonly<Record<string, string | boolean>>;
   readonly injectTo: "head";
@@ -49,6 +45,7 @@ interface Chunk {
   readonly code?: string;
   readonly imports?: readonly string[];
   readonly isEntry?: boolean;
+  readonly facadeModuleId?: string | null;
   readonly dynamicImports?: readonly string[];
   readonly moduleIds?: readonly string[];
 }
@@ -56,39 +53,17 @@ interface Chunk {
 type Bundle = Readonly<Record<string, Chunk | undefined>>;
 
 const ENGINE = /[\\/]next[\\/]owner[\\/]split-engine\.js$/u;
-/** What entries/worker/split.ts says of the engine's file, and what becomes of it: equally long. */
-const SHARED = "minnow-engine:shared";
-const ALONE = "minnow-engine:single";
 
 const engineOf = (bundle: Bundle) =>
   Object.values(bundle).find((file) => file?.moduleIds?.some((id) => ENGINE.test(id)));
 
-/** Whether `chunk` and all it imports statically have only modules that `ours` is true for. */
-function consistsOf(
-  ours: (id: string) => boolean,
-  chunk: Chunk | undefined,
-  bundle: Bundle,
-  seen = new Set<Chunk>(),
-): boolean {
-  if (chunk === undefined) return false;
-  if (seen.has(chunk)) return true;
-  seen.add(chunk);
-  return (
-    (chunk.moduleIds ?? []).every(ours) &&
-    (chunk.imports ?? []).every((name) => consistsOf(ours, bundle[name], bundle, seen))
-  );
-}
-
-/** Whether compile-cache.ts may run its own file and the engine's a second time. */
-function isAlone(bundle: Bundle): boolean {
-  const engine = engineOf(bundle);
-  const engineId = engine?.moduleIds?.find((id) => ENGINE.test(id)) ?? "";
-  const core = engineId.replace(/next[\\/]owner[\\/]split-engine\.js$/u, "");
-  const ours = (id: string) => id.startsWith(core) || id.startsWith("\0rolldown/");
-  const cache = Object.values(bundle).find((file) =>
-    file?.moduleIds?.includes(engineId.replace(/split-engine\.js$/u, "compile-cache.js")),
-  );
-  return cache !== engine && consistsOf(ours, engine, bundle) && consistsOf(ours, cache, bundle);
+/** Adds the file `name` and all it imports statically, however indirectly, to `found`. */
+function collect(name: string, bundle: Bundle, found: Set<string>): Set<string> {
+  if (!found.has(name)) {
+    found.add(name);
+    for (const next of bundle[name]?.imports ?? []) collect(next, bundle, found);
+  }
+  return found;
 }
 
 /** Whether the page runs `worker` without loading more code first: `chunk` or its imports name it. */
@@ -124,11 +99,16 @@ function relative(from: string, to: string): string {
 }
 
 /** Add it to `plugins` in your Vite configuration. */
-export function minnow(): MinnowVitePlugin {
-  /** The files that each worker file of the database needs to start. */
+export function minnow(options: MinnowViteOptions = {}): MinnowVitePlugin {
+  const { prefetch = true } = options;
+  /**
+   * The files that each worker of the database needs to start, its own first, by the worker's
+   * module. So `vite build --watch` replaces them when it builds a worker again. It does not when
+   * only the page changed: clearing this at each build would lose the links.
+   */
   const needs = new Map<string, readonly string[]>();
   let base: string | null = "/";
-  return {
+  const hooks: Hooks = {
     name: "minnowdb",
     config: () => ({
       worker: {
@@ -136,21 +116,14 @@ export function minnow(): MinnowVitePlugin {
         plugins: () => [
           {
             name: "minnowdb:worker",
-            renderChunk: (code, _chunk, _options, { chunks }) =>
-              code.includes(SHARED) && isAlone(chunks as Bundle)
-                ? { code: code.replaceAll(SHARED, ALONE), map: null }
-                : null,
             generateBundle(_options, bundle) {
-              const engine = engineOf(bundle as Bundle);
+              const files = bundle as Bundle;
+              const engine = engineOf(files)?.fileName;
               if (engine === undefined) return;
-              const { fileName, imports = [] } = engine;
-              for (const chunk of Object.values(bundle as Bundle))
-                if (chunk?.isEntry === true && chunk.dynamicImports?.includes(fileName) === true)
-                  needs.set(chunk.fileName, [
-                    chunk.fileName,
-                    ...(chunk.imports ?? []),
-                    fileName,
-                    ...imports,
+              for (const chunk of Object.values(files))
+                if (chunk?.isEntry === true && chunk.dynamicImports?.includes(engine) === true)
+                  needs.set(chunk.facadeModuleId ?? chunk.fileName, [
+                    ...collect(engine, files, collect(chunk.fileName, files, new Set())),
                   ]);
             },
           },
@@ -164,11 +137,11 @@ export function minnow(): MinnowVitePlugin {
     transformIndexHtml: {
       order: "post",
       handler(_html, { path, bundle, chunk }) {
-        if (bundle === undefined || chunk === undefined || base === null) return [];
+        if (!prefetch || bundle === undefined || chunk === undefined || base === null) return [];
         const root = base;
-        const files = [...needs]
-          .filter(([worker]) => names(worker, root, chunk as Chunk, bundle as Bundle))
-          .flatMap(([, needed]) => needed);
+        const files = [...needs.values()]
+          .filter(([worker = ""]) => names(worker, root, chunk as Chunk, bundle as Bundle))
+          .flat();
         // `prefetch`, not `preload`: Safari would download a preloaded file twice, and Chromium
         // would then not keep its compiled code at once. Both take the page's own files first.
         return [...new Set(files)].map((file) => ({
@@ -184,4 +157,5 @@ export function minnow(): MinnowVitePlugin {
       },
     },
   };
+  return hooks;
 }

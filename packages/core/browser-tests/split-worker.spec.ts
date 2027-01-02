@@ -1,8 +1,7 @@
 /* eslint-disable no-restricted-imports -- Node-only browser harness builds the app it serves. */
 /**
  * An app set up as docs/engine/workers "Load the engine as its own file" says, built with Vite and
- * opened in a real browser: it answers, survives a missing, late or stalled engine file, and in
- * Chromium a background worker fills the compile cache once, which the app does not notice.
+ * opened in a real browser: it answers and survives a missing, late or stalled engine file.
  */
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -14,9 +13,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { build } from "vite";
 import { minnow } from "../src/next/owner/entries/vite.js";
 
-// The app's own code in its worker file says that it runs.
 const WORKER = `
-void fetch("/ran");
 import { chooseBackend, installOwnerWorker } from "@minnowdb/core/worker/split";
 installOwnerWorker(
   self,
@@ -40,25 +37,7 @@ globalThis.run = (sql) =>
     (error) => ({ name: error.name, retryable: classifyError(error).retryable }),
   );`;
 
-// The same worker, but a rule for its chunks puts code of the app in one file with the engine.
-const SHARING = `
-import { ran } from "./telemetry.js";
-globalThis.telemetry = ran;
-${WORKER.replace('void fetch("/ran");', "")}`;
-// Keeps every file, as one that makes an app work offline does.
-const SERVICE_WORKER = `
-addEventListener("install", () => skipWaiting());
-addEventListener("activate", (event) => event.waitUntil(clients.claim()));
-addEventListener("fetch", (event) => event.respondWith((async () => {
-  const kept = await caches.match(event.request);
-  if (kept !== undefined) return kept;
-  const cache = await caches.open("app");
-  const response = await fetch(event.request);
-  if (response.ok) await cache.put(event.request, response.clone());
-  return response;
-})()));`;
-
-const PAGES = ["index", "sharing", "about"];
+const PAGES = ["index", "about"];
 
 let directory: string;
 let files: Map<string, Uint8Array>;
@@ -75,14 +54,6 @@ test.beforeAll(async () => {
   await mkdir(join(directory, "app"));
   await writeFile(join(directory, "app/worker.js"), WORKER);
   await writeFile(join(directory, "app/index.js"), PAGE);
-  await writeFile(join(directory, "app/sharing-worker.js"), SHARING);
-  await writeFile(join(directory, "app/telemetry.js"), 'export const ran = fetch("/ran");');
-  await writeFile(
-    join(directory, "app/sharing.js"),
-    PAGE.replace("worker.js", "sharing-worker.js"),
-  );
-  await mkdir(join(directory, "app/public"));
-  await writeFile(join(directory, "app/public/service-worker.js"), SERVICE_WORKER);
   await writeFile(join(directory, "app/about.js"), "document.title = 'No database here';");
   for (const page of PAGES)
     await writeFile(
@@ -94,17 +65,6 @@ test.beforeAll(async () => {
     configFile: false,
     logLevel: "error",
     plugins: [minnow()],
-    worker: {
-      rollupOptions: {
-        output: {
-          manualChunks: (id, { getModuleInfo }) =>
-            id.endsWith("telemetry.js") ||
-            (id.endsWith("split-engine.js") && getModuleInfo(join(directory, "app/telemetry.js")))
-              ? "both"
-              : undefined,
-        },
-      },
-    },
     resolve: { alias: { "@minnowdb/core": core } },
     build: {
       outDir: join(directory, "site"),
@@ -119,7 +79,7 @@ test.beforeAll(async () => {
       const path = request.url === "/" ? "/index.html" : (request.url ?? "");
       requested.push(path);
       const body = files.get(path.replace(/\?.*$/u, ""));
-      const there = /split-engine|both-/u.test(path) ? await engineIsThere() : true;
+      const there = path.includes("split-engine") ? await engineIsThere() : true;
       if (body === undefined || there === false) {
         response.writeHead(404).end();
         return;
@@ -169,73 +129,7 @@ test("answers on the first visit and after a reload", async ({ page, browserName
 test("lets only the pages that use the database fetch its files early", () => {
   const links = (page: string) =>
     (files.get(page)?.toString() ?? "").match(/<link rel="prefetch"/gu)?.length ?? 0;
-  expect(PAGES.map((page) => links(`/${page}.html`))).toEqual([2, 2, 0]);
-});
-
-test("prepares later visits once, unnoticed by the app", async ({ page, browserName }) => {
-  test.skip(browserName !== "chromium", "Only Chromium keeps compiled code of workers");
-  const count = (part: string) => requested.filter((path) => path.includes(part)).length;
-  const background = page.waitForEvent("worker", (worker) =>
-    worker.url().includes("compile-cache"),
-  );
-  await page.goto(origin);
-  await run(page, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
-  // Ends by itself, long before it would be ended.
-  await (await background).waitForEvent("close", { timeout: 15_000 });
-  expect(count("/compile-cache-")).toBe(1);
-  const later: string[] = [];
-  page.on("worker", (worker) => later.push(worker.url()));
-  for (let visit = 2; visit <= 3; visit++) {
-    await page.reload();
-    expect(await run(page, "SELECT COUNT(*) AS n FROM t")).toEqual([{ n: 0 }]);
-    await page.waitForTimeout(1_500);
-    expect(count("/ran")).toBe(visit);
-  }
-  expect(later.filter((url) => url.includes("compile-cache"))).toEqual([]);
-  expect(count("/compile-cache-")).toBe(1);
-  expect(count("/split-engine-")).toBe(1);
-  expect(await page.evaluate(() => caches.keys())).toEqual([]);
-  const { held = [] } = await page.evaluate(() => navigator.locks.query());
-  expect(held.filter(({ name }) => name?.includes("compile"))).toEqual([]);
-});
-
-test("runs the app's code once even if it is in the engine's file", async ({ page }) => {
-  const both = [...files].find(([path]) => path.startsWith("/assets/both-"))?.[1];
-  expect(both?.length).toBeGreaterThan(1_000_000);
-  await page.goto(`${origin}sharing.html`);
-  expect(await run(page, "SELECT 1 AS one")).toEqual([{ one: 1 }]);
-  await page.waitForTimeout(2_500);
-  expect(requested.filter((path) => path === "/ran")).toHaveLength(1);
-});
-
-test("prepares later visits once for the files of a service worker", async ({
-  page,
-  browserName,
-}) => {
-  test.skip(browserName !== "chromium", "Only Chromium keeps compiled code of workers");
-  const background: string[] = [];
-  page.on("worker", (worker) => {
-    if (worker.url().includes("compile-cache")) background.push(worker.url());
-  });
-  await page.goto(origin);
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.register("/service-worker.js");
-    await navigator.serviceWorker.ready;
-  });
-  const before = background.length;
-  await page.reload();
-  await expect.poll(() => background.length, { timeout: 20_000 }).toBe(before + 1);
-  for (let visit = 2; visit <= 3; visit++) {
-    await page.reload();
-    expect(await run(page, "SELECT 1 AS one")).toEqual([{ one: 1 }]);
-    await page.waitForTimeout(2_000);
-  }
-  expect(background).toHaveLength(before + 1);
-  const kept = await page.evaluate(async () => {
-    const cache = await caches.open("minnow-compile-cache");
-    return (await cache.keys()).map(({ url }) => new URL(url).pathname);
-  });
-  expect(kept).toEqual([expect.stringMatching(/^\/minnow-compile-cache\/.+compile-cache-/u)]);
+  expect(PAGES.map((page) => links(`/${page}.html`))).toEqual([2, 0]);
 });
 
 test("waits for an engine file that comes late", async ({ page }) => {

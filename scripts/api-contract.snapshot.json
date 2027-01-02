@@ -3462,45 +3462,24 @@
           "audience": "runtime",
           "exports": [
             {
-              "name": "BuiltPage",
-              "kind": "type",
-              "declarations": [
-                "export interface BuiltPage {\n    readonly path: string;\n    readonly bundle?: object;\n    readonly chunk?: object;\n}"
-              ]
-            },
-            {
               "name": "minnow",
               "kind": "value",
               "declarations": [
-                "export declare function minnow(): MinnowVitePlugin;"
+                "export declare function minnow(options?: MinnowViteOptions): MinnowVitePlugin;"
+              ]
+            },
+            {
+              "name": "MinnowViteOptions",
+              "kind": "type",
+              "declarations": [
+                "export interface MinnowViteOptions {\n    readonly prefetch?: boolean;\n}"
               ]
             },
             {
               "name": "MinnowVitePlugin",
               "kind": "type",
               "declarations": [
-                "export interface MinnowVitePlugin {\n    readonly name: string;\n    config(): {\n        worker: {\n            format: \"es\";\n            plugins: () => MinnowWorkerPlugin[];\n        };\n    };\n    configResolved(config: ResolvedViteConfig): void;\n    readonly transformIndexHtml: {\n        readonly order: \"post\";\n        handler(html: string, page: BuiltPage): PrefetchTag[];\n    };\n}"
-              ]
-            },
-            {
-              "name": "MinnowWorkerPlugin",
-              "kind": "type",
-              "declarations": [
-                "export interface MinnowWorkerPlugin {\n    readonly name: string;\n    renderChunk(code: string, chunk: object, options: object, meta: {\n        readonly chunks: object;\n    }): {\n        code: string;\n        map: null;\n    } | null;\n    generateBundle(options: object, bundle: object): void;\n}"
-              ]
-            },
-            {
-              "name": "PrefetchTag",
-              "kind": "type",
-              "declarations": [
-                "export interface PrefetchTag {\n    readonly tag: \"link\";\n    readonly attrs: Readonly<Record<string, string | boolean>>;\n    readonly injectTo: \"head\";\n}"
-              ]
-            },
-            {
-              "name": "ResolvedViteConfig",
-              "kind": "type",
-              "declarations": [
-                "export interface ResolvedViteConfig {\n    readonly base: string;\n    readonly experimental?: {\n        readonly renderBuiltUrl?: unknown;\n    };\n}"
+                "export interface MinnowVitePlugin {\n    readonly name: string;\n}"
               ]
             }
           ]

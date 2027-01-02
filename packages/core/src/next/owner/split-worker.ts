@@ -4,7 +4,7 @@
  *
  * Why two files: Chromium keeps the compiled code of a file that a worker loads with `import()`,
  * but not that of the worker's own file, nor of anything that file imports statically. So a return
- * visit does not compile the engine again. compile-cache.ts, a third file, puts more into that cache.
+ * visit does not compile the engine again.
  *
  * Every other import here is `import type`: code shared with the engine would become one more
  * file, or move into this one.
@@ -15,27 +15,17 @@ import type { OwnerWorkerScope } from "./native-worker.js";
 export type SplitEngine = typeof import("./split-engine.js");
 type Install = SplitEngine["installOwnerWorker"];
 
-/** compile-cache.ts loads so long after the owner is ready: not before the page's first queries. */
-const FILL_DELAY_MS = 100;
-/** Only Chromium keeps compiled code of workers, and only Chromium has this. */
-const keepsCode = () => "userAgentData" in navigator && typeof Worker === "function";
-/** In GB, where the browser tells. Less than that: compiled code is better left out of memory. */
-const littleMemory = () => ((navigator as { deviceMemory?: number }).deviceMemory ?? 8) < 4;
-
 /** A message of the page (host.ts), which may hand over ports. */
 interface PageMessage extends Partial<Pick<OwnerHostInit, "clientPort" | "brokerPort">> {
   readonly t?: unknown;
 }
 
 /**
- * `installOwnerWorker` of the engine that `load` brings with `import()`. `loadCompileCache` brings
- * compile-cache.ts, and `engineFile` is what that needs to know of how the app was built. `here` is
- * the address of the file that has `load`: a `blob:` worker may have imported it from elsewhere.
+ * `installOwnerWorker` of the engine that `load` brings with `import()`. `here` is the address of
+ * the file that has `load`: a `blob:` worker may have imported it from elsewhere.
  */
 export function installSplitWorker(
   load: () => Promise<SplitEngine>,
-  loadCompileCache: () => Promise<typeof import("./compile-cache.js")>,
-  engineFile: string,
   here: string,
   scope: OwnerWorkerScope,
   ...[backendFor, options, deps]: Parameters<Install> extends [unknown, ...infer Rest]
@@ -75,18 +65,6 @@ export function installSplitWorker(
         scope.onmessage = previous;
         installed = engine.installOwnerWorker(scope, backendFor, options, deps);
         installed.ready.then(resolve, reject);
-        installed.ready.then(
-          () => {
-            if (!keepsCode() || littleMemory()) return;
-            setTimeout(() => {
-              loadCompileCache()
-                .then((cache) => cache.fillCompileCache(engineFile, () => closed))
-                // Later visits then compile more themselves: no reason to trouble the app.
-                .catch(() => undefined);
-            }, FILL_DELAY_MS);
-          },
-          () => undefined,
-        );
         for (const event of waiting.splice(0)) scope.onmessage?.(event);
       },
       (error: unknown) => {

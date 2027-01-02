@@ -1,5 +1,5 @@
 /** `@minnowdb/core/worker/split` as bundlers build it, and the Vite plugin that goes with it. */
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,9 @@ import { minnow } from "./entries/vite.js";
 import * as split from "./entries/worker/split.js";
 
 const directories: string[] = [];
+const watchers: Array<{ close(): Promise<void> }> = [];
 afterAll(async () => {
+  for (const watcher of watchers) await watcher.close();
   for (const directory of directories) await rm(directory, { recursive: true, force: true });
 });
 const entry = fileURLToPath(new URL("./entries/worker/split.ts", import.meta.url));
@@ -44,12 +46,7 @@ describe("the split worker entry", () => {
     const imports = (file: string, kind: string) =>
       metafile.outputs[file]?.imports.filter((one) => one.kind === kind).map(({ path }) => path) ??
       [];
-    // Later come the engine and what only fills the browser's compile cache.
-    const later = imports("out/stdin.js", "dynamic-import");
-    expect(later).toHaveLength(2);
-    expect(later).toContain(engine);
-    const cache = later.find((file) => file !== engine) ?? "";
-    expect(metafile.outputs[cache]?.imports).toEqual([{ path: engine, kind: "dynamic-import" }]);
+    expect(imports("out/stdin.js", "dynamic-import")).toEqual([engine]);
     // What the engine imports is there by then.
     expect(engineImports.every(({ kind }) => kind === "import-statement")).toBe(true);
     expect(imports("out/stdin.js", "import-statement")).toEqual(
@@ -67,14 +64,22 @@ describe("the Vite plugin", () => {
     readonly main?: string;
     /** The app's own `worker` settings. */
     readonly worker?: UserConfig["worker"];
+    readonly plugin?: Plugin;
+    readonly watch?: boolean;
   }
   const START =
     "new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }).onmessage = console.log;";
   /** Builds a page with a worker, whose engine stands in for the real one by its module's name. */
   async function site(
     base: string,
-    { page = "index.html", main = START, worker = {} }: Options = {},
-  ): Promise<{ html: string; files: string[]; code: (file: string) => Promise<string> }> {
+    {
+      page = "index.html",
+      main = START,
+      worker = {},
+      plugin = minnow(),
+      watch = false,
+    }: Options = {},
+  ) {
     const directory = await mkdtemp(join(tmpdir(), "minnow-vite-"));
     directories.push(directory);
     // An app's folder may have the name of a file that the plugin looks for.
@@ -87,10 +92,13 @@ describe("the Vite plugin", () => {
       join(engine, "split-engine.js"),
       "import { shared } from './shared.js'; export const engine = ['the engine', shared()];",
     );
-    await writeFile(join(engine, "compile-cache.js"), "export const fill = console.log;");
-    await writeFile(join(root, "telemetry.js"), "export const sent = fetch('/telemetry');");
-    const loadsEngine = `void import('./core/next/owner/split-engine.js').then((m) => self.postMessage(m.engine));
-      void import('./core/next/owner/compile-cache.js').then((m) => m.fill('minnow-engine:shared'));`;
+    await writeFile(
+      join(root, "telemetry.js"),
+      "import { queue } from './queue.js'; export const sent = queue(fetch('/telemetry'));",
+    );
+    await writeFile(join(root, "queue.js"), "export const queue = (sent) => [sent, Date.now()];");
+    const loadsEngine =
+      "void import('./core/next/owner/split-engine.js').then((m) => self.postMessage(m.engine));";
     await writeFile(join(root, "worker.js"), loadsEngine);
     await writeFile(
       join(root, "sharing-worker.js"),
@@ -112,18 +120,45 @@ describe("the Vite plugin", () => {
       join(root, page),
       '<!doctype html><head></head><script type="module" src="/main.js"></script>',
     );
-    await viteBuild({
+    const built = await viteBuild({
       root,
       base,
       configFile: false,
       logLevel: "silent",
-      plugins: [minnow()],
+      plugins: [plugin],
       worker,
-      build: { rollupOptions: { input: join(root, page) } },
+      build: { rollupOptions: { input: join(root, page) }, ...(watch ? { watch: {} } : {}) },
     });
-    const files = await readdir(join(root, "dist"), { recursive: true });
-    const code = (file: string) => readFile(join(root, "dist", file), "utf8");
-    return { html: await code(page), files, code };
+    /** Resolves after the next build of `vite build --watch`. */
+    const next = () =>
+      new Promise<void>((resolve, reject) => {
+        if (!("on" in built)) return;
+        built.on("event", (event) => {
+          if (event.code === "END") resolve();
+          if (event.code === "ERROR") reject(event.error);
+        });
+      });
+    if ("on" in built) {
+      watchers.push(built);
+      await next();
+    }
+    const read = async () => ({
+      html: await readFile(join(root, "dist", page), "utf8"),
+      files: await readdir(join(root, "dist"), { recursive: true }),
+    });
+    /** Changes `file` until the watcher, which may not look yet, has built the site again. */
+    const change = async (file: string) => {
+      const again = next();
+      let edits = 0;
+      const edit = setInterval(() => {
+        void appendFile(join(root, file), `\nconsole.log(${String(edits++)});`);
+      }, 300);
+      await again.finally(() => {
+        clearInterval(edit);
+      });
+      return read();
+    };
+    return { ...(await read()), change };
   }
   const links = (html: string) =>
     [...html.matchAll(/<link rel="prefetch" as="script" crossorigin href="([^"]+)">/gu)].map(
@@ -168,9 +203,20 @@ describe("the Vite plugin", () => {
     expect(links((await site("/", { main })).html)).toHaveLength(count);
   });
 
-  it("is a plugin to TypeScript, too", () => {
-    const plugin: Plugin = minnow();
-    expect(plugin.name).toBe("minnowdb");
+  it("adds no links if the app does not want them", async () => {
+    const { html, files } = await site("/", { plugin: minnow({ prefetch: false }) });
+    expect(links(html)).toEqual([]);
+    expect(files.some((file) => file.includes("split-engine-"))).toBe(true);
+  });
+
+  it("links the files of the latest build in watch mode, whichever file has changed", async () => {
+    const first = await site("/", { watch: true });
+    // Vite does not build the worker again for this.
+    expect(links((await first.change("main.js")).html)).toEqual(links(first.html));
+    const { html, files } = await first.change("core/next/owner/split-engine.js");
+    expect(links(html)).toHaveLength(2);
+    expect(links(html)).not.toEqual(links(first.html));
+    for (const href of links(html)) expect(files).toContain(href.slice(1));
   });
 
   it.each(["/", "./"])(
@@ -195,45 +241,15 @@ describe("the Vite plugin", () => {
     },
   );
 
-  const chunks = (rule: (id: string) => string | undefined): Options["worker"] => ({
-    rollupOptions: { output: { manualChunks: rule } },
-  });
-  it("links what the worker's own file imports, too", async () => {
+  it("links what the worker's own file imports, too, and what that imports", async () => {
     const { html } = await site("/", {
       main: START.replace("./worker.js", "./telling-worker.js"),
-      worker: chunks((id) => /telemetry/.exec(id)?.[0]),
+      worker: {
+        rollupOptions: { output: { manualChunks: (id) => /telemetry|queue/u.exec(id)?.[0] } },
+      },
     });
-    const names = links(html).map(
-      (href) => /^(?:split-engine|telemetry|telling-worker)(?=-)/u.exec(basename(href))?.[0],
-    );
-    expect(names.sort()).toEqual(["split-engine", "telemetry", "telling-worker"]);
-  });
-
-  it.each<[string, string, Options["worker"], string]>([
-    ["has the engine in a file of its own", "worker", {}, "single"],
-    [
-      "shares code of ours with it",
-      "sharing-worker",
-      chunks((id) => /shared/.exec(id)?.[0]),
-      "single",
-    ],
-    [
-      "has a chunk rule that puts its own code there",
-      "telling-worker",
-      chunks((id) => (/telemetry|split-engine\.js/u.test(id) ? "both" : undefined)),
-      "shared",
-    ],
-    [
-      "has a chunk rule that lets the engine's file import its own code",
-      "telling-worker",
-      chunks((id) => (/telemetry|shared/u.test(id) ? "both" : undefined)),
-      "shared",
-    ],
-  ])("says whether the engine is alone if a worker %s", async (_what, name, worker, said) => {
-    const main = START.replace("./worker.js", `./${name}.js`);
-    const { files, code } = await site("/", { main, worker });
-    const file = files.find((one) => one.includes(`assets/${name}-`)) ?? "";
-    expect(/minnow-engine:\w+/u.exec(await code(file))?.[0]).toBe(`minnow-engine:${said}`);
+    const names = links(html).map((href) => basename(href).replace(/-.{8}\.js$/u, ""));
+    expect(names.sort()).toEqual(["queue", "split-engine", "telemetry", "telling-worker"]);
   });
 
   it.each([

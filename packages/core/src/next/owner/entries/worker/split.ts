@@ -5,21 +5,12 @@
  */
 import { installSplitWorker, type SplitEngine } from "../../split-worker.js";
 
-/** The Vite plugin (entries/vite.ts) writes another word here if it finds no code of the app there. */
-const ENGINE_FILE = "minnow-engine:shared";
-
 /** Loads the engine, once: every later call gets the same module. */
 const load = (): Promise<SplitEngine> => import("../../split-engine.js");
 
 /** As in `@minnowdb/core/worker/auto`; the engine loads as soon as this is called. */
 export const installOwnerWorker: SplitEngine["installOwnerWorker"] = (...args) =>
-  installSplitWorker(
-    load,
-    () => import("../../compile-cache.js"),
-    ENGINE_FILE,
-    import.meta.url,
-    ...args,
-  );
+  installSplitWorker(load, import.meta.url, ...args);
 
 /** As in `@minnowdb/core/worker/auto`. */
 export const chooseBackend: SplitEngine["chooseBackend"] = async (...args) =>

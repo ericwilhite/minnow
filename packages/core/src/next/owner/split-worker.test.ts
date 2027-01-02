@@ -8,8 +8,6 @@ import type { OwnerHostInit, OwnerHostStatus } from "./host.js";
 import type { OwnerWorkerScope } from "./native-worker.js";
 import { installSplitWorker, type SplitEngine } from "./split-worker.js";
 
-type CompileCache = typeof import("./compile-cache.js");
-
 const port = () => ({ postMessage: vi.fn(), close: vi.fn() });
 const init = () => ({
   t: "minnow:host",
@@ -31,7 +29,6 @@ function split(file = "/engine.js", here = "https://app.test/worker.js") {
   };
   const heard: unknown[] = [];
   const close = vi.fn(() => Promise.resolve());
-  const fillCompileCache = vi.fn<CompileCache["fillCompileCache"]>(() => Promise.resolve());
   const installOwnerWorker = vi.fn((into: OwnerWorkerScope) => {
     into.onmessage = ({ data }) => void heard.push(data);
     return { ready: new Promise(() => undefined), close };
@@ -50,8 +47,6 @@ function split(file = "/engine.js", here = "https://app.test/worker.js") {
   load.toString = () => `()=>import(${file})`;
   const owner = installSplitWorker(
     load,
-    () => Promise.resolve({ fillCompileCache } as unknown as CompileCache),
-    "the engine's file",
     here,
     scope,
     () => {
@@ -61,7 +56,7 @@ function split(file = "/engine.js", here = "https://app.test/worker.js") {
     { locks: { request: () => Promise.resolve() } },
   );
   const send = (data: unknown) => scope.onmessage?.({ data });
-  const mocks = { installOwnerWorker, fillCompileCache, close };
+  const mocks = { installOwnerWorker, close };
   return { scope, posted, heard, owner, send, arrive, refuse, ...mocks };
 }
 
@@ -219,55 +214,5 @@ describe("the page of a worker that still loads its engine", () => {
       [url, expect.not.objectContaining({ cache: "reload" })],
       [url, expect.objectContaining({ cache: "reload" })],
     ]);
-  });
-});
-
-describe("filling the compile cache", () => {
-  /** An owner that is ready after `startMs`, in a browser with these facts. */
-  async function started(startMs: number, facts: object = { userAgentData: {} }) {
-    vi.stubGlobal("navigator", facts);
-    vi.stubGlobal("Worker", vi.fn());
-    const worker = split();
-    worker.installOwnerWorker.mockReturnValue({
-      ready: new Promise((resolve) => setTimeout(resolve, startMs)),
-      close: worker.close,
-    });
-    worker.arrive();
-    await vi.advanceTimersByTimeAsync(startMs);
-    return worker;
-  }
-
-  it("is asked for soon after the start, with what it needs to decide", async () => {
-    const worker = await started(70);
-    expect(worker.fillCompileCache).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(100);
-    expect(worker.fillCompileCache).toHaveBeenCalledExactlyOnceWith(
-      "the engine's file",
-      expect.any(Function),
-    );
-    const [, stopped] = worker.fillCompileCache.mock.calls[0] ?? [];
-    expect(stopped?.()).toBe(false);
-    await worker.owner.close();
-    expect(stopped?.()).toBe(true);
-  });
-
-  it("does not happen without such a cache (Firefox, Safari)", async () => {
-    const worker = await started(70, {});
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(worker.fillCompileCache).not.toHaveBeenCalled();
-  });
-
-  it("does not happen on a device with little memory", async () => {
-    const worker = await started(70, { userAgentData: {}, deviceMemory: 2 });
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(worker.fillCompileCache).not.toHaveBeenCalled();
-  });
-
-  it("is given up if its file does not arrive", async () => {
-    // An unhandled rejection would fail this run.
-    const worker = await started(70);
-    worker.fillCompileCache.mockRejectedValue(new TypeError("Failed to fetch"));
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(worker.posted).toEqual([]);
   });
 });

@@ -151,8 +151,6 @@ it.each(layers)("keeps only proven bounded call spreads in layer %s", (layer) =>
       "owner/entries/worker/split.ts",
       new Set(["installSplitWorker", "(await load()).chooseBackend"]),
     ],
-    // A timer's own arguments, as the engine's calls write them out: none passes a list.
-    ["owner/compile-cache.ts", new Set(["callback"])],
   ]);
   const unbounded: string[] = [];
   function walk(directory: string, descend = true) {

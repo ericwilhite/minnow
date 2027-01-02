@@ -70,7 +70,7 @@ With [the engine in its own file](#load-the-engine-as-its-own-file), all of this
 
 By default the worker is one file that holds the whole engine, about 1.5 MB gzipped. That works with every bundler without configuration, but Chromium does not keep the compiled code of a worker's own file. So each visit compiles it again before the database can open.
 
-`@minnowdb/core/worker/split` puts the engine in a file of its own, which Chromium browsers (Chrome, Edge, and others) do keep compiled. Return visits then open the database sooner and answer their first queries faster. Two changes set it up:
+`@minnowdb/core/worker/split` puts the engine in a file of its own, which Chromium browsers (Chrome, Edge, and others) do keep compiled. Return visits then open the database sooner. That starts with the third visit to each new build: Chromium saves the compiled code only when it loads a file for the second time. Two changes set it up:
 
 **1. Change the import in your worker file.** The rest of the file stays as it is:
 
@@ -91,27 +91,18 @@ import { defineConfig } from "vite";
 export default defineConfig({ plugins: [minnow()] });
 ```
 
-The plugin does three things in a build, and nothing that matters in the dev server:
+The plugin does two things in a build, and nothing that matters in the dev server:
 
 - **It sets `worker.format` to `"es"`,** because a worker in Vite's default format can have only one file. See [other workers](#other-workers-in-the-app) for what that means for them. Your other `worker` settings, such as plugins and file names, stay in effect.
-- **It adds `<link rel="prefetch">` for the worker's files to the HTML pages that start this worker.** The browser then downloads the engine while the page still starts, so a first visit is faster too. A page gets the links if its script, or a file that script imports statically, starts the worker. A page that loads the database later with `import()`, or not at all, gets none. If a framework renders your HTML on a server, or you set `experimental.renderBuiltUrl`, no links are added: everything works without them.
-- **It turns on the [background worker](#what-to-know-before-you-use-it) that prepares later visits,** if it finds that the engine's file has no code of your app.
+- **It adds `<link rel="prefetch">` for the worker's files to the HTML pages that start this worker.** The browser then downloads the engine while the page still starts, so a first visit is faster too. A page gets the links if its script, or a file that script imports statically, starts the worker. A page that loads the database later with `import()`, or not at all, gets none. If a framework renders your HTML on a server, or you set `experimental.renderBuiltUrl`, no links are added: everything works without them. To leave them out yourself, use `minnow({ prefetch: false })`.
 
 ### What to know before you use it
 
 - **Every SQL feature is there once `db.ready()` resolves.** The engine is still one file, so no query waits for more code, and the database needs no network from then on.
 - **Only Chromium browsers gain on return visits.** Firefox and Safari do not keep the compiled code of workers. There everything works as with `worker/auto`, and Safari ignores the prefetch links, so it requests the two files one after the other.
-- **A background worker prepares later visits.** At the first visit with a new build, once the database is idle, Minnow starts a second worker from a small file of its own. It runs sample statements in memory for about half a second, so that the browser keeps more of the engine compiled, and then ends. It imports none of your modules and never opens your database. Code that a build option or another plugin adds to every file, such as a banner, does run there too. This happens only in Chromium. The owner worker of a later visit then uses about 5 MB more memory, for the code that is compiled already.
-- **Where that worker does not run or finish, you gain less.** Later visits still find the engine compiled, but less of it, so first queries take a little longer. That is so:
-  - on a device with less than 4 GB of memory, or one that holds up timers to save power;
-  - if the first visit ends within about a second, or a few seconds on a slow device;
-  - after a browser update, until your next build;
-  - if a chunk rule of yours, such as `manualChunks` for workers, puts code of your app or of another package in one file with the engine;
-  - if your worker file also imports other parts of `@minnowdb/core`, or uses the error classes of `worker/split`, and the bundler then keeps that code in your worker's file;
-  - without the Vite plugin.
-- **Let browsers cache the worker's files.** Compiled code is kept together with the file. With `Cache-Control: no-store`, every visit downloads and compiles the engine again. `immutable` with a long `max-age` is best for files with a hash in their name; `no-cache` works too, but asks the server at each visit. Keep the hash in the names: a new build under the old names may not start the background worker again.
-- **With a service worker, precache all files of the worker.** One that keeps the worker file must also keep the engine file and any file that the two share, or the database does not open offline. Chromium keeps the compiled code of files from Cache Storage as well. Only the file whose name starts with `compile-cache` is optional: the database works without it. The background worker runs once more for the files of a service worker. Minnow remembers that in a cache named `minnow-compile-cache`, which holds at most 8 empty entries, one for each build. If you delete it, that worker runs again.
-- **Content Security Policy:** the other files need what the worker file needs: your own origin in `script-src` and `worker-src`, and in `connect-src` for [slow networks](#slow-networks) and for the background worker. If `connect-src` forbids it, the browser reports one blocked request at the first visit, and that worker does not start.
+- **Let browsers cache the worker's files.** Compiled code is kept together with the file. With `Cache-Control: no-store`, every visit downloads and compiles the engine again. `immutable` with a long `max-age` is best for files with a hash in their name; `no-cache` works too, but asks the server at each visit.
+- **With a service worker, precache all files of the worker.** One that keeps the worker file must also keep the engine file and any file that the two share, or the database does not open offline. Chromium keeps the compiled code of files from Cache Storage as well.
+- **Content Security Policy:** the other files need what the worker file needs: your own origin in `script-src` and `worker-src`, and in `connect-src` for [slow networks](#slow-networks).
 - **Do not inline this worker** (`?worker&inline`). An inlined worker has no address to load a second file from, so opening the database fails with an error that says so. Use `@minnowdb/core/worker/auto` there.
 - **[Keep all worker files of older builds](#keep-the-worker-files-of-older-builds)**, not only the small one.
 
@@ -126,7 +117,7 @@ If a worker has to stay in the other format, use `@minnowdb/core/worker/auto` wi
 
 ### Other bundlers
 
-- **esbuild** needs `format: "esm"` and `splitting: true`. Return visits are faster, but less than with Vite: the background worker does not run. Nor are there prefetch links. You can add them to your pages yourself: one for the worker file, one for the engine file, and one for each file that these import, with `rel="prefetch"`, `as="script"`, and `crossorigin`. esbuild puts the code that both use in such a shared file.
+- **esbuild** needs `format: "esm"` and `splitting: true`. Return visits get faster as with Vite, but there are no prefetch links for the first visit. You can add them to your pages yourself: one for the worker file, one for the engine file, and one for each file that these import, with `rel="prefetch"`, `as="script"`, and `crossorigin`. esbuild puts the code that both use in such a shared file.
 - **webpack** needs no configuration, but return visits are not faster: its workers load their files in a way that Chromium does not keep compiled. Use `@minnowdb/core/worker/auto` there.
 
 ## Connection status & app upgrades
