@@ -270,13 +270,17 @@ test("fails as retryable while the engine file is missing, and works once it is 
   await expect.poll(() => run(page, "SELECT 1 AS one"), { timeout: 20_000 }).toEqual([{ one: 1 }]);
 });
 
-test("requests an engine file that stalls anew", async ({ page }) => {
-  test.setTimeout(90_000);
+test("requests an engine file that stalls anew", async ({ page, browserName }) => {
+  // The guide, "Slow networks": Firefox can hold the page's own request back behind the one that
+  // stalls, so there a tab notices it only after about 2 minutes. As for a whole worker file in
+  // upgrade-tabs-worker-file.spec.ts.
+  const within = browserName === "firefox" ? 200_000 : 60_000;
+  test.setTimeout(within + 30_000);
   let requests = 0;
   // A connection that broke: the rest never comes, and no error either.
   engineIsThere = () => requests++ > 0 || "half";
   await page.goto(origin);
   const started = Date.now();
   expect(await run(page, "SELECT 1 AS one")).toEqual([{ one: 1 }]);
-  expect(Date.now() - started).toBeLessThan(60_000);
+  expect(Date.now() - started).toBeLessThan(within);
 });
