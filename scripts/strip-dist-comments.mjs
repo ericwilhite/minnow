@@ -29,8 +29,9 @@ function javascriptFiles(directory) {
  * Writes `"1 \u2026 9"` as `` `1 ${String.fromCodePoint(8230)} 9` ``. A browser keeps the text of a
  * script with one byte for each character only if no character is above U+00FF. A single one in an
  * app's bundle doubles that memory, by about 5 MB for the engine, and makes each start slower. An
- * escape such as `\u2026` does not help: minifiers turn it into the character. Names of properties
- * and modules, and what a tag function reads, stay as they are.
+ * escape such as `\u2026` does not help: minifiers turn it into the character. Plain ASCII is more
+ * than that takes, but simple to check. Names of properties and modules, and what a tag function
+ * reads, stay as they are.
  * @type {ts.TransformerFactory<ts.SourceFile>}
  */
 const spellInAscii = (context) => {
@@ -86,7 +87,8 @@ const spellInAscii = (context) => {
         !ts.isExportDeclaration(parent) &&
         !ts.isExpressionStatement(parent) &&
         !(ts.isCallExpression(parent) && parent.expression.kind === ts.SyntaxKind.ImportKeyword) &&
-        !("name" in parent && parent.name === node);
+        !("name" in parent && parent.name === node) &&
+        !("propertyName" in parent && parent.propertyName === node);
       return isValue && /[^\0-\x7f]/u.test(node.text) ? template(node.text, []) : node;
     }
     const visited = ts.visitEachChild(node, visit, context);

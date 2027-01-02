@@ -90,7 +90,6 @@ export function installSplitWorker(
   return {
     ready,
     close: () => {
-      closed = true;
       if (installed !== null) return installed.close();
       fail(new Error("The owner worker was closed before its engine had loaded"));
       return Promise.resolve();

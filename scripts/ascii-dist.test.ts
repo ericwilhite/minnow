@@ -21,7 +21,7 @@ const tag = (strings) => strings.raw.join("|");
 export const values = [
   "…", "a … b", '"−" and \\ and ${"`"}', "\u2024", ${"`${n} … ${n + 1}`"}, ${"`…${`–${n}`}`"},
   ${"`no − span $\\{n} \\``"}, "汉字 😀", "\ud800", "plain", ${"tag`a…${n}\\u2026`"},
-  { "ключ": "→" }, /…/u.test("…"), "\0…\n",
+  { "ключ": "→" }, (({ "ключ": key }) => key)({ "ключ": 3 }), /…/u.test("…"), "\0…\n",
 ];`;
     const run = async (code: string) =>
       ((await import(`data:text/javascript,${encodeURIComponent(code)}`)) as { values: unknown[] })
@@ -30,7 +30,7 @@ export const values = [
     expect(await run(stripped)).toEqual(await run(source));
     // Minifiers write characters where the code has escapes.
     const { code } = await transform(stripped, { minify: true, charset: "utf8", format: "esm" });
-    expect(code.match(/[^\0-\x7f]+/gu)).toEqual(["…", "ключ", "…"]);
+    expect(code.match(/[^\0-\x7f]+/gu)).toEqual(["…", "ключ", "ключ", "ключ", "…"]);
   });
 
   it("does not occur in the bundled engine", async () => {

@@ -100,13 +100,15 @@ describe("the Vite plugin", () => {
     const loadsEngine =
       "void import('./core/next/owner/split-engine.js').then((m) => self.postMessage(m.engine));";
     await writeFile(join(root, "worker.js"), loadsEngine);
+    await writeFile(join(root, "loader.js"), loadsEngine);
     await writeFile(
       join(root, "sharing-worker.js"),
       `import { shared } from './core/next/owner/shared.js'; self.postMessage(shared());${loadsEngine}`,
     );
     await writeFile(
       join(root, "telling-worker.js"),
-      `import { sent } from './telemetry.js'; self.postMessage(sent);${loadsEngine}`,
+      `import 'https://cdn.test/polyfill.js'; import './loader.js';
+      import { sent } from './telemetry.js'; self.postMessage(sent);`,
     );
     await mkdir(join(root, "export"));
     await writeFile(join(root, "export/worker.js"), "self.postMessage('no database either');");
@@ -146,12 +148,17 @@ describe("the Vite plugin", () => {
       html: await readFile(join(root, "dist", page), "utf8"),
       files: await readdir(join(root, "dist"), { recursive: true }),
     });
-    /** Changes `file` until the watcher, which may not look yet, has built the site again. */
-    const change = async (file: string) => {
+    /**
+     * Adds to `file`, or replaces it with `text`, until the watcher, which may not look yet, has
+     * built the site again.
+     */
+    const change = async (file: string, text?: string) => {
       const again = next();
       let edits = 0;
       const edit = setInterval(() => {
-        void appendFile(join(root, file), `\nconsole.log(${String(edits++)});`);
+        const line = `\nconsole.log(${String(edits++)});`;
+        if (text === undefined) void appendFile(join(root, file), line);
+        else void writeFile(join(root, file), text + line);
       }, 300);
       await again.finally(() => {
         clearInterval(edit);
@@ -210,13 +217,17 @@ describe("the Vite plugin", () => {
   });
 
   it("links the files of the latest build in watch mode, whichever file has changed", async () => {
-    const first = await site("/", { watch: true });
+    // The page names its worker by the same address in each build.
+    const worker = { rollupOptions: { output: { entryFileNames: "[name].js" } } };
+    const first = await site("/", { watch: true, worker });
     // Vite does not build the worker again for this.
     expect(links((await first.change("main.js")).html)).toEqual(links(first.html));
     const { html, files } = await first.change("core/next/owner/split-engine.js");
     expect(links(html)).toHaveLength(2);
     expect(links(html)).not.toEqual(links(first.html));
     for (const href of links(html)) expect(files).toContain(href.slice(1));
+    const without = await first.change("worker.js", "self.postMessage('no database any more');");
+    expect(links(without.html)).toEqual([]);
   });
 
   it.each(["/", "./"])(
@@ -241,15 +252,23 @@ describe("the Vite plugin", () => {
     },
   );
 
-  it("links what the worker's own file imports, too, and what that imports", async () => {
+  it("links all files that the worker imports before it runs, but none from elsewhere", async () => {
     const { html } = await site("/", {
       main: START.replace("./worker.js", "./telling-worker.js"),
       worker: {
-        rollupOptions: { output: { manualChunks: (id) => /telemetry|queue/u.exec(id)?.[0] } },
+        rollupOptions: {
+          output: { manualChunks: (id) => /telemetry|queue|loader/u.exec(id)?.[0] },
+        },
       },
     });
     const names = links(html).map((href) => basename(href).replace(/-.{8}\.js$/u, ""));
-    expect(names.sort()).toEqual(["queue", "split-engine", "telemetry", "telling-worker"]);
+    expect(names.sort()).toEqual([
+      "loader",
+      "queue",
+      "split-engine",
+      "telemetry",
+      "telling-worker",
+    ]);
   });
 
   it.each([

@@ -91,7 +91,7 @@ import { defineConfig } from "vite";
 export default defineConfig({ plugins: [minnow()] });
 ```
 
-The plugin does two things in a build, and nothing that matters in the dev server:
+The plugin does two things in a build. In the dev server it changes nothing that matters, because workers are modules there anyway:
 
 - **It sets `worker.format` to `"es"`,** because a worker in Vite's default format can have only one file. See [other workers](#other-workers-in-the-app) for what that means for them. Your other `worker` settings, such as plugins and file names, stay in effect.
 - **It adds `<link rel="prefetch">` for the worker's files to the HTML pages that start this worker.** The browser then downloads the engine while the page still starts, so a first visit is faster too. A page gets the links if its script, or a file that script imports statically, starts the worker. A page that loads the database later with `import()`, or not at all, gets none. If a framework renders your HTML on a server, or you set `experimental.renderBuiltUrl`, no links are added: everything works without them. To leave them out yourself, use `minnow({ prefetch: false })`.
@@ -100,6 +100,7 @@ The plugin does two things in a build, and nothing that matters in the dev serve
 
 - **Every SQL feature is there once `db.ready()` resolves.** The engine is still one file, so no query waits for more code, and the database needs no network from then on.
 - **Only Chromium browsers gain on return visits.** Firefox and Safari do not keep the compiled code of workers. There everything works as with `worker/auto`, and Safari ignores the prefetch links, so it requests the two files one after the other.
+- **Keep the engine in a file of its own.** If a chunk rule of yours for workers, such as `worker.rollupOptions.output.manualChunks`, puts all of `node_modules` in one file, the worker imports that file statically. Everything works, but return visits are not faster. Leave `@minnowdb/core` out of such a rule.
 - **Let browsers cache the worker's files.** Compiled code is kept together with the file. With `Cache-Control: no-store`, every visit downloads and compiles the engine again. `immutable` with a long `max-age` is best for files with a hash in their name; `no-cache` works too, but asks the server at each visit.
 - **With a service worker, precache all files of the worker.** One that keeps the worker file must also keep the engine file and any file that the two share, or the database does not open offline. Chromium keeps the compiled code of files from Cache Storage as well.
 - **Content Security Policy:** the other files need what the worker file needs: your own origin in `script-src` and `worker-src`, and in `connect-src` for [slow networks](#slow-networks).

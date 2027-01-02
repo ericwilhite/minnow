@@ -59,10 +59,11 @@ const engineOf = (bundle: Bundle) =>
 
 /** Adds the file `name` and all it imports statically, however indirectly, to `found`. */
 function collect(name: string, bundle: Bundle, found: Set<string>): Set<string> {
-  if (!found.has(name)) {
-    found.add(name);
-    for (const next of bundle[name]?.imports ?? []) collect(next, bundle, found);
-  }
+  const chunk = bundle[name];
+  // What the app leaves out of the bundle, such as code from a CDN, is no file of it.
+  if (chunk === undefined || found.has(name)) return found;
+  found.add(name);
+  for (const next of chunk.imports ?? []) collect(next, bundle, found);
   return found;
 }
 
@@ -118,13 +119,15 @@ export function minnow(options: MinnowViteOptions = {}): MinnowVitePlugin {
             name: "minnowdb:worker",
             generateBundle(_options, bundle) {
               const files = bundle as Bundle;
-              const engine = engineOf(files)?.fileName;
-              if (engine === undefined) return;
-              for (const chunk of Object.values(files))
-                if (chunk?.isEntry === true && chunk.dynamicImports?.includes(engine) === true)
-                  needs.set(chunk.facadeModuleId ?? chunk.fileName, [
-                    ...collect(engine, files, collect(chunk.fileName, files, new Set())),
-                  ]);
+              const engine = engineOf(files)?.fileName ?? "";
+              for (const chunk of Object.values(files)) {
+                if (chunk?.isEntry !== true) continue;
+                const worker = chunk.facadeModuleId ?? chunk.fileName;
+                const own = collect(chunk.fileName, files, new Set());
+                if ([...own].some((name) => files[name]?.dynamicImports?.includes(engine)))
+                  needs.set(worker, [...collect(engine, files, own)]);
+                else needs.delete(worker);
+              }
             },
           },
         ],
